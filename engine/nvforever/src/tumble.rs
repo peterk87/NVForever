@@ -26,7 +26,7 @@
 
 use bevy::prelude::*;
 use nvf_play::phys::PhysState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The speed the wind rolls a tumbleweed at, game units a second, whatever the weather's
 /// WTHR DATA wind speed, as long as it is not 0 [observed: o27_tumble, NVWastelandClear's

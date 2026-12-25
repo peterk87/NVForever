@@ -246,10 +246,10 @@ pub struct Staged {
     /// A place never drawn has its pipelines made as it first shows, the view grey meanwhile
     /// [observed 2026-12-05: 47 pipelines asked as the Prospector Saloon first showed, the
     /// view one colour for over a second; 86 out of the General Store, 2.5 s].
-    pub seen: std::collections::HashSet<Location>,
+    pub seen: bevy::platform::collections::HashSet<Location>,
     /// The places nvforever reported it does not draw ahead ([`StagedRender::declined`]): never
     /// staged again in this run; their doors travel behind black ([`stage::declined`]).
-    pub declined: std::collections::HashSet<Location>,
+    pub declined: bevy::platform::collections::HashSet<Location>,
 }
 
 impl Staged {
@@ -436,7 +436,7 @@ pub struct ActorsDue(pub u32);
 /// root), by reference FormID. Written by nvforever only; read where drawn bodies would
 /// otherwise go into the current physics world (`crate::hitvol`'s volumes and blocks).
 #[derive(Resource, Default, Debug)]
-pub struct StagedActors(pub std::collections::HashSet<u32>);
+pub struct StagedActors(pub bevy::platform::collections::HashSet<u32>);
 
 /// Staging began or the staged place was released. Sent by [`stage`] (and by
 /// [`swap::apply_swap`] when the place left becomes the staged one, as `Restaged`).

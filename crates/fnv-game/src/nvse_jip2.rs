@@ -2,6 +2,7 @@
 //! docs/handoff/nvse-next-batch.md) [documented: their pages; observed: the peer's
 //! player-state, jip-n7 and plugin-odds sets in the original game].
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -116,16 +117,16 @@ impl AuxTimer {
 pub struct Jip2State {
     pub told: PlayerTold,
     /// AssignKeyword's keywords, lower case, by base form.
-    pub keywords: HashMap<FormId, HashSet<String>>,
+    pub keywords: FormMap<HashSet<String>>,
     /// SetHardcoreStageThreshold's thresholds.
-    pub stage_thresholds: HashMap<FormId, u32>,
+    pub stage_thresholds: FormMap<u32>,
     pub hardcore_tracking_off: bool,
     /// SetNthPerkEntryValue1's values: (perk, entry index).
     pub perk_values: HashMap<(FormId, usize), f32>,
     /// SetLinkedReference's links (`None`: cleared back to the record's).
-    pub links: HashMap<FormId, FormId>,
+    pub links: FormMap<FormId>,
     /// Actors GetActorVelocity follows: last position and the velocity from it.
-    pub velocity: HashMap<FormId, ([f32; 3], [f32; 3])>,
+    pub velocity: FormMap<([f32; 3], [f32; 3])>,
     pub velocity_time: f64,
     /// Monotonic frame counter advanced once per `Game::expire_aux_timers` tick for
     /// frame-counting aux timers (`flags & 4 == 0`) [design].

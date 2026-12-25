@@ -56,6 +56,7 @@
 //! are drawn behind it, where the AI will take them up, and the screen waits for them; their
 //! first package is still chosen on the first frame of play ([`StartPlacing`]).
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::actors::ActorWorld;
 use crate::furniture::{GetUp, LeaveNow, OnFurniture, SitOn, SitRefused};
 use crate::locomotion::Locomotion;
@@ -75,7 +76,8 @@ use fnv_sim::{clock, FormId, FormStore, RefTable, SimConfig, World};
 use nvf_assets::actor::ActorParts;
 use nvf_assets::model::ModelCtx;
 use nvf_play::RefVisual;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::f32::consts::FRAC_PI_4;
 
 mod far;
@@ -690,7 +692,7 @@ struct PhysMover<'a> {
     coasting: &'a mut HashMap<u32, Coasting>,
     /// People in combat (`Core::aims`, from the last update): physics walks them to the
     /// end of their walks.
-    fighting: &'a HashMap<FormId, [f32; 3]>,
+    fighting: &'a FormMap<[f32; 3]>,
     /// Actors searching for a foe they lost or noticed (`fnv_ai::alert`): not moved on
     /// past what blocks them.
     searching: &'a HashSet<u32>,
@@ -1660,7 +1662,7 @@ struct Core {
     loaded_seen: BTreeSet<FormId>,
     /// Persistent actors by the cells their packages send them to, built the first time
     /// it is asked ([`Self::take_bound_here`]).
-    bound_index: Option<HashMap<FormId, Vec<FormId>>>,
+    bound_index: Option<FormMap<Vec<FormId>>>,
     /// The game's loaded cells when actors bound for them were last looked for.
     bound_seen: BTreeSet<FormId>,
     /// Actors bound for the loaded cells taken in and not yet put at their package's
@@ -1726,7 +1728,7 @@ struct Core {
     /// on the way there facing within 45° of the way it goes (turned to its cover).
     cover_moves: [f32; 2],
     /// Fighters on their way to new cover this frame.
-    to_cover: HashSet<FormId>,
+    to_cover: FormSet,
     /// Frames of drawn residents on their way: all, those in which their character had
     /// not moved since the last frame (no physics step: drawn standing before the
     /// in-between drawing), and those drawn standing.
@@ -1805,10 +1807,10 @@ struct Core {
     /// out of their cover, and on their way to new cover; not fleeing): where their target is. They are drawn facing it
     /// and step sideways or back as they go, so they can fire on the move (owner's
     /// playtest list 5 item 33; owner 2026-10-16, strafing and backing away) [design].
-    aims: HashMap<FormId, [f32; 3]>,
+    aims: FormMap<[f32; 3]>,
     /// Of those, the ones whose aim a weapon use owns, with the use's target
     /// ([`aim_target`]): no combat lock on another target turns them ([`keeps_lock`]).
-    use_aims: HashMap<FormId, FormId>,
+    use_aims: FormMap<FormId>,
     /// The player's trip behind a loading screen under way (a fast travel, a load door):
     /// the actors coming into the loaded area are put at their package's place
     /// ([`Core::arrive`], issue #1208).
@@ -1816,7 +1818,7 @@ struct Core {
     /// When (game hours: GameDaysPassed x 24) each resident was last in the loaded area,
     /// and the game hours at the last frame: a trip leaves alone whoever the player saw
     /// within [`RECENTLY_LOADED_HOURS`] ([`recently_loaded`]).
-    loaded_at: HashMap<FormId, f64>,
+    loaded_at: FormMap<f64>,
     clock_hours: f64,
     /// Of all trips: actors put at their package's place, actors seated at once (put on
     /// their furniture, or found on it already), and actors left where they were because
@@ -1832,9 +1834,9 @@ struct Core {
 struct Trip {
     /// The residents in the loaded area before it: they are never moved (a short fast
     /// travel inside the loaded area moves nobody, issue #1208).
-    before: HashSet<FormId>,
+    before: FormSet,
     /// The residents looked at since.
-    seen: HashSet<FormId>,
+    seen: FormSet,
     /// Frames since the loaded cells settled with the game no longer held by the screen.
     settled: u32,
     /// Residents put at their package's place in this trip, and those seated at once
@@ -1868,12 +1870,12 @@ impl StagedArrival {
     /// trip, leaving out `before` (the residents seen shortly before); the same place
     /// staged through another of its doors keeps the trip it had, and none ends it.
     /// Returns the place staged anew.
-    fn follow(&mut self, render: &StagedRender, before: impl FnOnce() -> HashSet<FormId>) -> Option<nvf_play::Location> {
+    fn follow(&mut self, render: &StagedRender, before: impl FnOnce() -> FormSet) -> Option<nvf_play::Location> {
         if render.dest == self.dest {
             return None;
         }
         self.dest = render.dest;
-        self.trip = render.dest.map(|_| Trip { before: before(), seen: HashSet::new(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0 });
+        self.trip = render.dest.map(|_| Trip { before: before(), seen: Default::default(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0 });
         render.dest
     }
 
@@ -1907,7 +1909,7 @@ const RECENTLY_LOADED_HOURS: f64 = 1.0;
 
 /// The residents in the loaded area within [`RECENTLY_LOADED_HOURS`] of `now` (game
 /// hours), from when each was last there.
-fn recently_loaded(loaded_at: &HashMap<FormId, f64>, now: f64) -> HashSet<FormId> {
+fn recently_loaded(loaded_at: &FormMap<f64>, now: f64) -> FormSet {
     loaded_at.iter().filter(|(_, at)| now - **at <= RECENTLY_LOADED_HOURS).map(|(a, _)| *a).collect()
 }
 
@@ -2159,9 +2161,9 @@ fn package_cells(def: &fnv_game::package::PackageDef, refs: &RefTable) -> Vec<Fo
 
 /// Every persistent placed actor by the cells its package list's locations lie in
 /// ([`Core::take_bound_here`]).
-fn bound_index(game: &Game) -> HashMap<FormId, Vec<FormId>> {
+fn bound_index(game: &Game) -> FormMap<Vec<FormId>> {
     let refs = game.world.placed;
-    let mut out: HashMap<FormId, Vec<FormId>> = HashMap::new();
+    let mut out: FormMap<Vec<FormId>> = Default::default();
     for (id, r) in &refs.refs {
         if !matches!(&r.sig, b"ACHR" | b"ACRE") || r.flags & fnv_sim::refs::FLAG_PERSISTENT == 0 {
             continue;
@@ -2352,7 +2354,7 @@ impl Residents {
             snaps: 0,
             fight_moves: [0.0; 3],
             cover_moves: [0.0; 2],
-            to_cover: HashSet::new(),
+            to_cover: Default::default(),
             walk_frames: [0; 3],
             standing_by: [0; 6],
             held_now: false,
@@ -2381,10 +2383,10 @@ impl Residents {
             on_furniture: HashSet::new(),
             knocked: (0, 0.0),
             door_uses: Vec::new(),
-            aims: HashMap::new(),
-            use_aims: HashMap::new(),
+            aims: Default::default(),
+            use_aims: Default::default(),
             trip: None,
-            loaded_at: HashMap::new(),
+            loaded_at: Default::default(),
             clock_hours: 0.0,
             arrivals: [0; 3],
             staged_arrival: StagedArrival::default(),
@@ -3512,7 +3514,7 @@ impl Core {
         let before = recently_loaded(&self.loaded_at, self.clock_hours);
         info!("ai [{}] trip behind a loading screen: {} residents in the loaded area in the last {RECENTLY_LOADED_HOURS} game hour(s) stay where they are", self.clock_text, before.len());
         self.arrivals[2] += before.len();
-        self.trip = Some(Trip { before, seen: HashSet::new(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0 });
+        self.trip = Some(Trip { before, seen: Default::default(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0 });
     }
 
     /// While a trip is under way: the residents near the player (in the loaded area, the
@@ -4307,11 +4309,11 @@ impl Core {
         // the scaled skeleton BBX) when it stands or walks on the navmesh too [design,
         // #2535].
         let t0 = far::clock();
-        let mut fixed = held.clone();
+        let mut fixed: ::std::collections::HashSet<u32, bevy::platform::hash::FixedHasher> = held.iter().copied().collect();
         fixed.extend(phys.as_deref().into_iter().flat_map(|p| p.npcs.keys().copied()));
         {
             let _span = info_span!("ai::keep_apart").entered();
-            let no_widths = HashMap::new();
+            let no_widths = Default::default();
             let widths = phys.as_deref().map_or(&no_widths, |p| &p.actor_block_radii);
             self.ai.keep_apart(game, &nav.graph, dt, &fixed, widths);
         }
@@ -4352,28 +4354,28 @@ impl Core {
             // Nor does one go on while it staggers, whether or not the AI walked it this
             // frame.
             // (A knockback or an attack clip moving it goes on.)
-            for &id in self.staggering.iter().filter(|id| !self.carried.contains_key(id)) {
+            for &id in self.staggering.iter().filter(|id| !self.carried.contains_key(*id)) {
                 let was = stop_body(Some(&mut *p), id);
                 if was > 0.0 {
                     info!("ai [{}] {} {id:08X}: its character stops while it staggers (was walking at {was:.0} units/s)", self.clock_text, game.data.name(FormId(id)));
                 }
             }
             // Nor a creature while it draws its stance (the ghoul's roar, #2686).
-            for &id in self.drawing.iter().filter(|id| !self.carried.contains_key(id)) {
+            for &id in self.drawing.iter().filter(|id| !self.carried.contains_key(*id)) {
                 let was = stop_body(Some(&mut *p), id);
                 if was > 0.0 {
                     info!("ai [{}] {} {id:08X}: its character stops while it draws its stance (was walking at {was:.0} units/s)", self.clock_text, game.data.name(FormId(id)));
                 }
             }
             // Nor while an idle holds it in place (idles.md §15).
-            for &id in self.posed.iter().filter(|id| !self.carried.contains_key(id)) {
+            for &id in self.posed.iter().filter(|id| !self.carried.contains_key(*id)) {
                 let was = stop_body(Some(&mut *p), id);
                 if was > 0.0 {
                     info!("ai [{}] {} {id:08X}: its character stops while an idle holds it (was walking at {was:.0} units/s)", self.clock_text, game.data.name(FormId(id)));
                 }
             }
             // Nor one panicking with a live explosive in its pocket.
-            for &id in panicking.iter().filter(|id| !self.carried.contains_key(id)) {
+            for &id in panicking.iter().filter(|id| !self.carried.contains_key(*id)) {
                 let was = stop_body(Some(&mut *p), id);
                 if was > 0.0 {
                     info!("ai [{}] {} {id:08X}: its character stops: a live explosive in its pocket (was walking at {was:.0} units/s)", self.clock_text, game.data.name(FormId(id)));
@@ -6183,7 +6185,7 @@ pub(crate) mod tests {
     use crate::world::CellKey;
     use fnv_ai::ProcessLevel;
     use fnv_sim::FormId;
-    use std::collections::{HashMap, HashSet};
+    use bevy::platform::collections::{HashMap, HashSet};
     use super::Skip;
 
     /// #5858: a way around a place that had no room for the body keeps off it, sideways
@@ -6253,7 +6255,7 @@ pub(crate) mod tests {
         assert!(newly_loaded(&mut seen, &mut world, FREESIDE, squares(&around_gate)).is_empty(), "the same squares again");
         // Through the door into the north side, on the same squares: the loading screen
         // empties the loaded cells, then they come in one by one; all of them are new.
-        assert!(newly_loaded(&mut seen, &mut world, NORTH, HashSet::new()).is_empty());
+        assert!(newly_loaded(&mut seen, &mut world, NORTH, Default::default()).is_empty());
         let mut got = newly_loaded(&mut seen, &mut world, NORTH, squares(&[(0, 0), (1, 1)]));
         got.extend(newly_loaded(&mut seen, &mut world, NORTH, squares(&around_gate)));
         assert_eq!(set(got), squares(&around_gate), "Orris's square (1, 1) is handed over");
@@ -6815,7 +6817,7 @@ pub(crate) mod tests {
         let (street, earlier, never) = (FormId(0x100), FormId(0x101), FormId(0x102));
         // GameDaysPassed 5 at 12:00, as game hours; the street seen until 12:00, the
         // other a day before.
-        let at: HashMap<FormId, f64> = [(street, 5.5 * 24.0), (earlier, 4.5 * 24.0)].into();
+        let at: super::FormMap<f64> = [(street, 5.5 * 24.0), (earlier, 4.5 * 24.0)].into_iter().collect();
         // Out to Doc Mitchell's and back 20 game minutes later.
         let back = 5.5 * 24.0 + 20.0 / 60.0;
         let kept = recently_loaded(&at, back);
@@ -6837,7 +6839,7 @@ pub(crate) mod tests {
         use nvf_play::seamless::StagedRender;
         use nvf_play::Location;
         let (hotel, street) = (Location { world: 1, interior: Some(0x10) }, Location { world: 1, interior: None });
-        let seen = || HashSet::from([FormId(7)]);
+        let seen = || [FormId(7)].into_iter().collect();
         let mut s = super::StagedArrival::default();
         let at = |settled| StagedRender { dest: Some(hotel), settled, declined: None };
         assert_eq!(s.follow(&at(false), seen), Some(hotel));
@@ -6858,7 +6860,7 @@ pub(crate) mod tests {
         assert_eq!(s.follow(&StagedRender::default(), seen), None);
         assert!(s.trip.is_none() && s.pending().is_none());
         let street = StagedRender { dest: Some(street), settled: true, declined: None };
-        assert_eq!(s.follow(&street, HashSet::new), street.dest);
+        assert_eq!(s.follow(&street, Default::default), street.dest);
         assert!(s.take_ready(&street, true).is_some_and(|t| t.before.is_empty()));
     }
 

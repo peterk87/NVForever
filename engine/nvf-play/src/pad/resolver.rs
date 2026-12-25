@@ -36,7 +36,7 @@ use crate::bindings::Control;
 use crate::pad::binding::PadBinding;
 use crate::pad::PadInput;
 use bevy::prelude::*;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The Hold time, Double-tap window and Combo window, seconds (the Controls tab's rows,
 /// `[Controller]`).

@@ -1178,7 +1178,7 @@ pub struct ReflectionSky {
     discarded: u64,
     /// Every specular cube a fill went into (one per camera or cube replacement): a light of
     /// one of them on a camera holding another cube is stale ([`drop_inherited_light`]).
-    filled_cubes: std::collections::HashSet<AssetId<Image>>,
+    filled_cubes: bevy::platform::collections::HashSet<AssetId<Image>>,
     /// The tests' seam: while set, fills started on the worker wait (never set in the game).
     hold: Option<Arc<AtomicBool>>,
     /// The last interior whose room fill was logged, and whether that fill had lamps.

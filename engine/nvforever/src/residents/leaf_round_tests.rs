@@ -13,7 +13,7 @@ use fnv_phys::RefPose;
 use fnv_sim::FormId;
 use nvf_play::doors::DoorTiming;
 use nvf_play::phys::cells::{PhysCell, Space as PhysSpace};
-use std::collections::HashSet;
+use bevy::platform::collections::HashMap;
 
 const CELL: u32 = 0x810;
 const SPACE: Space = Space::Interior(CELL);
@@ -106,7 +106,7 @@ fn yard(solid: &[Box3], gate: Option<Box3>, points: &[[f32; 3]], stop: Option<us
 impl Yard {
     fn frame(&mut self) -> Option<WalkEvent> {
         let (mut skip_until, mut hopped, mut barred, mut stats, mut coasting) = (HashMap::new(), HashMap::new(), HashMap::new(), [0; 6], HashMap::new());
-        let (held, searching, creatures, fighting) = (HashSet::new(), HashSet::new(), HashSet::new(), HashMap::new());
+        let (held, searching, creatures, fighting) = Default::default();
         let mut mover = PhysMover {
             doors: &mut self.doors,
             phys: Some(&mut self.phys),

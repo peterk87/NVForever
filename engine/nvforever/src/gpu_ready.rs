@@ -56,7 +56,7 @@ use bevy::render::mesh::{allocator::MeshAllocator, RenderMesh};
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::{Render, RenderApp, RenderSystems};
 use nvf_assets::NifMaterial;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;

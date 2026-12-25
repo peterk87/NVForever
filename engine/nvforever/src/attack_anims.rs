@@ -130,7 +130,8 @@ use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts, PreparedSkeleton};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer};
 use nvf_assets::model::ModelCtx;
 use nvf_play::combat::Combat;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The layer an attack clip plays on, and its up or down form on the next.
@@ -659,7 +660,7 @@ struct AttackClips {
     turn: HashMap<u32, usize>,
     /// Each actor's kNVSE replacement files (`anim_paths::ActorAnimFiles`): its clips are
     /// taken from them where one has the clip's file name (module notes).
-    files: HashMap<u32, Vec<String>>,
+    files: bevy::platform::collections::HashMap<u32, Vec<String>>,
     /// Attacks asked for an actor whose clips are still being read ([`crate::arm_ahead`]):
     /// started at a later frame, once they are in; and since when each actor waits.
     waiting: Vec<PlayAttack>,
@@ -715,7 +716,7 @@ struct Stats {
     /// Clip paths logged once when first played: by path, not file name, as creatures
     /// share file names (a ghoul's and a deathclaw's `h2hattackforwardpower.kf`) and the
     /// one whose clip happened to start first in a frame hid the other's line.
-    logged: std::collections::HashSet<String>,
+    logged: bevy::platform::collections::HashSet<String>,
     /// Blows that went on a combo from the last one's `a:` key.
     chained: usize,    /// Reload clips started (an opening clip and each round count once).
     reloads: usize,
@@ -896,7 +897,7 @@ fn start(
     }
     // Who is in an attack now: their body blocks hold still (module notes).
     if let Some(mut b) = blocks {
-        let now: std::collections::HashSet<u32> = rigs.iter().filter(|r| r.3.is_some_and(|p| p.attack.as_ref().is_some_and(|a| !a.reload))).map(|r| r.1.reference).collect();
+        let now: bevy::platform::collections::HashSet<u32> = rigs.iter().filter(|r| r.3.is_some_and(|p| p.attack.as_ref().is_some_and(|a| !a.reload))).map(|r| r.1.reference).collect();
         if b.attacking != now {
             b.attacking = now;
         }
@@ -1304,7 +1305,7 @@ fn prefetch(
     mut clips: ResMut<AttackClips>,
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
-    mut done: Local<std::collections::HashSet<(String, String, Option<FormId>)>>,
+    mut done: Local<bevy::platform::collections::HashSet<(String, String, Option<FormId>)>>,
 ) {
     if !crate::arm_ahead::on() {
         return;
@@ -1315,7 +1316,7 @@ fn prefetch(
     }
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
     for (rig, hold, dressed) in &new {
-        let creature = hold.is_none() && rig.skeleton.to_ascii_lowercase().contains("creatures");
+        let creature = hold.is_none() && rig.is_creature();
         let prefix = match hold {
             Some(h) => h.stance.prefix.clone(),
             None if creature => "h2h".to_string(),
@@ -1367,7 +1368,7 @@ fn prefetch_names(prefix: &str, ws: Option<&fnv_combat::data::WeaponStats>) -> V
             names.extend(reload_clips(stance, prefix, r));
         }
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = bevy::platform::collections::HashSet::new();
     names.retain(|n| seen.insert(n.to_ascii_lowercase()));
     names
 }

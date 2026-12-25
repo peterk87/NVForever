@@ -28,6 +28,7 @@ use fnv_game::game::Game;
 use fnv_nav::{NavGraph, Space};
 use fnv_sim::FormId;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 
 /// An actor's radius for keeping apart, game units [design: about the player's 22 less a
 /// little, so people standing in a queue or talking may come close].
@@ -97,7 +98,7 @@ const ROUND: usize = 16;
 
 /// The body `keep_apart` sees `id` as: none for one on furniture, gone or dead. Whether the
 /// game lets it be moved is asked at a contact ([`first_contact`]).
-fn body_of(game: &Game, id: FormId, a: &crate::Agent, widths: &HashMap<u32, f32>) -> Option<Body> {
+fn body_of(game: &Game, id: FormId, a: &crate::Agent, widths: &HashMap<u32, f32, impl BuildHasher>) -> Option<Body> {
     (a.using.is_none() && game.present(id) && !game.extra.get(&id).is_some_and(|e| e.dead)).then(|| Body {
         id: id.0,
         space: a.walker.space,
@@ -110,7 +111,7 @@ fn body_of(game: &Game, id: FormId, a: &crate::Agent, widths: &HashMap<u32, f32>
 impl Known {
     /// Read whoever may have changed since the last pass, and put everyone's body into
     /// `bodies`, in FormID order.
-    fn gather(&mut self, ai: &Ai, game: &Game, widths: &HashMap<u32, f32>, stirred: &[FormId], bodies: &mut Vec<Body>) {
+    fn gather(&mut self, ai: &Ai, game: &Game, widths: &HashMap<u32, f32, impl BuildHasher>, stirred: &[FormId], bodies: &mut Vec<Body>) {
         let n = ai.agents.len();
         self.of += n as u64;
         self.turn = (self.turn + 1) % ROUND;
@@ -156,7 +157,7 @@ impl Known {
     /// Whether everybody in a contact is as remembered (one killed or seated far away by a
     /// script is not): those not read in this pass are read now. When one is not, `bodies`
     /// is made again and the push has to be worked out again.
-    fn hold(&mut self, ai: &Ai, game: &Game, widths: &HashMap<u32, f32>, touched: &[bool], bodies: &mut Vec<Body>) -> bool {
+    fn hold(&mut self, ai: &Ai, game: &Game, widths: &HashMap<u32, f32, impl BuildHasher>, touched: &[bool], bodies: &mut Vec<Body>) -> bool {
         let mut same = true;
         for (k, _) in touched.iter().enumerate().filter(|(_, t)| **t) {
             let i = self.from[k] as usize;
@@ -419,7 +420,7 @@ impl Ai {
     /// tell GetPos, trigger volumes or a save where it was pushed to (#7377). Returns how
     /// many actors were moved. `widths`: the actors wider than [`RADIUS`] and how wide
     /// ([`width`]); the others keep [`RADIUS`].
-    pub fn keep_apart(&mut self, game: &mut Game, nav: &NavGraph, dt: f32, fixed: &HashSet<u32>, widths: &HashMap<u32, f32>) -> usize {
+    pub fn keep_apart(&mut self, game: &mut Game, nav: &NavGraph, dt: f32, fixed: &HashSet<u32, impl BuildHasher>, widths: &HashMap<u32, f32, impl BuildHasher>) -> usize {
         if !self.cfg.keep_apart || dt <= 0.0 {
             return 0;
         }

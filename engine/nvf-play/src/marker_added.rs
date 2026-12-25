@@ -16,7 +16,8 @@ use crate::sim::SimState;
 use crate::{PlaySet, PlayState, PlayWorld};
 use bevy::prelude::*;
 use fnv_sim::FormId;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 /// How long the message shows, seconds [design].
 const SECONDS: f32 = 3.0;

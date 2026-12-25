@@ -56,7 +56,7 @@ use bevy::prelude::*;
 use fnv_game::game::menus as codes;
 use fnv_sim::FormId;
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// [documented: item_mod_menu.xml] The menu and the paths written by this adapter.
 pub const ITEM_MOD_MENU: &str = "ItemModMenu";

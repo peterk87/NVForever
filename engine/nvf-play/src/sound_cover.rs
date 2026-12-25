@@ -31,7 +31,7 @@
 
 use crate::settings::{add_setting, Setting};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// The cover, in the noise's units, of a sound heard at its full loudness [design].

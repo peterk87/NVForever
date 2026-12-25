@@ -27,7 +27,7 @@ use nvf_assets::model::ModelCtx;
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::pause::AidTime;
 use nvf_play::poker::{Casino, PokerScreen, PokerView, Session, PLAYER};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 /// The render layer of the table, its lights and its camera.
@@ -194,7 +194,7 @@ fn dress(
         } else if !dressed.contains_key(&r) {
             continue;
         }
-        if let std::collections::hash_map::Entry::Vacant(e) = dressed.entry(r) {
+        if let bevy::platform::collections::hash_map::Entry::Vacant(e) = dressed.entry(r) {
             let Some(a) = table_place(sim, play, &mut models, fnv_sim::FormId(r)) else { continue };
             let (Some(felt), Some(rail)) = (material(&mut models, casino.felt(), Color::WHITE, AlphaMode::Opaque), material(&mut models, RAIL_TEXTURE, Color::WHITE, AlphaMode::Opaque)) else { continue };
             let ink = models.materials.add(nif_material(StandardMaterial { base_color: Color::srgba(0.93, 0.85, 0.55, 0.35), unlit: true, alpha_mode: AlphaMode::Blend, ..default() }));

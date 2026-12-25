@@ -10,13 +10,14 @@ use fnv_esm::{LoadOrder, Record, Schema};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::extract::{self, first, global, has_flag, int, local_fid, num, text, Decoded, Issues};
-use crate::form::{FormId, FormMap};
+use crate::form::{FormId, FormMap, FormSet};
+use crate::form_table::FormTable;
 use crate::inventory::Extra;
 use crate::settings::{unhex, Setting};
 
@@ -550,24 +551,24 @@ struct RuntimeFormOverlay {
     sigs: FormMap<[u8; 4]>,
     edids: crate::settings::SettingMap<FormId>,
     /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
-    leveled_injections: HashMap<FormId, Vec<(u64, LeveledEntry)>>,
+    leveled_injections: FormMap<Vec<(u64, LeveledEntry)>>,
 }
 
 #[derive(Default)]
 pub struct FormStore {
-    pub bases: BTreeMap<FormId, BaseForm>,
+    pub bases: FormTable<BaseForm>,
     /// Signature of the winning record of every global FormID.
     pub sigs: FormMap<[u8; 4]>,
     /// Lower-case Editor ID -> FormID, for the base forms and globals.
     pub edids: crate::settings::SettingMap<FormId>,
     /// GLOB values as authored.
-    pub globals: HashMap<FormId, f32>,
+    pub globals: FormMap<f32>,
     /// GMST values by lower-case Editor ID.
     pub settings: crate::settings::SettingMap<Setting>,
     /// The GMSTs' Editor IDs as the records spell them, by lower-case Editor ID.
     pub setting_names: HashMap<String, String>,
     /// Encounter zones (ECZN) by FormID.
-    pub zones: HashMap<FormId, ZoneDef>,
+    pub zones: FormMap<ZoneDef>,
     pub issues: Issues,
     /// Fast-path guard: `false` when no Code Mods 0.2 runtime forms/patches/injections exist.
     has_runtime_overlay: AtomicBool,
@@ -912,8 +913,8 @@ pub fn disarmed_weapon(proj: FormId, weapons: &[FormId]) -> Option<FormId> {
 /// names 0x0000433C on MineFragProjectile and the C-4 weapon on the Hoover Dam charges
 /// [observed]), else [`disarmed_weapon`] of the weapons that fire it.
 fn link_projectiles(mut loaded: Vec<(FormId, Loaded, Issues)>) -> Vec<(FormId, Loaded, Issues)> {
-    let mut firing: HashMap<FormId, Vec<FormId>> = HashMap::new();
-    let mut weapons: std::collections::HashSet<FormId> = std::collections::HashSet::new();
+    let mut firing: FormMap<Vec<FormId>> = Default::default();
+    let mut weapons: FormSet = Default::default();
     for (id, l, _) in &loaded {
         if let Loaded::Base(b) = l {
             if let BaseData::Item(Item { kind: ItemKind::Weapon, projectile, .. }) = &b.data {

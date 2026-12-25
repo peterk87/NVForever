@@ -107,7 +107,7 @@ use nvf_assets::particles::{particle_mesh, InitialVelocity, ParticleSystemDef, P
 use nvf_play::script::ScriptState;
 use nvf_play::script_draw::{ScriptDrawnModel, ScriptDrawnRig, ScriptDrawnRoot};
 use nvf_play::sfx::Sfx;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::world::WorldRoot;
@@ -256,7 +256,7 @@ impl ModelEmitter {
 /// [design, #2685] An ANIO hierarchy driven by an actor idle's external KF.
 #[derive(Component)]
 pub struct IdleParticleRig {
-    pub nodes: HashMap<String, Entity>,
+    pub nodes: bevy::platform::collections::HashMap<String, Entity>,
     pub clip: Arc<nvf_assets::anim_play::Clip>,
 }
 

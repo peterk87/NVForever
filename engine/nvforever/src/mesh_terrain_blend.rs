@@ -38,7 +38,7 @@ use nvf_assets::nif_surface_blend::{ContactShape, ContactWidths, NifBlendMateria
 // Keep the publication maps on their original hasher: traversal order decides
 // which clones consume the coverage budget first.
 use bevy::platform::collections::{HashMap as IdMap, HashSet as IdSet, hash_map::Entry};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::platform::hash::{DefaultHasher, FixedHasher};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -5,10 +5,10 @@
 //! is not installed in the probe game (its jip_nvse.dll is JIP LN's), so nothing here is
 //! observed.
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 fn form(args: &[XVal], k: usize) -> Option<FormId> {
     match args.get(k)? {
@@ -50,7 +50,7 @@ pub struct RuntimeNode {
 #[derive(Debug, Default)]
 pub struct JipppState {
     /// The runtime node lists, by base form or reference.
-    pub nodes: HashMap<FormId, Vec<RuntimeNode>>,
+    pub nodes: FormMap<Vec<RuntimeNode>>,
     /// Base `WEAP` form whose `AttachModel` entries were last replayed onto `PLAYER_REF`,
     /// so swapping between two weapons that share an attachment NIF still tears down the
     /// previous weapon's instance (`mode = 2`) and spawns a fresh one (`mode = 3`) [design].

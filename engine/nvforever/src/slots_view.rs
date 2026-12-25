@@ -50,6 +50,7 @@
 //!
 //! Log: `slots view: drums on <ref> (<how>)`, `slots view: <ref> has no reels to drive`.
 
+use fnv_sim::form::FormMap;
 use crate::roulette_view::TableCamera;
 use bevy::asset::RenderAssetUsages;
 use bevy::math::Affine3A;
@@ -62,7 +63,6 @@ use nvf_assets::nif_material::NifMaterial;
 use nvf_play::pause::AidTime;
 use nvf_play::slots::machines::{MachineSpin, SlotMachines};
 use nvf_play::slots::{SlotsReels3d, SlotsScreen, SlotsSpin, SpinPhase};
-use std::collections::HashMap;
 
 /// The payline's angle above the machine's front, round the reels' axis [observed: the
 /// window frame of Slot_Machine01*.nif faces (0, -0.97, 0.25)].
@@ -184,8 +184,8 @@ fn reel_model(models: &mut ModelCtx) -> Option<ReelModel> {
 /// Not drawable, warned once.
 #[derive(Default)]
 struct Views {
-    drawn: HashMap<FormId, Drawn>,
-    failed: HashMap<FormId, ()>,
+    drawn: FormMap<Drawn>,
+    failed: FormMap<()>,
     /// The original's reel model, read on first use (`None` inside: not there).
     reel: Option<Option<ReelModel>>,
 }

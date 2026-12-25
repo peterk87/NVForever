@@ -6,6 +6,7 @@
 //! reads it [hypothesis: the sky, sounds and image spaces NVForever draws keep reading
 //! the records; wiring the engine to these changes is a follow-up].
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
@@ -19,7 +20,7 @@ static NEXT_TRAIT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub struct TraitState {
     pub values: HashMap<(FormId, u8, i64), f64>,
-    pub sources: HashMap<FormId, String>,
+    pub sources: FormMap<String>,
     pub ism: HashMap<(FormId, i64), u32>,
     /// Unique per-`Game` instance identity so renderer caches never reuse session trait
     /// state across a restored or recreated `Game`.
@@ -45,7 +46,7 @@ impl Default for TraitState {
     fn default() -> Self {
         Self {
             values: HashMap::new(),
-            sources: HashMap::new(),
+            sources: Default::default(),
             ism: HashMap::new(),
             instance_id: NEXT_TRAIT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             image_space_revision: 0,

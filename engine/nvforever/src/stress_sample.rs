@@ -86,7 +86,7 @@ use bevy::audio::AudioSink;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use nvf_play::phys::PhysState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::time::Instant;
 use nvf_play::RefVisual;
 
@@ -315,7 +315,7 @@ fn census(world: &World, mut last: Local<f32>) {
     *last = now;
     let components = world.components();
     let parent = world.component_id::<ChildOf>();
-    let mut kinds: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut kinds: bevy::platform::collections::HashMap<String, usize> = bevy::platform::collections::HashMap::new();
     let mut total = 0usize;
     for a in world.archetypes().iter() {
         let n = a.len() as usize;

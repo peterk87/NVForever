@@ -319,7 +319,7 @@ pub fn place(
     grid: (i32, i32),
     water: Option<f32>,
     types: &[Grass],
-    texture_types: &HashMap<u32, Vec<usize>>,
+    texture_types: &HashMap<u32, Vec<usize>, impl std::hash::BuildHasher>,
     settings: &GrassSettings,
 ) -> Vec<Plant> {
     let Some(heights) = land.heights.as_deref() else { return Vec::new() };
@@ -335,7 +335,7 @@ pub fn place_on(
     grid: (i32, i32),
     water: Option<f32>,
     types: &[Grass],
-    texture_types: &HashMap<u32, Vec<usize>>,
+    texture_types: &HashMap<u32, Vec<usize>, impl std::hash::BuildHasher>,
     settings: &GrassSettings,
 ) -> Vec<Plant> {
     let s = settings.min_size;

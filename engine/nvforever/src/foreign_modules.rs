@@ -20,7 +20,7 @@
 //! <name>[ (stands in for Windows' own)], …`.
 
 use bevy::prelude::*;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::path::Path;
 
 /// How often the loaded modules are looked at, seconds [design: cheap, a few hundred

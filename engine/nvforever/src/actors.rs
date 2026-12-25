@@ -20,7 +20,7 @@ use fnv_esm::{LoadOrder, Schema};
 use fnv_sim::{FormId, FormStore};
 use nvf_assets::actor::{blend_player, spawn_actor, ActorCtx, ClipSource, PartUse, PreparedSkeleton};
 use nvf_play::RefVisual;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::facegen::FaceGenCache;
@@ -977,7 +977,7 @@ pub fn spawn_creature_body(
 /// reported for the first time: the line is written once per creature and part, not for
 /// every reference.
 fn first_creature_report(base: u32, what: &str) -> bool {
-    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<(u32, String)>>> = std::sync::OnceLock::new();
+    static SEEN: std::sync::OnceLock<Mutex<bevy::platform::collections::HashSet<(u32, String)>>> = std::sync::OnceLock::new();
     SEEN.get_or_init(Default::default).lock().is_ok_and(|mut s| s.insert((base, what.to_string())))
 }
 

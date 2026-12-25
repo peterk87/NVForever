@@ -7,6 +7,7 @@
 //! This is the save format's groundwork: nothing plays these characters yet. The game
 //! keeps them ([`Game::coop`]) so that a save loaded and saved again keeps them unchanged.
 
+use fnv_sim::form::FormMap;
 use crate::data::{Compiled, GameData, InfoDef};
 use crate::game::{ActiveEffect, Game, PlayerState, RefExtra};
 use fnv_script::ir::{Arg, Expr, Op, RefIndex, Stmt, Token, VarSlot};
@@ -1554,8 +1555,8 @@ fn quests_named(data: &GameData, source: &str) -> Vec<FormId> {
 }
 
 /// Every story quest's speakers ([`Game::story_npc`]).
-fn story_speakers(data: &GameData) -> std::collections::HashMap<FormId, Vec<FormId>> {
-    let mut out: std::collections::HashMap<FormId, Vec<FormId>> = std::collections::HashMap::new();
+fn story_speakers(data: &GameData) -> FormMap<Vec<FormId>> {
+    let mut out: FormMap<Vec<FormId>> = Default::default();
     for info in data.infos.values() {
         let mut quests: Vec<FormId> = info.quest.into_iter().filter(|q| story_quest(data, *q)).collect();
         for u in [info.begin, info.end].into_iter().flatten() {

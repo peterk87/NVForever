@@ -311,7 +311,7 @@ impl Over {
 /// right stays in that file.
 pub const LIVE_FILE: &str = "NVF_TABLE_SPOTS_FILE";
 
-type LiveRows = std::collections::HashMap<String, Over>;
+type LiveRows = bevy::platform::collections::HashMap<String, Over>;
 
 static LIVE: std::sync::Mutex<Option<(std::time::SystemTime, LiveRows)>> = std::sync::Mutex::new(None);
 

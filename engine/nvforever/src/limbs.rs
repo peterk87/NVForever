@@ -49,7 +49,7 @@ use fnv_sim::FormId;
 use nvf_assets::actor::PreparedSkeleton;
 use nvf_play::combat::Combat;
 use nvf_play::hitvol::{ActorParts, PartSegment, PosedParts, WEAPON_PART};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::weapons::{HeldWeapon, OnBack, WeaponHold};
@@ -85,6 +85,39 @@ pub struct ActorRig {
     /// (`actors.rs`); 1 for NPCs and the player. Its gore is thrown at this size too
     /// (`dismember.rs`, #1587).
     pub base_scale: f32,
+}
+
+impl ActorRig {
+    /// Drawn on the people's skeleton (`characters\_male`).
+    pub fn is_person(&self) -> bool {
+        path_has(&self.skeleton, "characters\\_male\\")
+    }
+
+    /// Drawn on a creature's.
+    pub fn is_creature(&self) -> bool {
+        path_has(&self.skeleton, "creatures")
+    }
+}
+
+/// Whether `path` has `part` in it (lower case, with backslashes), however it writes its letters
+/// and slashes. Asked of every drawn actor every frame, so nothing is copied.
+fn path_has(path: &str, part: &str) -> bool {
+    let same = |(a, b): (&u8, &u8)| a.eq_ignore_ascii_case(b) || (*a == b'/' && *b == b'\\');
+    path.as_bytes().windows(part.len()).any(|at| at.iter().zip(part.as_bytes()).all(same))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::path_has;
+
+    #[test]
+    fn paths_are_the_same_in_any_spelling() {
+        let part = "characters\\_male\\";
+        for path in ["meshes\\characters\\_male\\skeleton.nif", "Characters/_MALE\\skeleton.nif", "characters\\_male/", "meshes\\creatures\\x\\skeleton.nif", "characters\\_mal", ""] {
+            assert_eq!(path_has(path, part), path.to_ascii_lowercase().replace('/', "\\").contains(part), "{path}");
+        }
+        assert!(path_has("Meshes\\Creatures\\NVGecko\\skeleton.nif", "creatures"));
+    }
 }
 
 /// On a creature's root, beside its [`ActorRig`] (`actors::spawn_creature_body`): its head

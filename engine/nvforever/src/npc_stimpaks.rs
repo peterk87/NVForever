@@ -43,7 +43,7 @@ use fnv_sim::FormId;
 use nvf_assets::anim_play::BoundClip;
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// The share of the clip at which the stimpak takes effect [hypothesis: module notes].
 pub const INJECT_SHARE: f32 = 0.5;
@@ -134,7 +134,7 @@ fn drive(
         let mut drawn: HashSet<u32> = HashSet::new();
         for (rig, vis, idle, flinch, lo) in &actors {
             let me = rig.reference;
-            if !vis.get() || !rig.skeleton.to_ascii_lowercase().replace('/', "\\").contains("characters\\_male\\") {
+            if !vis.get() || !rig.is_person() {
                 continue;
             }
             drawn.insert(me);

@@ -352,7 +352,11 @@ impl LoadPhases {
 }
 
 impl Loading {
-    /// Whether a loading screen is up.
+    /// Whether a loading screen is up. The parts of the HUD that come with an event (the XP
+    /// meter, a corner or a quest line, the radiation meter, the crosshair, the subtitles)
+    /// read their fonts and pictures under the first one, not in the frame they are first
+    /// shown in [observed 2026-12-24: the first kill's frame spent 8 ms on the XP meter's and
+    /// the corner line's].
     pub fn active(&self) -> bool {
         self.trip.is_some() || self.cover || self.start.is_some()
     }

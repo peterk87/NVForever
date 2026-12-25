@@ -28,7 +28,7 @@ use crate::script::ScriptState;
 use bevy::prelude::*;
 use fnv_ui::{TileId, Ui, Value};
 use nvf_assets::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// The trait holding how far into its `animation` a `nif` tile's model stands, 0 to 1

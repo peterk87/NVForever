@@ -37,7 +37,7 @@ use crate::ragdoll::Corpse;
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use nvf_play::sim::SimState;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// The bone the turn is taken off at (the skeleton's first bone) and the one it is put
 /// back at [documented: the skeletons, module notes].

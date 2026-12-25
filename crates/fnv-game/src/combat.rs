@@ -451,7 +451,26 @@ impl Game<'_> {
     /// Whether `r`'s base has "No Low Level Processing": its AI is not updated outside
     /// the loaded area [documented: GECK wiki Category:NPC].
     pub fn no_low_level_processing(&self, r: FormId) -> bool {
-        self.base_data_source(r).is_some_and(|(id, d)| self.acbs_flag(id, d, crate::actor_values::acbs::NO_LOW_LEVEL, |d| d.no_low_level))
+        let Some(base) = base_of(self, r) else { return false };
+        // Asked of hundreds of actors in every package scan, and the same for whatever a
+        // base's leveled lists pick, but for a few.
+        if let Some(flagged) = self.no_low_level_as_authored(base) {
+            return flagged;
+        }
+        self.template_source(base, r, |d| d.template_base).is_some_and(|(id, d)| self.acbs_flag(id, d, crate::actor_values::acbs::NO_LOW_LEVEL, |d| d.no_low_level))
+    }
+
+    /// [`Game::no_low_level_processing`] of any reference with `base`, when the plugins alone
+    /// say it: no actor or list was changed or made in the game, and every actor the base
+    /// can stand for gives the same answer ([`crate::data::GameData::no_low_level_by_base`]).
+    fn no_low_level_as_authored(&self, base: FormId) -> Option<bool> {
+        if !(self.data.only_authored_actors() && self.other.acbs_flags.is_empty() && self.other.lev_actors.is_empty() && self.forms.actor_list_additions.is_empty()) {
+            return None;
+        }
+        let data = std::ptr::from_ref(self.data).addr();
+        let (of, by_base) = self.no_low_level.get_or_init(|| (data, self.data.no_low_level_by_base()));
+        // A game can be given other data than it began with.
+        by_base.get(&base).copied().filter(|_| *of == data)
     }
 
     /// Lay out the corpses of a new game: every placed actor that starts dead

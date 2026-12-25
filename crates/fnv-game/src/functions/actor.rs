@@ -38,15 +38,20 @@ fn special(code: u16) -> Option<&'static str> {
 /// The names of the actor value codes 0–76 ([`fnv_script::table::AV_NAMES`]).
 pub use fnv_script::table::AV_NAMES;
 
-fn squash(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace() && *c != '_').flat_map(char::to_lowercase).collect()
+fn squash(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().filter(|c| !c.is_whitespace() && *c != '_').flat_map(char::to_lowercase)
+}
+
+/// Whether two names are the same but for case, spaces and `_`. Asked of each name of a
+/// list, for the player's weapon in every frame: most differ in the first letter.
+fn same_name(a: &str, b: &str) -> bool {
+    squash(a).eq(squash(b))
 }
 
 /// An actor value code from its xEdit name (`Perception Condition`), without regard to
 /// case and spaces.
 pub fn av_by_name(name: &str) -> Option<u16> {
-    let want = squash(name);
-    AV_NAMES.iter().position(|n| squash(n) == want).map(|i| i as u16)
+    AV_NAMES.iter().position(|n| same_name(n, name)).map(|i| i as u16)
 }
 
 use fnv_script::table::SCRIPT_AV_NAMES;
@@ -59,16 +64,15 @@ pub fn av_code(g: &Game, name: &str) -> Result<u16, String> {
     if let Ok(n) = name.parse::<u16>() {
         return Ok(n);
     }
-    let want = squash(name);
     if let Some(m) = g.data.table.enums.get("actor_value") {
-        if let Some((&c, _)) = m.iter().find(|(_, n)| squash(n) == want) {
+        if let Some((&c, _)) = m.iter().find(|(_, n)| same_name(n, name)) {
             return Ok(c);
         }
     }
-    if let Some((c, _)) = SCRIPT_AV_NAMES.iter().find(|(_, n)| squash(n) == want) {
+    if let Some((c, _)) = SCRIPT_AV_NAMES.iter().find(|(_, n)| same_name(n, name)) {
         return Ok(*c);
     }
-    AV_NAMES.iter().position(|n| squash(n) == want).map(|i| i as u16).ok_or_else(|| format!("no actor value named {name:?}"))
+    av_by_name(name).ok_or_else(|| format!("no actor value named {name:?}"))
 }
 
 /// While the host runs a guest's talk (Party mode) or a guest's companion line or command,

@@ -21,7 +21,8 @@ use crate::limbs::ActorRig;
 use crate::locomotion::Locomotion;
 use bevy::prelude::*;
 use nvf_play::phys::PhysState;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 /// A character further above the ground than this is falling, game units: the step
 /// height it walks down without leaving the ground [engineering choice, as the player's

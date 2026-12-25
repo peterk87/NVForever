@@ -12,7 +12,7 @@
 use bevy::prelude::*;
 use nvf_play::coop_social::SocialMates;
 use nvf_play::emotes::MateHeads;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use crate::limbs::ActorRig;
 

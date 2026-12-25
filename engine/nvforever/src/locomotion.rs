@@ -7,8 +7,8 @@
 //! [`Locomotion::turn`] from AI. A standing actor is turned on the spot by [`TurnTo`]
 //! (actors.md §8.9), which plays its turn clip; `--actor-turn-test` ([`TurnTest`]) tries it.
 
+use bevy::ecs::nvf_share::share_chunks_mut;
 use bevy::prelude::*;
-use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
 use fnv_actor::locomotion::{choose_with_speed, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, Dir, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
 use fnv_nav::follow::{heading_delta, SPOT_TURN_RATE, SPOT_TURN_START};
 use nvf_assets::actor::{bind_clip, clip_binding, ClipSource, PreparedSkeleton};
@@ -1370,7 +1370,7 @@ pub fn drive(
     let count = jobs.len();
     let here = drive_here(count, sampled, !small_jobs());
     let kept_here = here && !drive_here(count, sampled, true);
-    let parts = if here { vec![one_chunk(&mut jobs)] } else { jobs.par_chunk_map_mut(ComputeTaskPool::get(), DRIVE_CHUNK, |_, chunk| one_chunk(chunk)) };
+    let parts = if here { vec![one_chunk(&mut jobs)] } else { share_chunks_mut(&mut jobs, DRIVE_CHUNK, one_chunk) };
     cost.here_frames += u32::from(here);
     cost.pool_frames += u32::from(!here);
     cost.kept_here_frames += u32::from(kept_here);
@@ -1847,7 +1847,7 @@ mod tests {
         let clip = Arc::new(clip);
         let skel = PreparedSkeleton {
             names: vec![Some("Scene Root".into()), Some("Bip01".into()), Some("Bip01 NonAccum".into())],
-            by_name: std::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
+            by_name: bevy::platform::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
             ..default()
         };
         let nodes = (1..=3).map(|i| Entity::from_raw_u32(i).unwrap()).collect();
@@ -1894,7 +1894,7 @@ mod tests {
         let schema_path = std::path::PathBuf::from(std::env::var_os("NVF_NIF_SCHEMA").expect("NVF_NIF_SCHEMA"));
         let schema = Schema::load_dir(&schema_path).unwrap();
         let skel = PreparedSkeleton {
-            by_name: std::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
+            by_name: bevy::platform::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
             ..default()
         };
         for (file, mv) in [("2haturnleft.kf", Move::TurnLeft), ("2haturnright.kf", Move::TurnRight), ("mtturnleft.kf", Move::TurnLeft), ("mtturnright.kf", Move::TurnRight)] {
@@ -2777,7 +2777,7 @@ mod tests {
 
     /// Clips by lower-case path, for the loaders that only call `clip()`.
     struct MockClips {
-        clips: std::collections::HashMap<String, Arc<nvf_assets::anim_play::Clip>>,
+        clips: bevy::platform::collections::HashMap<String, Arc<nvf_assets::anim_play::Clip>>,
     }
     impl ClipSource for MockClips {
         fn data(&self) -> &nvf_assets::data::GameData {
@@ -2819,7 +2819,7 @@ mod tests {
         let folder = r"meshes\creatures\mirelurkking";
         let candidates: Vec<String> = fnv_actor::locomotion::idle_fallbacks(folder, Body::Male);
         // Only the swimming idle there: it holds the pose.
-        let mut src = MockClips { clips: std::collections::HashMap::from([(format!(r"{folder}\swimidle.kf"), dummy_clip("Idle_Swim"))]) };
+        let mut src = MockClips { clips: bevy::platform::collections::HashMap::from([(format!(r"{folder}\swimidle.kf"), dummy_clip("Idle_Swim"))]) };
         let mut s = calm.clone();
         assert_eq!(s.fill_missing_idle(&mut src, &skel, &candidates).as_deref(), Some(r"meshes\creatures\mirelurkking\swimidle.kf"));
         assert_eq!(s.clips[&Move::Idle].path, r"meshes\creatures\mirelurkking\swimidle.kf");
@@ -2847,7 +2847,7 @@ mod tests {
     #[test]
     fn a_set_with_its_idle_keeps_it() {
         let mut s = ClipSet::clone(&set());
-        let mut src = MockClips { clips: std::collections::HashMap::from([(r"x\h2hidle.kf".to_string(), dummy_clip("H2HIdle"))]) };
+        let mut src = MockClips { clips: bevy::platform::collections::HashMap::from([(r"x\h2hidle.kf".to_string(), dummy_clip("H2HIdle"))]) };
         assert_eq!(s.fill_missing_idle(&mut src, &PreparedSkeleton::default(), &[r"x\h2hidle.kf".to_string()]), None);
         assert_eq!(s.clips[&Move::Idle].path, "mtIdle.kf");
     }
@@ -2855,7 +2855,7 @@ mod tests {
     #[test]
     fn swim_stance_replacements_match_both_swimmt_and_swim_prefixes() {
         let mut src = MockClips {
-            clips: std::collections::HashMap::from([
+            clips: bevy::platform::collections::HashMap::from([
                 ("meshes\\custom\\swimmtforward.kf".into(), dummy_clip("SwimMTForward")),
                 ("meshes\\custom\\swimidle.kf".into(), dummy_clip("SwimIdle")),
                 ("meshes\\custom\\mtforward.kf".into(), dummy_clip("Forward")),

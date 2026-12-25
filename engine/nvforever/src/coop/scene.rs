@@ -76,7 +76,7 @@ use nvf_coop::net::{self, Place, SceneView};
 use nvf_play::loading::{Loading, TravelRequest};
 use nvf_play::player::Player;
 use nvf_play::{Location, Travel};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// A host's scene not heard for this long (seconds) holds nothing.
 const STALE: f32 = 3.0;

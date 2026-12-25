@@ -49,6 +49,7 @@
 //! - Not built: the angle threshold, parallax, alpha testing (every decal is blended),
 //!   the height range, decals on water.
 
+use fnv_sim::form::FormSet;
 use bevy::camera::visibility::RenderLayers;
 use bevy::math::{Affine2, Affine3A};
 use bevy::pbr::decal::{ForwardDecal, ForwardDecalMaterial, ForwardDecalMaterialExt};
@@ -62,7 +63,8 @@ use nvf_play::sfx::Sfx;
 use bevy::mesh::skinning::SkinnedMesh;
 use nvf_assets::actor::{skin_weights, LimbShape};
 use nvf_play::RefVisual;
-use std::collections::{HashMap, HashSet, VecDeque};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::VecDeque;
 
 use crate::limbs::ActorRig;
 use crate::world::{CellEntity, Streamer, WorldRoot};
@@ -308,7 +310,7 @@ struct Decals {
     live: VecDeque<Live>,
     rng: SplitMix,
     /// IPCTs whose first decal was reported.
-    reported: HashSet<FormId>,
+    reported: FormSet,
     placed: u32,
     on_actors: u32,
     near_another: u32,
@@ -342,7 +344,7 @@ impl Default for Decals {
         Decals {
             live: VecDeque::new(),
             rng: SplitMix(0xDEC0),
-            reported: HashSet::new(),
+            reported: Default::default(),
             placed: 0,
             on_actors: 0,
             near_another: 0,
@@ -376,7 +378,7 @@ impl Plugin for DecalsPlugin {
 }
 
 /// The texture path as the texture cache takes it.
-fn texture_path(t: &str) -> String {
+pub(crate) fn texture_path(t: &str) -> String {
     let path = t.replace('/', "\\").to_ascii_lowercase();
     if path.starts_with("textures\\") {
         path

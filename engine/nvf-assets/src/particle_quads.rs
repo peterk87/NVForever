@@ -274,8 +274,8 @@ impl QuadPart {
 
 fn record(words: [u32; 13]) -> [u8; RECORD_BYTES] {
     let mut out = [0; RECORD_BYTES];
-    for (to, word) in out.chunks_exact_mut(4).zip(words) {
-        to.copy_from_slice(&word.to_ne_bytes());
+    for (to, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *to = word.to_ne_bytes();
     }
     out
 }

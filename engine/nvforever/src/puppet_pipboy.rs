@@ -20,7 +20,7 @@ use fnv_game::idles::IdleSource;
 use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
 use nvf_assets::model::ModelCtx;
 use crate::pipboy_check::{upper_clip, CheckKeys};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// The third-person idle of a character looking at its Pip-Boy [observed: FalloutNV.esm

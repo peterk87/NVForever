@@ -126,6 +126,7 @@ use crate::world::{self, SpawnMode, StreamStats, Streamer, WorldData, WorldRoot}
 use bevy::camera::visibility::VisibilityRange;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy::tasks::{futures::check_ready, Task};
 use fnv_esm::{LoadOrder, Schema as EsmSchema};
@@ -133,7 +134,7 @@ use fnv_world::alt_textures::AltTexture;
 use fnv_world::placed::{base_object, placement_visible_when_distant, BaseObject, Placement};
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1046,9 +1047,9 @@ pub fn admits(b: Budget, predecessor: u64, tris: u64, cap: u64) -> bool {
 }
 
 /// The references whose model override came or went between `seen` and `now`.
-pub fn override_changes(seen: &HashSet<u32>, now: &HashMap<u32, String>) -> HashSet<u32> {
-    let mut out: HashSet<u32> = seen.iter().filter(|r| !now.contains_key(r)).copied().collect();
-    out.extend(now.keys().filter(|r| !seen.contains(r)));
+pub fn override_changes(seen: &HashSet<u32>, now: &bevy::platform::collections::HashMap<u32, String>) -> HashSet<u32> {
+    let mut out: HashSet<u32> = seen.iter().filter(|r| !now.contains_key(*r)).copied().collect();
+    out.extend(now.keys().filter(|r| !seen.contains(*r)));
     out
 }
 
@@ -1343,9 +1344,9 @@ pub fn stream(
         }
     }
     // Cells not drawn yet nearest first, then cells to build again.
-    let mut todo: Vec<(Grid, bool)> = want.iter().filter(|c| !st.cells.contains_key(c) && !st.spawning.contains_key(c)).map(|&c| (c, false)).collect();
+    let mut todo: Vec<(Grid, bool)> = want.iter().filter(|c| !st.cells.contains_key(*c) && !st.spawning.contains_key(*c)).map(|&c| (c, false)).collect();
     todo.sort_by_key(|&(c, _)| (cover(&c).is_some(), order_key(c, centre)));
-    let mut again: Vec<Grid> = st.rebuild.iter().filter(|c| !st.spawning.contains_key(c)).copied().collect();
+    let mut again: Vec<Grid> = st.rebuild.iter().filter(|c| !st.spawning.contains_key(*c)).copied().collect();
     again.sort_by_key(|&c| order_key(c, centre));
     todo.extend(again.into_iter().map(|c| (c, true)));
     let simulated = sim.is_some();
@@ -1653,7 +1654,7 @@ fn rejudge(commands: &mut Commands, st: &mut DistantState, now: Stamp, blocks: &
     if scan {
         queue_rebuilds(st, now, blocks, cover, deadline);
     }
-    let unlisted: Vec<Grid> = st.rebuild.iter().filter(|c| !st.listed.contains_key(c) && !st.spawning.contains_key(c)).copied().collect();
+    let unlisted: Vec<Grid> = st.rebuild.iter().filter(|c| !st.listed.contains_key(*c) && !st.spawning.contains_key(*c)).copied().collect();
     if unlisted.is_empty() {
         return;
     }
@@ -3545,12 +3546,12 @@ pub(crate) mod tests {
     #[test]
     fn a_change_of_cover_with_the_same_count_wakes_the_queue() {
         let mut streamer = test_streamer();
-        streamer.loaded = HashMap::from([((1, 2), Entity::PLACEHOLDER)]);
+        streamer.loaded = [((1, 2), Entity::PLACEHOLDER)].into();
         let ring = FullDetailRing::default();
         let wait = FadeWait { loaded: vec![(1, 2)], ring: Vec::new(), simulated: true };
         assert!(wait.matches(&streamer, &ring, true));
         assert!(!wait.matches(&streamer, &ring, false));
-        streamer.loaded = HashMap::from([((2, 1), Entity::PLACEHOLDER)]);
+        streamer.loaded = [((2, 1), Entity::PLACEHOLDER)].into();
         assert!(!wait.matches(&streamer, &ring, true));
     }
 
@@ -3839,7 +3840,7 @@ pub(crate) mod tests {
         assert_ne!(with, plain, "cleared: rebuilt, drawn again");
         // The changes, both ways.
         let seen: HashSet<u32> = [2, 5].into();
-        let now: HashMap<u32, String> = [(5, "a".to_string()), (9, "b".to_string())].into();
+        let now: bevy::platform::collections::HashMap<u32, String> = [(5, "a".to_string()), (9, "b".to_string())].into();
         assert_eq!(override_changes(&seen, &now), [2, 9].into(), "2 cleared, 9 applied, 5 unchanged");
         assert!(override_changes(&seen, &[(2, String::new()), (5, String::new())].into()).is_empty());
         // The cells holding them are marked, drawn or being spawned.

@@ -4,7 +4,8 @@ use bevy::{
     image::{ImageFilterMode, ImageSampler},
     prelude::*,
 };
-use std::{collections::HashSet, sync::atomic::Ordering};
+use bevy::platform::collections::HashSet;
+use std::{sync::atomic::Ordering};
 
 /// The most a texture that holds no colours (a normal map, a mask) is filtered by, from
 /// `NVF_ANISO_NORMALS=<1..16>`: 16, so no limit of its own, when unset. Its detail is read

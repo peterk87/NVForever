@@ -30,7 +30,7 @@ use nvf_play::fade::Fading;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::RefVisual;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use crate::world::WorldData;
 
@@ -76,7 +76,7 @@ fn release_swapped(time: Res<Time<Real>>, mut swapped: ResMut<Swapped>, trim: Op
     }
     let s = &mut *swapped;
     if nvf_assets::release::retain_held(&mut s.made, 1) > 0 {
-        let kept: std::collections::HashSet<AssetId<NifMaterial>> = s.made.values().map(Handle::id).collect();
+        let kept: bevy::platform::collections::HashSet<AssetId<NifMaterial>> = s.made.values().map(Handle::id).collect();
         s.original.retain(|copy, _| kept.contains(copy));
     }
 }

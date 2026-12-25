@@ -5,7 +5,7 @@
 //! File-local FormIDs never leave the loaders (`forms`, `refs`).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::str::FromStr;
@@ -39,6 +39,9 @@ impl Hasher for FastFormIdHasher {
 
 /// [`HashMap`] keyed by [`FormId`] with [`FastFormIdHasher`].
 pub type FormMap<V> = HashMap<FormId, V, BuildHasherDefault<FastFormIdHasher>>;
+
+/// [`HashSet`] of [`FormId`]s with [`FastFormIdHasher`].
+pub type FormSet = HashSet<FormId, BuildHasherDefault<FastFormIdHasher>>;
 
 /// [`FastFormIdHasher`] for a pair of [`FormId`]s: each half is mixed into the other.
 #[derive(Default)]

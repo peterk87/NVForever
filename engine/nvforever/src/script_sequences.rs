@@ -12,7 +12,7 @@ use nvf_assets::anim_blend::AdditivePose;
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Clone)]

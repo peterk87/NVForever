@@ -11,7 +11,7 @@ use nvf_assets::anim_play::Playing;
 use nvf_assets::model::PreparedModel;
 use nvf_play::doors::{initial_open, DoorTiming, Doors};
 use nvf_play::sim::SimState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// On the root of a drawn door that opens in place.

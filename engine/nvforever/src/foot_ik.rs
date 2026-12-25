@@ -45,7 +45,7 @@ use nvf_play::combat::is_dead;
 use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
 use nvf_play::space;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// Feet are placed only on actors this near the camera, game units (about 36 m), the
 /// head tracking's reach [design].

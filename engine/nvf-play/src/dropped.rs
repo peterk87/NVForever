@@ -42,7 +42,8 @@ use fnv_sim::FormId;
 use fnv_world::transform::{mul, ref_rotation, transpose};
 use fnv_world::{cell_of, WorldIndex};
 use nvf_assets::model::ModelCtx;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The render cell a created reference belongs to: its interior cell, or the exterior
 /// grid square containing its position in its cell's worldspace (the rule render

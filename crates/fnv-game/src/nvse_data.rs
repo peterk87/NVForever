@@ -2,6 +2,7 @@
 //! [documented: their pages; observed: the peer's nvse-data and nvse-inv probes in the
 //! original game, 2026-10-26].
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -55,7 +56,7 @@ impl Game<'_> {
         self.clones_revision
     }
 
-    pub fn clones(&self) -> &std::collections::HashMap<FormId, FormId> {
+    pub fn clones(&self) -> &FormMap<FormId> {
         &self.clones
     }
 

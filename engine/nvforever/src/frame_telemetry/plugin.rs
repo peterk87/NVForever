@@ -10,7 +10,7 @@ use bevy::prelude::*;
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::{PresentMode, PrimaryWindow};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, TryLockError};

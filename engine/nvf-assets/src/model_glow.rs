@@ -39,7 +39,7 @@ use bevy::prelude::AlphaMode;
 use fnv_dds::{to_rgba8, Dds, Format};
 use fnv_nif::scene::{scene_objects, Decoded, SceneObject, SHAPE_TYPES};
 use fnv_nif::NifFile;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The widest glowing shape (bounding-sphere radius, game units) that counts as a light
 /// [design: a lamp's glow card or bulb is tens of units; 512 is an eighth of a cell].

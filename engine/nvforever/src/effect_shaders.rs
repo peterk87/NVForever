@@ -65,7 +65,7 @@ use nvf_assets::nif_material::nif_material;
 use nvf_assets::NifMaterial;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 use crate::world::WorldData;
 
@@ -463,7 +463,7 @@ fn play(
     let wanted: HashSet<Source> = want.iter().map(|w| w.0).collect();
 
     // Ends: stopped, the effect over, or its time up.
-    let mut ended: Vec<(Source, &'static str)> = st.active.keys().filter(|k| !wanted.contains(k)).map(|k| (*k, "stopped")).collect();
+    let mut ended: Vec<(Source, &'static str)> = st.active.keys().filter(|k| !wanted.contains(*k)).map(|k| (*k, "stopped")).collect();
     for (k, a) in &st.active {
         if a.until.is_some_and(|u| now - a.since >= u) {
             ended.push((*k, "its time is up"));
@@ -565,7 +565,7 @@ fn play(
                 sets.entry(a.on).or_default().push(a.shader.edid.clone());
             }
         }
-        let gone_refs: Vec<u32> = st.script_sets.keys().filter(|r| !sets.contains_key(r)).copied().collect();
+        let gone_refs: Vec<u32> = st.script_sets.keys().filter(|r| !sets.contains_key(*r)).copied().collect();
         for r in gone_refs {
             st.script_sets.remove(&r);
             info!("effect shaders by script on {}: none", game.data.name(FormId(r)));

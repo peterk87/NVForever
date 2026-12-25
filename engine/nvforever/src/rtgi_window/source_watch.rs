@@ -601,7 +601,7 @@ mod tests {
         };
         use nvf_assets::{ModelCache, NifMaterial, TextureCache};
         use nvf_play::RefVisual;
-        use std::collections::HashSet;
+        use bevy::platform::collections::HashSet;
 
         let mut w = World::new();
         w.init_resource::<Assets<Mesh>>();

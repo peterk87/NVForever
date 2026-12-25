@@ -6,10 +6,10 @@
 //! level-up menu reads [`LevelUpAsk`], the pause menu [`State::pause_asks`], the shots
 //! the tracer and hitscan switches, the blasts register [`LiveExplosion`]s.
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 fn form(args: &[XVal], k: usize) -> Option<FormId> {
     match args.get(k)? {
@@ -89,7 +89,7 @@ pub struct State {
     /// settings, 4 help); the engine opens the pause menu on each new count.
     pub pause_asks: u64,
     pub pause_mode: u8,
-    pub explosions: HashMap<FormId, LiveExplosion>,
+    pub explosions: FormMap<LiveExplosion>,
     /// [`Game::take_removed_explosions`].
     pub(crate) removed: Vec<FormId>,
     /// SetForceDrawHitscanProjectiles: hitscan shots drawn as in VATS.

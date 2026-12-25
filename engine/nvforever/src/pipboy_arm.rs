@@ -388,7 +388,7 @@ pub(crate) struct Swapped {
     /// Glow nodes/meshes whose `NifHidden` was temporarily cleared while raised, mapped to the
     /// `NifHiddenRevision` observed when cleared so switching away or lowering restores `NifHidden`
     /// only if no script has written bit 0 since [hypothesis, #6697].
-    cleared_glow_hidden: std::collections::HashMap<Entity, u64>,
+    cleared_glow_hidden: bevy::platform::collections::HashMap<Entity, u64>,
     reported: bool,
 }
 
@@ -690,7 +690,7 @@ pub(crate) fn show_screen(
     };
     let on_arm = pip.on_arm();
     let mut lit: [bool; 3] = default();
-    let mut keep_unhidden: std::collections::HashSet<Entity> = default();
+    let mut keep_unhidden: bevy::platform::collections::HashSet<Entity> = default();
     for (e, p, _) in &parts {
         let shown = match *p {
             PipBoyPart::Glow(page) => glow_lit(&pip, page),

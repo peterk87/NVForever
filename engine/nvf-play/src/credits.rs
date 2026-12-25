@@ -45,7 +45,7 @@ use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use nvf_assets::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// How fast the credits roll, interface units (the screen is 960 high) a second [design].
 pub const SPEED: f32 = 60.0;

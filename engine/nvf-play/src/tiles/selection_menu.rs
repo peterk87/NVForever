@@ -10,7 +10,7 @@ use crate::chargen::TileAct;
 use bevy::prelude::{info, warn, Res, ResMut, Resource};
 use fnv_sim::FormId;
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 #[derive(Clone, Copy)]
 pub(super) struct Paths {

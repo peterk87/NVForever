@@ -52,7 +52,7 @@ use bevy::transform::TransformSystems;
 use fnv_actor::locomotion::{Move, STAND_SPEED};
 use fnv_sim::FormId;
 use nvf_assets::actor::PreparedSkeleton;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 /// The most the lower body turns either way, radians: 40°, as the player's diagonal turn

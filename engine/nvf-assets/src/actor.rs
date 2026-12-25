@@ -48,7 +48,7 @@ use bevy::prelude::*;
 use fnv_nif::scene::{scene_objects, Decoded, SceneObject};
 use fnv_nif::{NifFile, Value};
 use bevy::tasks::{block_on, futures::check_ready, IoTaskPool, Task, TaskPool};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod skin_attachment;
@@ -315,7 +315,7 @@ pub struct ActorParts {
     /// The same textures decoded on a worker thread instead ([`actor_texture_warm`]):
     /// whether the colour texture decoded, by resolved path.
     texture_warms: HashMap<String, Task<bool>>,
-    textures_unread: std::collections::HashSet<String>,
+    textures_unread: bevy::platform::collections::HashSet<String>,
     pub failures: Vec<String>,
 }
 
@@ -485,7 +485,7 @@ fn fetch(data: &GameData, path: &str) -> Fetched {
     let nif = decode(data, path);
     let mut textures = Vec::new();
     if let Ok((file, _, dec)) = &nif {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = bevy::platform::collections::HashSet::new();
         for (i, b) in file.blocks.iter().enumerate() {
             let Some(Ok(set)) = dec.blocks.get(i).filter(|_| b.type_name == "BSShaderTextureSet") else { continue };
             for t in crate::nif_spawn::text_list(set, "textures").iter().filter(|t| !t.is_empty()) {
@@ -855,7 +855,7 @@ fn partition_is_cap(cap_shape: bool, flag_clear: bool, body_part: u16) -> bool {
 /// is written once per model and shape, not each time the part is prepared again after a
 /// release).
 fn first_mixed_report(path: &str, block: usize) -> bool {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, usize)>>> = std::sync::OnceLock::new();
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<bevy::platform::collections::HashSet<(String, usize)>>> = std::sync::OnceLock::new();
     SEEN.get_or_init(Default::default).lock().is_ok_and(|mut s| s.insert((path.to_string(), block)))
 }
 

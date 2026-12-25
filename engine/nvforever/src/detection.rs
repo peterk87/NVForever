@@ -128,8 +128,8 @@ use crate::locomotion::Dying;
 use crate::ragdoll::Corpse;
 use crate::sky::SkyState;
 use crate::world::{bevy_to_game, WorldData};
+use bevy::ecs::nvf_share::share_chunks;
 use bevy::prelude::*;
-use bevy::tasks::{ComputeTaskPool, ParallelSlice};
 use fnv_combat::data::WeaponStats;
 use fnv_game::awareness::{Change, DetectionEvent, EventType, State};
 use fnv_game::detection::{Band, Settings, Situation, SoundLevel};
@@ -145,7 +145,8 @@ use nvf_play::player::{MoveIntent, Player, EYE_HEIGHT};
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
 use nvf_play::{Location, PlayerCamera};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use nvf_play::flashlight::Flashlight;
 
 /// The game's Pip-Boy light, PipboyLight640: the light the base effect PipLight
@@ -414,7 +415,7 @@ struct Person {
 /// strength) on `chest`, when `id` is among the lit puppets.
 fn puppet_light(
     pip: Option<(f32, f32)>,
-    lit: Option<&std::collections::HashSet<u32>>,
+    lit: Option<&bevy::platform::collections::HashSet<u32>>,
     id: u32,
     chest: [f32; 3],
 ) -> Option<([f32; 3], f32, f32)> {
@@ -795,7 +796,7 @@ fn clear_sights(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mu
     }
     let here = cast_here(rays.len(), if sight_on_main() { counts.line_ns } else { 0.0 });
     let began = std::time::Instant::now();
-    let parts = if here { vec![one(rays)] } else { rays.par_chunk_map(ComputeTaskPool::get(), RAY_CHUNK, |_, chunk| one(chunk)) };
+    let parts = if here { vec![one(rays)] } else { share_chunks(rays, RAY_CHUNK, one) };
     let took = began.elapsed();
     if here {
         // Lately: an eighth of each new group's cost a line, so that one interrupted by
@@ -1450,7 +1451,7 @@ fn measure(
             let shared: &fnv_game::game::Game = g;
             let answer = |chunk: &[(FormId, FormId)]| chunk.iter().filter_map(|&(a, b)| shared.round_hostility(a, b).map(|h| ((a, b), h))).collect::<Vec<_>>();
             let answers: Vec<((FormId, FormId), bool)> =
-                if asks.len() < PARALLEL_HOSTILITY { answer(&asks) } else { asks.par_chunk_map(ComputeTaskPool::get(), HOSTILITY_CHUNK, |_, chunk| answer(chunk)).into_iter().flatten().collect() };
+                if asks.len() < PARALLEL_HOSTILITY { answer(&asks) } else { share_chunks(&asks, HOSTILITY_CHUNK, answer).into_iter().flatten().collect() };
             g.keep_round_hostility(answers);
         }
         // The lines of sight, cast at once (`sights`): the detector's eyes to the target's
@@ -1957,7 +1958,7 @@ mod tests {
     /// Where a group is cast changes none of its answers.
     #[test]
     fn sight_lines_are_the_same_on_this_thread_and_on_the_pool() {
-        ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let mut phys = PhysState::default();
         for i in (0..100).step_by(3) {
             assert!(phys.world.add_static_box(0x100 + i, [i as f32 * 50.0, 200.0, 0.0], [10.0, 10.0, 60.0]));
@@ -2042,7 +2043,7 @@ mod tests {
     fn a_lit_puppet_alone_gets_the_chest_light() {
         let pip = Some((300.0, 0.8));
         let chest = [1.0, 2.0, 3.0];
-        let lit: std::collections::HashSet<u32> = [7].into();
+        let lit: bevy::platform::collections::HashSet<u32> = [7].into();
         assert_eq!(puppet_light(pip, Some(&lit), 7, chest), Some((chest, 300.0, 0.8)));
         assert_eq!(puppet_light(pip, Some(&lit), 8, chest), None, "an unlit puppet");
         assert_eq!(puppet_light(pip, None, 7, chest), None, "nobody lit");

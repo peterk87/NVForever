@@ -71,6 +71,7 @@
 //!   `BSRefractionStrengthController` keys play with the effect clip.
 //! - **Impact decals.** The decal an impact leaves is drawn by `crate::decals`.
 
+use fnv_sim::form::FormSet;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
@@ -84,7 +85,8 @@ use nvf_play::combat::{CasingFx, Combat, ExplosionFx, ExplosionLook, ImpactFx, S
 use nvf_play::phys::PhysState;
 use fnv_sim::FormId;
 use nvf_play::sfx::{PlaySound, Sfx};
-use std::collections::{HashMap, HashSet, VecDeque};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::light_shadows::{ShadowSource, SourceKind};
@@ -222,7 +224,7 @@ struct ShotFx {
     /// Model paths that were reported.
     reported: HashSet<String>,
     /// PROJs whose flying model's heading was reported ([`draw_flying`]).
-    headed: HashSet<FormId>,
+    headed: FormSet,
     flashes: u32,
     lights: u32,
     /// Other actors' flashes: under their weapon's muzzle marker, and where the shot
@@ -230,11 +232,11 @@ struct ShotFx {
     actor_flashes_muzzle: u32,
     actor_flashes_at_shot: u32,
     /// Weapons drawn on other actors whose flash and projectile models were loaded.
-    actor_weapons_loaded: HashSet<fnv_sim::FormId>,
+    actor_weapons_loaded: FormSet,
     /// Weapons drawn on other actors whose impact data sets were queued for warming.
-    actor_impact_weapons_loaded: HashSet<FormId>,
+    actor_impact_weapons_loaded: FormSet,
     /// Impact data sets (IPDS) whose impact models were queued for warming.
-    impact_sets_loaded: HashSet<FormId>,
+    impact_sets_loaded: FormSet,
     /// Normalized effect model paths already queued for warming.
     impact_models_queued: HashSet<String>,
     projectiles: u32,
@@ -679,7 +681,7 @@ fn flash(
     mut flash_lights: Query<(&mut FlashLight, &mut PointLight)>,
     root: Query<Entity, With<WorldRoot>>,
     muzzles: Query<(Entity, &Muzzle, &GlobalTransform)>,
-    mut told: Local<HashSet<fnv_sim::FormId>>,
+    mut told: Local<FormSet>,
     script: Option<Res<nvf_play::script::ScriptState>>,
 ) {
     let dt = time.delta_secs();

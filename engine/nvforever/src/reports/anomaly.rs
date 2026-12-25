@@ -33,7 +33,8 @@
 
 use super::summary::Summary;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use bevy::platform::collections::HashMap;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;

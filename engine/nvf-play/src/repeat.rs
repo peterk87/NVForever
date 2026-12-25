@@ -23,7 +23,7 @@ use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use nvf_assets::GameData;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// The most texels a baked image holds; a larger box keeps Bevy's tiling [design: a
 /// mod's tiled background may cover the screen].

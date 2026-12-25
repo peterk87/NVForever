@@ -134,8 +134,8 @@ fn show_hits_and_deaths(
     let mod_reacts = |id: u32| own_reactions.contains(&id);
     let holds = motion.as_deref().map(|m| m.death_holds.clone()).unwrap_or_default();
     let filmed = vats.as_deref().is_some_and(|v| v.active()) || kill_cam.as_deref().is_some_and(|k| k.active());
-    let cut: std::collections::HashSet<u32> = dismembered.read().map(|d| d.form_id).collect();
-    let mut held_now: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let cut: bevy::platform::collections::HashSet<u32> = dismembered.read().map(|d| d.form_id).collect();
+    let mut held_now: bevy::platform::collections::HashSet<u32> = bevy::platform::collections::HashSet::new();
     let fresh: Vec<ActorHit> = hits.read().copied().collect();
     let forcing: Vec<ForcedHitReaction> = forced.read().copied().collect();
     let now = time.elapsed_secs();

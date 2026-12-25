@@ -429,7 +429,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("textures\\interface")).unwrap();
         std::fs::write(dir.join("textures\\interface\\interfaceshared0.dds"), &dds).unwrap();
         let data = nvf_assets::GameData::new(Arc::new(fnv_vfs::Vfs::open(&dir, &[]).unwrap()), Arc::new(fnv_nif::Schema::default()));
-        let mut atlas = std::collections::HashMap::new();
+        let mut atlas = bevy::platform::collections::HashMap::new();
         atlas.insert(
             "glow_hud_comp_direction_strip.dds".into(),
             crate::interface::AtlasPiece { atlas: "interfaceshared0.dds".into(), rect: [0.0, 0.5, 0.25, 4.0 / 4096.0] },

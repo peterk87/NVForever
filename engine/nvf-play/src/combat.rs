@@ -124,6 +124,7 @@
 //!   unless [`HitMarks`] says so: a cross at each impact and a line from the muzzle
 //!   along each hitscan shot.
 
+use fnv_sim::form::{FormMap, FormSet};
 use fnv_util::words::tr;
 use bevy::prelude::*;
 use fnv_combat::attack::{ClipTiming, Cycle, Event, Input, Phase, Timing};
@@ -139,7 +140,7 @@ use fnv_combat::vec::{self, V3};
 use fnv_combat::{shot, CombatForms, CombatTuning, Rules};
 use fnv_phys::{layers, Filter, Key, Owner, PhysWorld};
 use fnv_sim::FormId;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 use crate::activate::HudMessage;
 use crate::sfx::{LoopSound, PlaySound, ScaledSound, Sfx};
@@ -345,9 +346,9 @@ pub struct BlockedBlow {
 #[derive(Debug, Clone, Default)]
 pub struct CoopGuards {
     /// Each guest stand-in holding a block now, and the way it faces (horizontal, game space).
-    pub guests: HashMap<FormId, [f32; 2]>,
+    pub guests: FormMap<[f32; 2]>,
     /// Until when (`Combat::time`) a stand-in cannot block: a power attack broke its block.
-    pub down_until: HashMap<FormId, f32>,
+    pub down_until: FormMap<f32>,
     /// Stand-ins whose block stopped a blow since co-op last took them: it counts each for
     /// the other players' copies of that block (`PlayerState::blocks` in the co-op protocol).
     pub blocked: Vec<FormId>,
@@ -1724,7 +1725,7 @@ pub struct Combat {
     /// script caller source actor (for `PlaceAtMe` blasts without a weapon `Cause`).
     boom: Vec<QueuedBlast>,
     /// The explosions Meltdown gives off, for the No Self Meltdown Damage tweak [design: docs/design/tweaks.md].
-    meltdowns: HashSet<FormId>,
+    meltdowns: FormSet,
     /// The mines that went off and whose blast has not been queued for showing yet: its
     /// explosion and place. A mine's blast is not sent to the other co-op players
     /// ([`ExplosionFx::shared`]).
@@ -1777,7 +1778,7 @@ pub struct Combat {
     script_shots: Vec<ActorFire>,
     /// People blocking now and the way each faces (horizontal, game space): the engine's
     /// combat AI says each frame (docs/design/combat-ai.md §14.3).
-    pub guarding: HashMap<FormId, [f32; 2]>,
+    pub guarding: FormMap<[f32; 2]>,
     /// Blows blocked since the combat AI last took them.
     pub blocked_blows: Vec<BlockedBlow>,
     /// Until when (`time`) the player cannot block: a power attack broke its block.
@@ -1923,7 +1924,7 @@ impl Combat {
             swings: Melee::default(),
             blows: 0,
             boom: Vec::new(),
-            meltdowns: HashSet::new(),
+            meltdowns: Default::default(),
             mine_blasts: Vec::new(),
             debris: Vec::new(),
             phase4b: None,
@@ -1947,7 +1948,7 @@ impl Combat {
             next_visual: 0,
             pending: Vec::new(),
             script_shots: Vec::new(),
-            guarding: HashMap::new(),
+            guarding: Default::default(),
             blocked_blows: Vec::new(),
             fresh_reload: false,
             guard_down_until: 0.0,
@@ -3231,13 +3232,15 @@ fn perk_speed(c: Res<Combat>, mut anim: ResMut<WeaponAnim>, mut script: Option<R
         anim.equip_rate = eq;
     }
     let (Some(mut speed), Some(rt)) = (speed, script.as_deref_mut().and_then(|s| s.rt.as_mut())) else { return };
-    let (want, by) = with_world(rt, &mut sim, |rt| {
+    let now = speed.0;
+    // The perks' names only for the line that tells of a change.
+    let news = with_world(rt, &mut sim, |rt| {
         let g = &mut rt.game;
         let (v, applied) = g.entry_point(FormId::PLAYER_REF, fnv_game::perks::MODIFY_RUN_SPEED, 1.0);
-        (v as f32, applied.iter().map(|a| g.data.name(a.perk)).collect::<Vec<_>>())
+        let want = (v as f32).clamp(0.1, 5.0);
+        ((now - want).abs() > 1e-4).then(|| (want, applied.iter().map(|a| g.data.name(a.perk)).collect::<Vec<_>>()))
     });
-    let want = want.clamp(0.1, 5.0);
-    if (speed.0 - want).abs() > 1e-4 {
+    if let Some((want, by)) = news {
         speed.0 = want;
         if by.is_empty() {
             info!("movement: no Modify Run Speed perks apply: the player moves at 100%");
@@ -4237,7 +4240,7 @@ struct PhysView<'a> {
     npcs: Vec<Key>,
     actors: Vec<(ActorId, V3, f32)>,
     /// Published scaled BBX widths used by actor blocking [design, #2535].
-    actor_block_radii: &'a HashMap<u32, f32>,
+    actor_block_radii: &'a crate::phys::BlockRadii,
     /// The corpses whose ragdoll took over from their hit volume (`crate::hitvol`), with
     /// their trunk's centre and the radius of their bodies' bounds: only blasts reach them
     /// ([`CombatWorld::blast_targets_near`], #2346).
@@ -6473,8 +6476,8 @@ fn apply_hit_in_vats(
 /// animation type (`0..=2` = HandToHand / 1H Melee / 2H Melee) and weapon skill
 /// (`38` = Melee Weapons, `45` = Unarmed) rather than target blocking state.
 fn classify_pre_damage_kind(
-    weapon_anim_types: &std::collections::HashMap<FormId, i64>,
-    weapon_skills: &std::collections::HashMap<FormId, i64>,
+    weapon_anim_types: &FormMap<i64>,
+    weapon_skills: &FormMap<i64>,
     info: &HitInfo,
     has_blast: bool,
 ) -> fnv_codemod::phase2b1::DamageKind {
@@ -8080,7 +8083,7 @@ fn placed_charges(forms: &CombatForms, sim: &SimState, phys: &PhysState, actor: 
 /// MarkForDelete cancels a Ghost without a live flight or pending hit.
 /// Cancellation at the next consumer is an engineering policy, not native timing.
 fn retire_deleted_shots(c: &mut Combat, game: &mut fnv_game::game::Game<'_>) {
-    let mut gone: std::collections::HashSet<FormId> = c.flying.iter().filter_map(|f| f.rref)
+    let mut gone: FormSet = c.flying.iter().filter_map(|f| f.rref)
         .chain(c.pending.iter().filter_map(|p| p.rref))
         .filter(|&r| game.world.peek(r).is_some_and(|s| s.shot && s.deleted()))
         .collect();
@@ -10838,7 +10841,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
-                meltdowns: HashSet::new(),
+                meltdowns: Default::default(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
             phase4b: None,
@@ -10862,7 +10865,7 @@ mod tests {
                 next_visual: 0,
                 pending: Vec::new(),
                 script_shots: Vec::new(),
-                guarding: HashMap::new(),
+                guarding: Default::default(),
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
                 guard_down_until: 0.0,
@@ -11127,7 +11130,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
-                meltdowns: HashSet::new(),
+                meltdowns: Default::default(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
             phase4b: None,
@@ -11151,7 +11154,7 @@ mod tests {
                 next_visual: 0,
                 pending: Vec::new(),
                 script_shots: Vec::new(),
-                guarding: HashMap::new(),
+                guarding: Default::default(),
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
                 guard_down_until: 0.0,
@@ -11522,7 +11525,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
-                meltdowns: HashSet::new(),
+                meltdowns: Default::default(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
             phase4b: None,
@@ -11546,7 +11549,7 @@ mod tests {
                 next_visual: 0,
                 pending: Vec::new(),
                 script_shots: Vec::new(),
-                guarding: HashMap::new(),
+                guarding: Default::default(),
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
                 guard_down_until: 0.0,
@@ -11872,7 +11875,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
-                meltdowns: HashSet::new(),
+                meltdowns: Default::default(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
             phase4b: None,
@@ -11896,7 +11899,7 @@ mod tests {
                 next_visual: 0,
                 pending: Vec::new(),
                 script_shots: Vec::new(),
-                guarding: HashMap::new(),
+                guarding: Default::default(),
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
                 guard_down_until: 0.0,
@@ -12152,8 +12155,8 @@ mod tests {
         #[test]
         fn classify_pre_damage_kind_distinguishes_melee_unarmed_and_ballistic() {
             use fnv_codemod::phase2b1::DamageKind;
-            let mut anim_types = std::collections::HashMap::new();
-            let mut skills = std::collections::HashMap::new();
+            let mut anim_types = FormMap::default();
+            let mut skills = FormMap::default();
             let sword = FormId(0x1001);
             let fist_weapon = FormId(0x1002);
             let rifle = FormId(0x1003);

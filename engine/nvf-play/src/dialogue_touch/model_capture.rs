@@ -15,7 +15,7 @@ struct Fonts {
     theme: String,
     reference: Vec<Handle<Image>>,
     classic_face: Option<crate::interface::Face>,
-    matches: std::collections::HashMap<AssetId<Image>, bool>,
+    matches: bevy::platform::collections::HashMap<AssetId<Image>, bool>,
 }
 
 fn load_fonts(

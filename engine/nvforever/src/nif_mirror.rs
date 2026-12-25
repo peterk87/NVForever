@@ -21,7 +21,7 @@ use nvf_assets::{bone_overrides::BoneOverrideSystems, GameData, NifHidden, NifMa
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
 pub(crate) use nvf_play::visual_root_cache::VisualRootCache;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 pub struct NifMirrorPlugin;
 
@@ -92,7 +92,7 @@ struct PublishedModelKey {
 /// their own material since.
 #[derive(Default)]
 struct Memory {
-    logged: std::collections::HashSet<u32>,
+    logged: bevy::platform::collections::HashSet<u32>,
     // File-only models retain the explicitly legacy name-based contract.
     held: HashMap<(u32, ModelView, String), Held>,
     // Entity-backed edits live only as long as this exact model and node.
@@ -175,7 +175,7 @@ impl WatchedDrawn {
         let same = self.stamp == Some(stamp);
         if !same {
             let before = std::mem::replace(&mut self.seen, watched.map(|r| r.0).collect());
-            out.extend(self.seen.iter().filter(|r| !before.contains(r)));
+            out.extend(self.seen.iter().filter(|r| !before.contains(*r)));
             self.stamp = Some(stamp);
         }
         if !same || self.cache_revision != Some(marked_revision) {
@@ -251,7 +251,7 @@ fn file_tree(data: &GameData, model: &str) -> Vec<FileNode> {
     let objects = fnv_nif::scene::scene_objects(&file, &dec);
     let by_block: HashMap<usize, &fnv_nif::scene::SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
     let mut stack: Vec<(usize, Option<usize>)> = objects.iter().filter(|o| o.parent.is_none()).map(|o| (o.block, None)).rev().collect();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = bevy::platform::collections::HashSet::new();
     while let Some((b, parent)) = stack.pop() {
         let Some(o) = by_block.get(&b).filter(|_| seen.insert(b)) else { continue };
         let t = &o.transform;

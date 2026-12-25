@@ -27,7 +27,8 @@ use nvf_assets::bone_overrides::BoneOverrideSystems;
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use nvf_play::codemod_p2b::{Phase2bEventQueue, Phase2bHook};
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Maximum clip playback speed multiplier [design].

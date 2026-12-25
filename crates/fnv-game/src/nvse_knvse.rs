@@ -7,6 +7,7 @@
 //! the clip headers the engine publishes; the engine consumes weights, additive poses,
 //! blend transitions, and sequence clocks during player playback (ext-knvse.md §4).
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use crate::nvse_anim::{file_exists, same};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
@@ -136,7 +137,7 @@ pub(crate) struct PipBoySequence {
 #[derive(Debug, Default)]
 pub struct KnvseState {
     /// When the game first knew each actor's animations (game seconds).
-    pub clock_start: HashMap<FormId, f64>,
+    pub clock_start: FormMap<f64>,
     /// Menu seconds owned by the player's first-person device animations (pipboy.md §2).
     pub(crate) first_person_menu_seconds: f64,
     pub(crate) first_person_menu_start: Option<f64>,

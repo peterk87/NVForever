@@ -14,6 +14,7 @@ use crate::coop_joint::ClaimLedger;
 use crate::data::GameData;
 use fnv_util::words::{tr, trf};
 use crate::quest::QuestState;
+use fnv_sim::form_table::FormTable;
 use fnv_sim::FormId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -327,7 +328,7 @@ impl QuestSync {
 /// `ledger` (waiting or replayed), not completed or failed in its own game (`own`) nor
 /// ended in the host's (`host_ended`), and `within` (a line's quests, or all). In
 /// FormID order.
-pub fn in_progress(own: &BTreeMap<FormId, QuestState>, ledger: &ClaimLedger, host_ended: &[(FormId, bool)], within: impl Fn(FormId) -> bool) -> Vec<FormId> {
+pub fn in_progress(own: &FormTable<QuestState>, ledger: &ClaimLedger, host_ended: &[(FormId, bool)], within: impl Fn(FormId) -> bool) -> Vec<FormId> {
     let claimed: BTreeSet<FormId> = ledger.stages.iter().filter(|(_, s)| !s.is_empty()).map(|(q, _)| *q).chain(ledger.done.iter().filter(|(_, s)| !s.is_empty()).map(|(q, _)| *q)).collect();
     claimed
         .into_iter()
@@ -383,7 +384,7 @@ impl crate::game::Game<'_> {
 
     /// The shown names of this character's shared quests part way through, in its lines
     /// `within` (0: every quest) (design §4). `own` is its own game's quests (at join).
-    pub fn coop_sync_in_progress(&self, own: &BTreeMap<FormId, QuestState>, within: Mask) -> Vec<String> {
+    pub fn coop_sync_in_progress(&self, own: &FormTable<QuestState>, within: Mask) -> Vec<String> {
         let lines = (within != 0).then(|| self.coop_questlines());
         in_progress(own, &self.player.claims, &self.coop_host_ended, |q| lines.is_none_or(|l| l.lines_of(q) & within != 0))
             .into_iter()
@@ -504,7 +505,7 @@ mod tests {
         assert_eq!(s.mask(), 0);
     }
 
-    fn own(list: &[(u32, bool, bool)]) -> BTreeMap<FormId, QuestState> {
+    fn own(list: &[(u32, bool, bool)]) -> FormTable<QuestState> {
         list.iter().map(|(q, completed, failed)| (FormId(*q), QuestState { completed: *completed, failed: *failed, stages_done: [10].into(), ..QuestState::default() })).collect()
     }
 

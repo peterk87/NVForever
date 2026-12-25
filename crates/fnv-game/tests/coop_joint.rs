@@ -155,7 +155,7 @@ fn the_host_offers_side_stages_to_guests_with_joint_on_and_keeps_presence() {
 
 #[test]
 fn continuity_prerequisites_and_own_progress_decide_each_claim() {
-    let own = std::collections::BTreeMap::new();
+    let own = fnv_sim::form_table::FormTable::new();
     let mut ledger = ClaimLedger::default();
     // First stage of a quest its own game never started: prerequisites decide.
     assert_eq!(check(&own, &ledger, &offer(1, &[]), || false), Err(TurnedDown::Prerequisite));
@@ -166,7 +166,7 @@ fn continuity_prerequisites_and_own_progress_decide_each_claim() {
     // A stage missed (joined late, dropped) stops the later ones.
     assert_eq!(check(&own, &ledger, &offer(50, &[1, 10, 20]), || true), Err(TurnedDown::Missed(10)));
     // Its own game did the missed stage: continuity holds through it.
-    let mut own2 = std::collections::BTreeMap::new();
+    let mut own2 = fnv_sim::form_table::FormTable::new();
     let mut q = fnv_game::quest::QuestState { running: true, ..Default::default() };
     q.stages_done.extend([1, 10]);
     own2.insert(FormId(SIDE), q.clone());

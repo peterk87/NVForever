@@ -128,6 +128,7 @@
 //! yield. Hits by actors other than the player go to `Game::attacked_by_actor`
 //! (`crate::combat_group`, NPC against NPC).
 
+use fnv_sim::form::FormMap;
 use crate::awareness::{Cause, State};
 use crate::detection::Band;
 use crate::functions::actor::{actor_value, faction_relation, factions_of};
@@ -701,9 +702,9 @@ impl Game<'_> {
         let mut joined = 0;
         // Assisting changes alarms and grudges, never the detection pairs. Share
         // this round's snapshot with the danger, escort and teammate passes.
-        let mut watching: HashMap<FormId, Vec<FormId>> = HashMap::new();
+        let mut watching: FormMap<Vec<FormId>> = Default::default();
         let observers = self.assist_observers(|w, t| watching.entry(t).or_default().push(w));
-        let mut assistance_of: HashMap<FormId, i64> = HashMap::new();
+        let mut assistance_of: FormMap<i64> = Default::default();
         // Who would attack whom, worked out once per pair while no grudge is added: a
         // grudge is the only thing this loop changes that it depends on (`Game::would_attack`),
         // so the memo is emptied when one is. Asked again for every victim, it was 10 ms of
@@ -923,7 +924,7 @@ impl Game<'_> {
 
     /// Actors that detect an attacker which would attack them too join the fight against
     /// it (module notes, "A danger to itself"). Returns how many joined.
-    fn join_against_dangers(&mut self, watching: &HashMap<FormId, Vec<FormId>>) -> usize {
+    fn join_against_dangers(&mut self, watching: &FormMap<Vec<FormId>>) -> usize {
         // Who fights whom: each attacker in a combat state and its targets.
         let fights: Vec<(FormId, FormId)> = self
             .awareness

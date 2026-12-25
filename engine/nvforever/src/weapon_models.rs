@@ -9,13 +9,14 @@
 //! is drawn again when its model changes (`player_body::ensure_body`); an NPC's when it
 //! next takes up a weapon.
 
+use fnv_sim::form::FormMap;
 use crate::actors::ActorWorld;
 use bevy::prelude::*;
 use fnv_actor::records::{ActorForms, Weapon};
 use fnv_game::nvse::WeaponModelChange;
 use fnv_sim::FormId;
 use nvf_play::script::ScriptState;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 pub struct WeaponModelsPlugin;
 
@@ -40,7 +41,7 @@ struct Authored {
 struct WeaponModelSync {
     stamp: Option<u64>,
     changes: BTreeMap<FormId, WeaponModelChange>,
-    authored: HashMap<FormId, Authored>,
+    authored: FormMap<Authored>,
 }
 
 impl WeaponModelSync {

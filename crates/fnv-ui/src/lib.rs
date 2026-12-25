@@ -24,7 +24,7 @@ pub mod uio;
 pub mod value;
 pub mod xml;
 
-pub use tree::{ConditionalTraitWrite, Count, MemSource, Origin, Source, Tile, TileId, Trait, TraitWriteSerial, Ui};
+pub use tree::{ConditionalTraitWrite, Count, MemSource, Names, Origin, Source, Tile, TileId, Trait, TraitWriteSerial, Ui};
 pub use index::MenuIndex;
 pub use strings::GameStrings;
 pub use value::Value;

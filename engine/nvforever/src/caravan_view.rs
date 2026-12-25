@@ -54,7 +54,7 @@ use nvf_play::caravan::screen::{card_texture, money_zones, table_cards, text_zon
 use nvf_play::caravan::{CaravanScreen, CaravanView, Session, Stage};
 use crate::caravan_pot::PotSim;
 use nvf_play::pause::AidTime;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::f32::consts::PI;
 
 /// The render layer of the table, its lights and its camera.

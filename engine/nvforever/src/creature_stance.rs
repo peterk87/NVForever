@@ -46,7 +46,8 @@ use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer};
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub struct CreatureStancePlugin;

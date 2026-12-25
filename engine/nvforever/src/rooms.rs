@@ -90,7 +90,8 @@ use fnv_world::fields::{formid_of, global, num, winner, Fields};
 use fnv_world::placed::placement;
 use fnv_world::transform::ref_rotation;
 use nvf_play::RefVisual;
-use std::collections::{HashMap, HashSet, VecDeque};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::VecDeque;
 use std::time::Instant;
 
 mod lamps;

@@ -126,6 +126,7 @@
 //! and package idles of actors that are not residents. The props idles hold (ANIO) are
 //! drawn by `anim_objects.rs`.
 
+use fnv_sim::form::FormMap;
 use crate::limbs::ActorRig;
 use crate::locomotion::Locomotion;
 use crate::residents::Residents;
@@ -147,7 +148,7 @@ use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The blend layers of an actor's idles: the one playing, then the one before it.
@@ -752,7 +753,7 @@ struct WantedSequence {
 /// The sequences scripts played on NPCs (not `me`) that run as idles: every played path
 /// but ActivateAnim's requests (`auto_finish` false), which are layered sequences. Each
 /// path is keyed once (#9316).
-fn wanted_sequences(played: &HashMap<FormId, Vec<String>>, sequences: &HashMap<(FormId, bool, String), fnv_game::nvse_anim::ScriptSequence>, me: FormId) -> Vec<WantedSequence> {
+fn wanted_sequences(played: &FormMap<Vec<String>>, sequences: &::std::collections::HashMap<(FormId, bool, String), fnv_game::nvse_anim::ScriptSequence>, me: FormId) -> Vec<WantedSequence> {
     played
         .iter()
         .filter(|(a, _)| **a != me)
@@ -1500,7 +1501,7 @@ pub fn drive(
     let candidates = standing
         .iter()
         .map(|(a, m)| (*a, *m))
-        .chain(seated_idlers.iter().filter(|a| !standing.contains_key(a)).map(|a| (*a, None)))
+        .chain(seated_idlers.iter().filter(|a| !standing.contains_key(*a)).map(|a| (*a, None)))
         .chain(package_of(game, player_ref).map(|_| (player_ref, None)));
     let mut live: Vec<u32> = Vec::new();
     let mut ask: Vec<(u32, FormId, IdleSource)> = Vec::new();
@@ -2117,7 +2118,7 @@ pub fn drive(
             game.set_idle_playing(FormId(*actor), Some(FormId(*idle)));
         }
     }
-    for actor in st.told.keys().filter(|a| !now.contains_key(a)) {
+    for actor in st.told.keys().filter(|a| !now.contains_key(*a)) {
         game.set_idle_playing(FormId(*actor), None);
     }
     std::mem::swap(&mut st.told, now);
@@ -2451,8 +2452,8 @@ mod tests {
     fn script_sequences_start_and_stop_as_the_path_comparisons_did() {
         use fnv_game::nvse_anim::ScriptSequence;
         let seq = |path: &str, auto_finish| ScriptSequence { path: path.into(), first: false, serial: 1, priority: 0, weight: 1.0, ease_in: None, ease_out: 0.2, stopped: None, auto_finish, clock_offset: 0.0 };
-        let mut played: HashMap<FormId, Vec<String>> = HashMap::new();
-        let mut sequences = HashMap::new();
+        let mut played = FormMap::<Vec<String>>::default();
+        let mut sequences = ::std::collections::HashMap::new();
         let n = 40u32;
         for a in 1..=n {
             let actor = FormId(0x1000 + a);
@@ -3740,7 +3741,7 @@ mod tests {
             req(0x2003, 0x0000_0200, IdleSource::Gesture),
         ];
 
-        let published: HashMap<FormId, FormId> = waiting_script_idles(&waiting).collect();
+        let published: FormMap<FormId> = waiting_script_idles(&waiting).collect();
         assert_eq!(published.get(&FormId::PLAYER_REF), Some(&FormId(0xFF00_0001)));
         assert_eq!(published.get(&FormId(0x2002)), None, "non-script waiting fidgets stay absent");
         assert_eq!(published.get(&FormId(0x2003)), None, "non-script waiting gestures stay absent");

@@ -30,6 +30,7 @@
 //! caught fire from fire <n>` the first time each actor does in a fire, and at exit
 //! `grass fires summary: …`.
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::combat::{Combat, CombatStats};
 use crate::phys::PhysState;
 use crate::script::{with_world, ScriptState};
@@ -39,7 +40,8 @@ use fnv_combat::rng::SplitMix;
 use fnv_combat::vec::V3;
 use fnv_sim::FormId;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BinaryHeap;
 
 /// The side of a patch, game units (about 0.9 m) [design].
 pub const PATCH: f32 = 64.0;
@@ -154,7 +156,7 @@ pub struct Fire {
     /// Spread refused by the limits (reach, patches, burning over all fires).
     pub held: u32,
     /// Actors that caught fire from it.
-    pub caught: HashSet<FormId>,
+    pub caught: FormSet,
 }
 
 /// A neighbour due to be lit.
@@ -278,7 +280,7 @@ impl Fires {
     pub fn add_fuel(&mut self, cell: (i32, i32), patches: impl IntoIterator<Item = (Key, f32)>) {
         let list = self.by_cell.entry(cell).or_default();
         for (k, z) in patches {
-            if let std::collections::hash_map::Entry::Vacant(e) = self.fuel.entry(k) {
+            if let bevy::platform::collections::hash_map::Entry::Vacant(e) = self.fuel.entry(k) {
                 e.insert(Fuel { z, cell });
                 list.push(k);
             }
@@ -379,7 +381,7 @@ impl Fires {
                 let id = self.next_id;
                 self.next_id += 1;
                 let z = self.fuel[&k].z;
-                self.fires.push(Fire { id, origin: [c[0], c[1], z], item, by, patches: 0, burning: 0, pending: 0, reached: 0.0, started: self.now, held: 0, caught: HashSet::new() });
+                self.fires.push(Fire { id, origin: [c[0], c[1], z], item, by, patches: 0, burning: 0, pending: 0, reached: 0.0, started: self.now, held: 0, caught: Default::default() });
                 self.stats.fires += 1;
                 self.events.push(FireEvent::Started { fire: id });
                 self.fires.len() - 1
@@ -589,7 +591,7 @@ pub struct GrassFires {
     pub fires: Fires,
     /// Whether each object effect burns (one of its effects is resisted by Fire
     /// Resistance).
-    burns: HashMap<FormId, bool>,
+    burns: FormMap<bool>,
     /// [`FALLBACK_BURN`] in the load order, looked up at the first landing that needs it.
     fallback: Option<Option<FormId>>,
     catch_clock: f32,

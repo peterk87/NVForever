@@ -49,7 +49,8 @@ use nvf_play::combat::{Combat, WeaponAnim};
 use nvf_play::control::PlayerControl;
 use nvf_play::player::MoveIntent;
 use nvf_play::script::ScriptState;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 /// Below this speed (units per second, the actor's own axes) a body is not walking
 /// [engineering choice: detection.rs's threshold].

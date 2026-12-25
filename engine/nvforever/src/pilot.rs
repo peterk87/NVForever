@@ -252,6 +252,7 @@
 //! <s> soft locks`, after which the game exits. The report (`fnv.pilot.report/1`) holds
 //! the same.
 
+use fnv_sim::form::{FormMap, FormSet};
 use bevy::prelude::*;
 use fnv_game::game::Game;
 use fnv_game::runner::{self, Action, Applier};
@@ -498,7 +499,7 @@ struct Chain {
     given: Vec<Json>,
     actions: Vec<Action>,
     ops: Vec<String>,
-    expect: std::collections::HashMap<usize, Json>,
+    expect: bevy::platform::collections::HashMap<usize, Json>,
 }
 
 impl Chain {
@@ -510,7 +511,7 @@ impl Chain {
             return Err(format!("format {:?}, want {:?}", input.format, runner::ACTIONS_FORMAT));
         }
         let ops = raw["actions"].as_array().map(|a| a.iter().map(|x| x["op"].as_str().unwrap_or("?").to_string()).collect()).unwrap_or_default();
-        let mut expected = std::collections::HashMap::new();
+        let mut expected = bevy::platform::collections::HashMap::new();
         if let Some(p) = expect {
             let t: Json = serde_json::from_str(&std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| format!("{}: {e}", p.display()))?;
             for o in t["observations"].as_array().into_iter().flatten() {
@@ -895,13 +896,13 @@ struct Pilot {
     /// [`AWAY_AGAIN_SECS`], then the step's walk dashes through, as a player does.
     away_from: Vec<(FormId, f64)>,
     /// Packages each actor of an upcoming package step has been on, in order.
-    pkg_history: std::collections::HashMap<FormId, Vec<FormId>>,
+    pkg_history: FormMap<Vec<FormId>>,
     title: String,
     given: Vec<Json>,
     actions: Vec<Action>,
     ops: Vec<String>,
     /// The headless observation of each step.
-    expect: std::collections::HashMap<usize, Json>,
+    expect: bevy::platform::collections::HashMap<usize, Json>,
     out: Option<PathBuf>,
     applier: Applier,
     given_applied: bool,
@@ -1003,7 +1004,7 @@ impl Pilot {
             speakers: None,
             speaker_check: 0.0,
             away_from: Vec::new(),
-            pkg_history: std::collections::HashMap::new(),
+            pkg_history: Default::default(),
             title: String::new(),
             given: Vec::new(),
             actions: Vec::new(),
@@ -3779,7 +3780,7 @@ fn speakers(g: &Game) -> Vec<FormId> {
     let counts = |base: FormId| {
         g.data.script_of_base(base).and_then(|s| g.data.script(s)).is_some_and(|s| ["binradius", "bactive", "bdestroyed"].iter().all(|v| s.var_index(v).is_some()))
     };
-    let mut bases: std::collections::HashMap<FormId, bool> = std::collections::HashMap::new();
+    let mut bases: FormMap<bool> = Default::default();
     g.world.placed.refs.values().filter(|pl| *bases.entry(pl.base).or_insert_with(|| counts(pl.base))).map(|pl| pl.id).collect()
 }
 
@@ -4631,13 +4632,14 @@ fn choice_toward_topic(
     target: FormId,
     allowed: impl Fn(&fnv_game::dialogue::Choice) -> bool,
 ) -> Option<(usize, usize)> {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    
+    use std::collections::VecDeque;
     let choices = || g.dialogue_choices().iter().enumerate().filter(|(_, c)| !c.goodbye && allowed(c));
     if let Some((i, _)) = choices().find(|(_, c)| c.topic == target) {
         return Some((i, 0));
     }
     // Topic to the topics its lines offer or add.
-    let mut next: HashMap<FormId, Vec<FormId>> = HashMap::new();
+    let mut next: FormMap<Vec<FormId>> = Default::default();
     for d in g.data.infos.values() {
         if let Some(t) = d.topic {
             next.entry(t).or_default().extend(d.choices.iter().chain(&d.add_topics).copied());
@@ -4646,7 +4648,7 @@ fn choice_toward_topic(
     let mut best: Option<(usize, usize)> = None;
     for (i, c) in choices() {
         let Some(line) = g.data.infos.get(&c.info) else { continue };
-        let mut seen: HashSet<FormId> = HashSet::new();
+        let mut seen: FormSet = Default::default();
         let mut queue: VecDeque<(FormId, usize)> = line.choices.iter().chain(&line.add_topics).map(|t| (*t, 1)).collect();
         while let Some((t, d)) = queue.pop_front() {
             if t == target {

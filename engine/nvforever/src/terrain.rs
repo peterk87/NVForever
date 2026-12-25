@@ -195,7 +195,7 @@ use fnv_world::land_surface::{block_of, load_heights, LandIds, QuadrantDraw, Sur
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::sort_first;
 use nvf_assets::{nif_material, NifMaterial};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 #[derive(Resource)]
@@ -1048,7 +1048,7 @@ fn rebind_terrain_normals(
     if pending.is_empty() {
         return;
     }
-    let mut ready = HashMap::new();
+    let mut ready = bevy::platform::collections::HashMap::new();
     {
         let mut requests = upload.0.lock().expect("terrain normal uploads");
         pending.retain(|&old, replacement| {
@@ -2928,7 +2928,7 @@ enum MeshMaterialAny {
 use crate::decals::bc5_fixture;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bevy::mesh::VertexAttributeValues;
     use fnv_world::land::SPACING;
@@ -2995,7 +2995,7 @@ mod tests {
                     assert!(n.dot(Vec3::from_array(s.normals().unwrap()[i])) > 0.9999);
                 }
                 // The triangles are the collision's, by vertex position: every one of them.
-                let all: std::collections::HashSet<[u32; 3]> = s.triangles().into_iter().collect();
+                let all: bevy::platform::collections::HashSet<[u32; 3]> = s.triangles().into_iter().collect();
                 for tri in triangles(&mesh) {
                     let global = tri.map(|v| ((qy + v as usize / qs) * s.side() + qx + v as usize % qs) as u32);
                     assert!(all.contains(&global), "{p:?} {global:?}");
@@ -5403,7 +5403,7 @@ mod tests {
     }
 
     /// A 4x4 BC1 DDS header and one block (terrain_surface.rs tests' synthetic texture).
-    fn synthetic_dds() -> Vec<u8> {
+    pub(crate) fn synthetic_dds() -> Vec<u8> {
         let mut dds = vec![0u8; 136];
         dds[..4].copy_from_slice(b"DDS ");
         for (at, value) in [(4, 124u32), (8, 0x1007), (12, 4), (16, 4), (28, 1), (76, 32), (80, 4), (108, 0x1000)] { dds[at..at + 4].copy_from_slice(&value.to_le_bytes()); }

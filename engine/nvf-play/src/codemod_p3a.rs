@@ -1349,7 +1349,7 @@ mod tests {
     use nvf_coop::codemod_net::{encode_reliable_chunks, is_codemod_item, ChunkReassembler};
     use nvf_coop::net::{Event, Session};
     use nvf_coop::seam::{SharedSecret, Transport};
-    use std::collections::HashMap;
+    use bevy::platform::collections::HashMap;
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Mutex as StdMutex;

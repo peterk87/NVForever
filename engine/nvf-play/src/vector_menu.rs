@@ -26,7 +26,7 @@
 use crate::interface::{at, box_shade};
 use crate::vector_hud::{self, Part, Shape};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Mutex;
 
 /// A frame's line, in interface units: Quick Loot's (`crate::quick_loot`'s `FRAME`).

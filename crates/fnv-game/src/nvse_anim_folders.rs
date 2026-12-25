@@ -11,6 +11,7 @@
 //! files each drawn actor's matching entries give it ([`AnimFolders::active`]), which the
 //! engine adds to SetActorAnimationPath's replacements (`Game::anim_overrides`).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_sim::FormId;
 use rand_chacha::ChaCha8Rng;
@@ -138,7 +139,7 @@ struct CachedActorPicks {
 #[derive(Debug, Default)]
 struct FolderIndex {
     global: Vec<usize>,
-    by_form: HashMap<FormId, Vec<usize>>,
+    by_form: FormMap<Vec<usize>>,
     by_plugin: HashMap<u32, Vec<usize>>,
 }
 
@@ -217,7 +218,7 @@ pub struct AnimFolders {
     /// actor at the last full `REFRESH_FRAMES` (or `refresh_anim_folders_for`) evaluation,
     /// reused on intermediate frames so per-frame polling evaluates strictly
     /// `pollCondition: true` entries [design].
-    cached_non_polled: HashMap<FormId, Vec<usize>>,
+    cached_non_polled: FormMap<Vec<usize>>,
     /// The files each actor's entries give now, by (actor, first person), the lowest
     /// priority first (a later file of the same group wins, as with the engine's
     /// replacements).
@@ -229,7 +230,7 @@ pub struct AnimFolders {
     rng: ChaCha8Rng,
     /// Stable `chances.txt` picks per actor, retained until the actor's equipped weapon,
     /// weapon mods, or matching entry set changes [design]. Not saved.
-    picks: HashMap<FormId, CachedActorPicks>,
+    picks: FormMap<CachedActorPicks>,
     /// True strictly while evaluating a kNVSE `AnimGroupOverride` JSON condition so the
     /// `[design]` 1-arg `ref.HasKeyword "keyword"` compatibility form is scoped to kNVSE
     /// JSON conditions and never accepted in ordinary scripts (`nvse_jip2.rs`) [design].
@@ -247,11 +248,11 @@ impl AnimFolders {
         Self {
             loaded: false,
             entries: FolderEntries::default(),
-            cached_non_polled: HashMap::new(),
+            cached_non_polled: Default::default(),
             active: HashMap::new(),
             warned: HashSet::new(),
             rng: ChaCha8Rng::seed_from_u64(seed ^ CHANCES_RNG_MIX),
-            picks: HashMap::new(),
+            picks: Default::default(),
             evaluating_condition: false,
         }
     }
@@ -1064,7 +1065,7 @@ impl Game<'_> {
         entries: &[FolderEntry],
         index: Option<&FolderIndex>,
         a: FormId,
-        cached_non_polled: &mut HashMap<FormId, Vec<usize>>,
+        cached_non_polled: &mut FormMap<Vec<usize>>,
         active: &mut HashMap<(FormId, bool), Vec<String>>,
     ) {
         let base = crate::functions::base_of(self, a);
@@ -1103,7 +1104,7 @@ impl Game<'_> {
         &mut self,
         entries: &[FolderEntry],
         a: FormId,
-        cached_non_polled: &HashMap<FormId, Vec<usize>>,
+        cached_non_polled: &FormMap<Vec<usize>>,
         active: &mut HashMap<(FormId, bool), Vec<String>>,
     ) {
         let base = crate::functions::base_of(self, a);
@@ -1133,7 +1134,7 @@ impl Game<'_> {
         }
         let mut entries = std::mem::take(&mut self.anim_folders.entries);
         let (authored, index) = entries.indexed();
-        let mut cached_non_polled = HashMap::new();
+        let mut cached_non_polled = FormMap::default();
         let mut active = HashMap::new();
         for &a in &actors {
             self.eval_anim_folders_for(authored, Some(index), a, &mut cached_non_polled, &mut active);
@@ -1233,7 +1234,7 @@ mod tests {
             });
         }
 
-        let mut scan_matches = HashMap::new();
+        let mut scan_matches = FormMap::default();
         let mut scan_active = HashMap::new();
         let entries = g.anim_folders.entries.to_vec();
         let mut scan = new_game();

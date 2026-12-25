@@ -1,6 +1,6 @@
 //! On-demand, read-only discovery and conversion for the Load Game page.
 
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

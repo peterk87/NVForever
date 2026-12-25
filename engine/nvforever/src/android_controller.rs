@@ -12,8 +12,9 @@ use bevy::{
     window::{AppLifecycle, WindowFocused},
 };
 use nvf_play::bindings::InputDevice;
+use bevy::platform::collections::{HashMap, HashSet};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex},
 };
 
@@ -549,7 +550,7 @@ fn ingest(world: &mut World) {
                 let removed: Vec<_> = state
                     .pads
                     .keys()
-                    .filter(|id| !ids.contains(id))
+                    .filter(|id| !ids.contains(*id))
                     .copied()
                     .collect();
                 for id in removed {

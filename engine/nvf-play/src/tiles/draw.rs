@@ -43,7 +43,8 @@ use bevy::window::PrimaryWindow;
 use fnv_font::Font;
 use fnv_ui::{Origin, TileId, Ui, Value};
 use nvf_assets::GameData;
-use std::{borrow::Cow, collections::{BTreeMap, HashMap, HashSet}};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// The menu drawn from: the HUD's file names it so [documented: hud_main_menu.xml].
 pub const HUD_MENU: &str = "HUDMainMenu";
@@ -364,7 +365,7 @@ impl FontKit<'_> {
 
     /// Each face read so far in the sharp font too ([`TileFonts::sharp`]).
     fn ensure_sharp(&mut self) {
-        let numbers: Vec<u8> = self.fonts.faces.keys().filter(|n| !self.fonts.sharp.contains_key(n)).copied().collect();
+        let numbers: Vec<u8> = self.fonts.faces.keys().filter(|n| !self.fonts.sharp.contains_key(*n)).copied().collect();
         for n in numbers {
             let path = face_slot_path(n, self.fonts.extra.as_ref()).to_string();
             let sharp = crate::vector_font::sharp_face(self.fonts.faces[&n].clone(), &path, &self.images);
@@ -494,9 +495,9 @@ impl FontKit<'_> {
             Some((id, s, cached)) if *id == instance_id && *s == shape => cached.clone(),
             _ => {
                 // The notices' copies have their own measure (`write_notice_widths`).
-                let notices: std::collections::HashSet<TileId> = super::notices::texts(ui).into_iter().collect();
+                let notices: bevy::platform::collections::HashSet<TileId> = super::notices::texts(ui).into_iter().collect();
                 let list: Vec<TileId> = fnv_game::ui_hud::unmeasured_texts(ui).into_iter().filter(|t| !notices.contains(t)).collect();
-                let present: std::collections::HashSet<TileId> = list.iter().copied().collect();
+                let present: bevy::platform::collections::HashSet<TileId> = list.iter().copied().collect();
                 self.fonts.mod_widths.retain(|id, _| present.contains(id));
                 self.fonts.unmeasured_cache = Some((instance_id, shape, list.clone()));
                 list
@@ -954,7 +955,7 @@ pub enum Select<'a> {
     /// them.
     /// `by_locus`: laid out by the `locus` rule (`layout::layout_by_locus`; the start
     /// menu's Mods page).
-    Mods { vanilla: Option<&'a HashSet<String>>, by_locus: bool },
+    Mods { vanilla: Option<&'a fnv_ui::Names>, by_locus: bool },
     /// T12a, `[UI] TileMenus=HUDMainMenu`: every tile of the menu (the file's, the
     /// code-made copies and the mods'), but the file's and the code's under `kept` (the
     /// pieces NVForever still draws by hand, `super::vanilla::KEPT_PIECES`); `zoom`,
@@ -1582,7 +1583,7 @@ pub(crate) struct Drawn {
     /// The archived HUD file's name paths, by the menu file's path, read once: what a
     /// loose replacement's own tiles are told from (`fnv_ui::Ui::archived_name_paths`,
     /// #975).
-    vanilla: Option<(String, Option<HashSet<String>>)>,
+    vanilla: Option<(String, Option<fnv_ui::Names>)>,
     /// The texture offsets' and alpha maps' textures, baked images, budget and told lines
     /// (`super::texmod`).
     tex: super::texmod::State,
@@ -2734,7 +2735,7 @@ pub(crate) fn whole_pieces_sized(ui: &Ui, menu: TileId, fonts: &mut impl MenuFon
 /// The archived copy's name paths of the menu file `menu` was read from, when a root of
 /// its mod tiles is a file's (a loose replacement, or a loose prefab it includes): read
 /// once per file path into `kept` [design: #975, as `fnvtool ui mod-tiles`].
-pub(super) fn archived_names<'a>(ui: &Ui, menu: TileId, files: &dyn fnv_ui::Source, kept: &'a mut Option<(String, Option<HashSet<String>>)>) -> Option<&'a HashSet<String>> {
+pub(super) fn archived_names<'a>(ui: &Ui, menu: TileId, files: &dyn fnv_ui::Source, kept: &'a mut Option<(String, Option<fnv_ui::Names>)>) -> Option<&'a fnv_ui::Names> {
     let fnv_ui::Origin::File { path, .. } = &ui.tile(menu).origin else { return None };
     if !ui.mod_added_tiles(menu).iter().any(|&r| matches!(ui.tile(r).origin, fnv_ui::Origin::File { .. })) {
         return None;
@@ -3205,6 +3206,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
     for (i, shown) in waiting {
         pieces[i].tex = shown;
     }
+    drop(old);
     drawn.pieces = pieces;
 }
 
@@ -3580,7 +3582,7 @@ mod tests {
         let positions = |select| {
             let (drawn, roots) = pieces(&ui, menu, &plain, select, false);
             assert_eq!(roots, 4);
-            drawn.into_iter().map(|p| (ui.path_of(p.tile), (p.rect.left, p.rect.top))).collect::<std::collections::HashMap<_, _>>()
+            drawn.into_iter().map(|p| (ui.path_of(p.tile), (p.rect.left, p.rect.top))).collect::<bevy::platform::collections::HashMap<_, _>>()
         };
         let drawn = positions(overlay);
         assert_eq!(drawn["HUDMainMenu/False/Prompt"], (100.0, 50.0));
@@ -3726,7 +3728,7 @@ mod tests {
         let menu = ui.load_menu(&src, "hud.xml").unwrap();
         ui.update();
         assert_eq!(pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false).1, 0);
-        let vanilla: HashSet<String> = ["hudmainmenu".to_string()].into();
+        let vanilla: fnv_ui::Names = ["hudmainmenu".to_string()].into();
         assert_eq!(pieces(&ui, menu, &plain, Select::Mods { vanilla: Some(&vanilla), by_locus: false }, false).1, 1);
         // No archived copy under it: nothing to compare with, nothing drawn (#975).
         let mut kept = None;

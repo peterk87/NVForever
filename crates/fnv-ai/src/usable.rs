@@ -12,9 +12,9 @@
 //! `NVF_SANDBOX_INDEX=0`: the walk over everything at every choice. `NVF_LESS_CPU_STATS=1`:
 //! counted for the engine's line `less cpu, sandbox: …` ([`Usable::take_counts`]).
 
+use fnv_sim::form::FormMap;
 use fnv_game::game::Game;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ struct Seen {
     /// for as long as it lives, and no other world has its number.
     world: u64,
     /// A cell's usable pieces, and how many references it had when they were picked.
-    cells: HashMap<FormId, (usize, Arc<[FormId]>)>,
+    cells: FormMap<(usize, Arc<[FormId]>)>,
     counts: Counts,
 }
 

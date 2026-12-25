@@ -49,7 +49,7 @@ use fnv_phys::character::CharacterStep;
 use fnv_sim::FormId;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// `fJumpFallHeightMin` when the load order lacks it [observed: 600 in FalloutNV.esm].
 pub const DEFAULT_MIN: f32 = 600.0;

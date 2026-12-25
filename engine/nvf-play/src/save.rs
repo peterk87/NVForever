@@ -385,7 +385,7 @@ fn save_bytes(body: &mut SaveBody) -> serde_json::Result<Vec<u8>> {
 
 fn expanded_bytes(body: &mut SaveBody) -> Option<Vec<u8>> {
     use fnv_game::game::SavedLambda;
-    use std::collections::HashMap;
+    use bevy::platform::collections::HashMap;
     const BEGIN: &[u8] = br#""lambdas":["#;
     const HANDLE: &[u8] = br#"{"handle":"#;
     let rows = &body.game.lambdas;
@@ -400,6 +400,7 @@ fn expanded_bytes(body: &mut SaveBody) -> Option<Vec<u8>> {
         });
         order.push(((*handle)?, n));
     }
+    drop(ids);
     if examples.len() > rows.len() / 2 {
         return None;
     }

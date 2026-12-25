@@ -26,7 +26,8 @@ use fnv_codemod::phase2a::{
 use fnv_codemod::{read_bounded_handle, ScopeEvent};
 use fnv_sim::FormId;
 use fnv_vfs::anchored::AnchoredDir;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};

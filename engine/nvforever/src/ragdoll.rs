@@ -48,7 +48,7 @@ use nvf_assets::guard::guarded;
 use nvf_play::combat::ActorPush;
 use nvf_play::phys::PhysState;
 use nvf_play::space;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A corpse this far under the terrain has fallen through it, game units; it is put back

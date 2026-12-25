@@ -16,7 +16,7 @@ use fnv_nif::anim::{Channel, Keys, TrackData, TransformTrack, ValueTrack};
 use fnv_nif::scene::{mesh_data, scene_objects, Decoded, SceneObject, Transform as NifTransform};
 use fnv_nif::value::Struct;
 use fnv_nif::NifFile;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// A float a controller keys over time (`NiPSysEmitterSpeedCtlr`,
@@ -766,7 +766,7 @@ impl ParticleSystemDef {
         };
         // [design, #2685] Embedded IDs are indices before per-system filtering;
         // modifier-only sequences can reserve IDs absent from the emission table.
-        let used: std::collections::HashSet<_> = self.sequences.iter().map(|s| s.index)
+        let used: bevy::platform::collections::HashSet<_> = self.sequences.iter().map(|s| s.index)
             .chain(self.gravity.iter().map(|g| &g.active)
                 .chain(self.drag.iter().map(|d| &d.active))
                 .chain(self.bombs.iter().map(|b| &b.active))
@@ -1282,7 +1282,7 @@ fn rgba(s: &Struct, key: &str) -> [f32; 4] {
 /// made to be seen (the projector's beam, the waterfalls' sheets, Mothership Zeta's
 /// burning edges), and are drawn [observed: `fnvtool nif decode`, docs/spec-notes/
 /// particles.md §6.1].
-pub fn emitter_mesh_blocks(dec: &Decoded) -> std::collections::HashSet<usize> {
+pub fn emitter_mesh_blocks(dec: &Decoded) -> bevy::platform::collections::HashSet<usize> {
     let named = |b: i32| dec.get(b).is_some_and(|p| {
         p.text("file_name").is_some_and(|f| !f.is_empty())
             || p.block_ref("texture_set").and_then(|t| dec.get(t)).and_then(|t| t.list("textures")).and_then(|t| t.first()).is_some_and(|t| matches!(t, fnv_nif::value::Value::Str { text: Some(f), .. } if !f.is_empty()))

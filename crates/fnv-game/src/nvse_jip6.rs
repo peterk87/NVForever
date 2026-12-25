@@ -2,12 +2,12 @@
 //! [documented: each page in the wiki export; docs/spec-notes/jip-records-6.md]. Setters
 //! change the form for the session, read by the getters and by the game.
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::data::{DestructionDef, DestructionStage};
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
 use serde_json::Value as Json;
-use std::collections::{HashMap, HashSet};
 
 /// What this batch keeps for the session (none of it is saved: AddDestructionStage's
 /// "the changes will not be saved with the game" [documented]; the rest [hypothesis]).
@@ -15,11 +15,11 @@ use std::collections::{HashMap, HashSet};
 pub struct Jip6State {
     /// Destruction data a setter changed, whole, by base form (`Game::destruction`).
     /// Carried across same-run loads via `Game::take_session` / `put_session`, not saved.
-    pub destruction: HashMap<FormId, DestructionDef>,
+    pub destruction: FormMap<DestructionDef>,
     /// A creature's model list with each model on or off (ToggleCreatureModel), by base.
-    pub creature_models: HashMap<FormId, Vec<(String, bool)>>,
+    pub creature_models: FormMap<Vec<(String, bool)>>,
     /// Messages SetMessageDisabled turned off.
-    pub disabled_messages: HashSet<FormId>,
+    pub disabled_messages: FormSet,
     /// ToggleCraftingMessages 0.
     pub crafting_messages_off: bool,
 }

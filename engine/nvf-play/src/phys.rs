@@ -66,7 +66,8 @@ use fnv_world::transform::{max_diff, ref_angles, ref_rotation};
 use fnv_world::{cell_of, Placement, WorldIndex, CELL_SIZE};
 use nvf_assets::GameData;
 use prepare::{ms_since, Job, ModelCache, Prepared, RefShapes, Source};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -146,6 +147,10 @@ fn note_steps(time: Res<Time>, phys: Res<PhysState>, mut steps: ResMut<StepFrame
         }
     }
 }
+
+/// [`PhysState::actor_block_radii`]: std's table with the engine's hasher, as `fnv_ai::apart`
+/// takes the widths.
+pub type BlockRadii = ::std::collections::HashMap<u32, f32, bevy::platform::hash::FixedHasher>;
 
 /// The physics world. Ray queries for activation go through [`PhysState::ray`], which
 /// keeps the player's capsule out (or `world.queries()` after `world.update_queries()`).
@@ -260,7 +265,7 @@ pub struct PhysState {
     pub actor_heights: HashMap<u32, f32>,
     /// Scaled creature BBX radii for actor blocking only (`hitvol::sync_volumes`)
     /// [hypothesis: fits capture run15b_b2 spacing; original shape unseen, #2535].
-    pub actor_block_radii: HashMap<u32, f32>,
+    pub actor_block_radii: BlockRadii,
     /// Actors drawn standing without a character: their feet, whether they may follow the
     /// landscape, and how far below them the body is drawn
     /// ([`PhysState::standing_drawn_feet`]).
@@ -422,7 +427,7 @@ impl PhysState {
             player_sink: 0.0,
             player_lift: step_lift::StepLift::default(),
             actor_heights: HashMap::new(),
-            actor_block_radii: HashMap::new(),
+            actor_block_radii: Default::default(),
             standing: HashMap::new(),
             standing_shown: HashSet::new(),
             sneak_bounding_box_fix: false,

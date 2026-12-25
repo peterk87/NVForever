@@ -7,6 +7,7 @@
 //! reads back in the same frame]. No memory layout of the original is used: nodes are
 //! known by name, as on the pages (extender-compat.md §5.8).
 
+use fnv_sim::form::FormSet;
 use crate::game::Game;
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -181,7 +182,7 @@ pub struct SceneMirror {
     /// for one ends on that, not on a frame count (#7900).
     missing: HashSet<(FormId, ModelView)>,
     player_view: ModelView,
-    watched: HashSet<FormId>,
+    watched: FormSet,
     /// Changes whenever watched gains a reference ([SceneMirror::watched_stamp]).
     watched_stamp: u64,
     /// Whether the load order's scripts call a NIF block function

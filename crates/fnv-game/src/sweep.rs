@@ -23,6 +23,7 @@
 //! read an argument they passed (`functions::Unread`): it went on with a default, so the
 //! script ran with a value it did not give. They are not counted in `with_problems`.
 
+use fnv_sim::form::FormMap;
 use crate::coverage::{unit_name, Coverage};
 use crate::data::GameData;
 use crate::game::{Game, GameConfig, RunCtx};
@@ -31,7 +32,7 @@ use fnv_script::ir::{Arg, Call, Expr, Program, Stmt, Token};
 use fnv_script::UnitOwner;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 use serde_json::{json, Value as Json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 pub const FORMAT: &str = "fnv.script.sweep/1";
 
@@ -76,8 +77,8 @@ fn generic(s: &str) -> String {
 }
 
 /// The first placed reference of each base form.
-fn first_refs(refs: &RefTable) -> HashMap<FormId, FormId> {
-    let mut m = HashMap::new();
+fn first_refs(refs: &RefTable) -> FormMap<FormId> {
+    let mut m = FormMap::default();
     for (id, p) in &refs.refs {
         m.entry(p.base).or_insert(*id);
     }
@@ -90,7 +91,7 @@ pub fn sweep(data: &GameData, forms: &FormStore, refs: &RefTable, samples: usize
     let lo = &data.load_order;
     let placed = first_refs(refs);
     // Package → the first placed actor whose package list holds it.
-    let mut carriers: HashMap<FormId, FormId> = HashMap::new();
+    let mut carriers: FormMap<FormId> = Default::default();
     for (id, p) in &refs.refs {
         if &p.sig == b"ACHR" || &p.sig == b"ACRE" {
             for pk in data.base_package_list(p.base, *id) {

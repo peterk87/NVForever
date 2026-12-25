@@ -207,6 +207,7 @@
 //! Whom it fights is the detection states' (its combat target). Not built: throwing
 //! grenades, ammunition use (module notes: reloading), weapon choice among several.
 
+use fnv_sim::form::FormMap;
 use crate::attack_anims::{AttackTimes, Move, PlayAttack, Power, PowerClip, SwingPick, DEFAULT_HIT};
 use crate::combat_stance::{self as stance, Temperament};
 use crate::combat_tactics::{self as tactics, Battle, Phase, Tactic};
@@ -239,7 +240,8 @@ use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, EYE_HEIGHT};
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 /// Test aid `NVF_PLAY_TEST_SEE_THROUGH_WALLS=1` (module notes).
 fn sees_through_walls() -> bool {
@@ -931,7 +933,7 @@ pub struct Fighters {
     /// so the other rolls fall as before.
     lunge_rng: u64,
     /// (fighter, target) pairs held back by the Max Targeting FOV, logged once (§17.5).
-    fov_waits: std::collections::HashSet<(u32, u32)>,
+    fov_waits: bevy::platform::collections::HashSet<(u32, u32)>,
     /// The player's swings seen so far (`CombatStats::swings`), and when the last began.
     player_swings: u32,
     player_swing_at: f32,
@@ -1496,7 +1498,7 @@ pub fn creature_spacing(bodies: Option<f32>, reach: f32) -> (f32, f32) {
 /// existing drawn-block lookup [design, #2535].
 pub(crate) struct CombatBodies<'a> {
     walking: HashMap<u32, (Block, bool)>,
-    widened: std::collections::HashSet<u32>,
+    widened: bevy::platform::collections::HashSet<u32>,
     drawn: &'a [Block],
     player_radius: Option<f32>,
 }
@@ -1969,15 +1971,15 @@ pub(crate) fn fight(
     // Blows blocked since last frame (docs/design/combat-ai.md §14.3).
     let blocked_blows: Vec<BlockedBlow> = std::mem::take(&mut combat.blocked_blows);
     // Who is crouched to fire: their eyes are lower (§14.2).
-    let crouched_now: std::collections::HashSet<u32> = rt.game.awareness.crouching.iter().map(|a| a.0).collect();
-    let mut guarding: HashMap<FormId, [f32; 2]> = HashMap::new();
+    let crouched_now: bevy::platform::collections::HashSet<u32> = rt.game.awareness.crouching.iter().map(|a| a.0).collect();
+    let mut guarding = FormMap::<[f32; 2]>::default();
     let c = &*combat;
     // The weapon drawn on each actor: its model's, or a creature's body weapon in use
     // (`body_weapons.rs`).
     let weapons: HashMap<u32, FormId> = held.iter().map(|h| (h.reference, h.weapon)).chain(body.iter().map(|b| (b.reference, b.weapon))).collect();
     // Creatures with a melee body arm: they strike a target too near rather than step
     // back from it (`body_weapons.rs`).
-    let strikes_near: std::collections::HashSet<u32> = body_melee.iter().map(|r| r.reference).collect();
+    let strikes_near: bevy::platform::collections::HashSet<u32> = body_melee.iter().map(|r| r.reference).collect();
     let muzzle_at: HashMap<u32, V3> = muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())).collect();
     // A creature's embedded weapon shoots from the node its WEAP names (NNAM), where its
     // skeleton has it (module notes).
@@ -2050,7 +2052,7 @@ pub(crate) fn fight(
     // Who staggers now (a hit reaction still playing; `Flinch` stays after its clip,
     // `locomotion.rs`): an opponent staggering counts for the combat style's Recoil/Stagger
     // Bonus as one recoiling does [documented: GECK wiki Combat Style] (#7379).
-    let staggering_now: std::collections::HashSet<u32> =
+    let staggering_now: bevy::platform::collections::HashSet<u32> =
         actors.iter().filter(|(.., flinch, _, _)| flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))).map(|(_, rig, ..)| rig.reference).collect();
     let player_staggering = c.player_flinching();
     with_world(rt, &mut sim, |rt| {

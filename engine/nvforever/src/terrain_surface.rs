@@ -36,7 +36,8 @@ use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems, s
 use bevy::render::render_phase::{CachedRenderPipelinePhaseItem, DrawFunctions, RenderCommand, RenderCommandResult, RenderCommandState, PhaseItem, TrackedRenderPass};
 use bevy::core_pipeline::core_3d::{Opaque3d, Transparent3d};
 use bevy::ecs::{query::ROQueryItem, system::SystemParamItem};
-use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::{sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use bevy::render::render_resource::{AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat, TextureUsages};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialGate, MaterialPipeline, MaterialPipelineKey};

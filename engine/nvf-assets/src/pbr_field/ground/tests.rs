@@ -233,7 +233,7 @@ fn the_alpha_pack_replaces_every_diffuse_with_a_flat_colour_and_a_checkerboard_a
     let top = fnv_dds::decode_blocks(dds.format, GROUND_SIDE, GROUND_SIDE, dds.levels[0][0]).unwrap();
     let px = top.as_chunks::<4>().0;
     assert_eq!((px[0][3], px[30 * GROUND_SIDE as usize + 30][3]), (255, 0), "a ridge and the ground between");
-    let shades: std::collections::HashSet<[u8; 3]> = px.iter().map(|p| [p[0], p[1], p[2]]).collect();
+    let shades: bevy::platform::collections::HashSet<[u8; 3]> = px.iter().map(|p| [p[0], p[1], p[2]]).collect();
     assert_eq!(shades.len(), 2);
     let named = |v: &str| ground_pack_named(std::ffi::OsStr::new(v));
     assert_eq!((named("1"), named("alpha"), named("alpha-height")), (Some(GroundPack::Heights), Some(GroundPack::Alpha), Some(GroundPack::AlphaHeight)));

@@ -26,7 +26,8 @@ use fnv_font::{Font, Line, Placed};
 use fnv_sim::FormId;
 use fnv_util::words::{tr, trf};
 use nvf_assets::GameData;
-use std::collections::{HashMap, VecDeque};
+use bevy::platform::collections::HashMap;
+use std::collections::VecDeque;
 
 // ---- measured on the owner's screenshots [observed, §4] --------------------------------
 

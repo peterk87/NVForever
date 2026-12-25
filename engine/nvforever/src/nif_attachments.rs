@@ -10,8 +10,8 @@ use nvf_assets::{
     NifHidden,
 };
 use nvf_play::script::ScriptState;
+use bevy::platform::collections::{HashMap, HashSet};
 use std::{
-    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
@@ -99,7 +99,7 @@ fn clean(instances: &[Instance], commands: &mut Commands, owned: &Owned) {
         }
     }
     for instance in instances {
-        for &e in instance.entities.iter().rev().filter(|e| ours.contains(e)) {
+        for &e in instance.entities.iter().rev().filter(|e| ours.contains(*e)) {
             commands.entity(e).try_despawn();
         }
     }

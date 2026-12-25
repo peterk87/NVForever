@@ -354,6 +354,8 @@ pub(crate) struct PlayerPoints {
     /// The perks these are of.
     perks: BTreeMap<FormId, u8>,
     points: BTreeMap<u8, Vec<Arc<PointEntry>>>,
+    /// The abilities they give, with their perks.
+    abilities: Option<Arc<[(FormId, FormId)]>>,
 }
 
 impl Game<'_> {
@@ -403,6 +405,24 @@ impl Game<'_> {
             }
         }
         out
+    }
+
+    /// [`Self::perk_abilities`], kept until the player's perks are others: every frame's
+    /// effects sync asks, and going over the perks was 8 of its µs [measured: the player's
+    /// perks of a save in Goodsprings, a test machine].
+    fn player_perk_abilities(&mut self) -> Arc<[(FormId, FormId)]> {
+        if !self.use_script_cache() || !self.lu3.perk_edits.is_empty() {
+            return self.perk_abilities().into();
+        }
+        if self.player_points.perks != self.player.perks {
+            self.player_points = PlayerPoints { perks: self.player.perks.clone(), ..Default::default() };
+        }
+        if let Some(known) = &self.player_points.abilities {
+            return known.clone();
+        }
+        let abilities: Arc<[_]> = self.perk_abilities().into();
+        self.player_points.abilities = Some(abilities.clone());
+        abilities
     }
 
     /// Whether a co-op guest's character stands for the player's now: Party mode's
@@ -465,7 +485,7 @@ impl Game<'_> {
         if actor == FormId::PLAYER_REF && self.guest_acting() {
             return;
         }
-        let wanted = self.perk_abilities_of(actor);
+        let wanted = if actor == FormId::PLAYER_REF { self.player_perk_abilities() } else { self.perk_abilities_of(actor).into() };
         let data = self.data;
         let have_slice = self.extra.get(&actor).map(|x| x.spells.as_slice()).unwrap_or(&[]);
         // Fast steady-state check: avoid cloning `x.spells` or allocating `stale`/`new`
@@ -483,7 +503,7 @@ impl Game<'_> {
             .copied()
             .filter(|s| data.perk_ability_spells.contains(s) && !wanted.iter().any(|w| w.1 == *s))
             .collect();
-        let new: Vec<(FormId, FormId)> = wanted.into_iter().filter(|w| !have.contains(&w.1)).collect();
+        let new: Vec<(FormId, FormId)> = wanted.iter().copied().filter(|w| !have.contains(&w.1)).collect();
         if stale.is_empty() && new.is_empty() {
             return;
         }
@@ -640,7 +660,7 @@ impl Game<'_> {
         }
         let (data, perks, known) = (self.data, &self.player.perks, &mut self.player_points);
         if known.perks != *perks {
-            *known = PlayerPoints { perks: perks.clone(), points: BTreeMap::new() };
+            *known = PlayerPoints { perks: perks.clone(), ..Default::default() };
         }
         let entries = known.points.entry(point).or_insert_with(|| {
             let mut entries = Vec::new();

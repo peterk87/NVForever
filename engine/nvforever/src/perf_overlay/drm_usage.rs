@@ -2,7 +2,7 @@
 //! [documented] Fields, units, client deduplication, capacities and counter high-water rule:
 //! https://docs.kernel.org/gpu/drm-usage-stats.html .
 
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -16,7 +16,8 @@ use crate::tiles::runtime_images::RuntimeImages;
 use crate::{Location, PlayState, PlayWorld};
 use bevy::prelude::*;
 use fnv_ui::{ConditionalTraitWrite, TileId, TraitWriteSerial, Ui, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// Upper bound on exterior landscape surfaces cached across a sampling pass so terrain

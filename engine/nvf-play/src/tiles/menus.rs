@@ -24,7 +24,7 @@
 
 use crate::message_menu::PanelView;
 use fnv_ui::{Origin, TileId, Ui, Value};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The menus' names [documented: message_menu.xml, quantity_menu.xml].
 pub const MESSAGE_MENU: &str = "MessageMenu";

@@ -11,7 +11,7 @@ use fnv_game::functions as gf;
 use fnv_game::game::ActiveEffect;
 use fnv_sim::FormId;
 use fnv_world::fields::{formid_of, global, winner, Fields};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// A record's words and picture.
 #[derive(Clone, Debug, Default)]
@@ -284,7 +284,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
     let xp_base = sim.forms.setting_f32("iXPBase").unwrap_or(200.0) as f64;
     let xp_bump = sim.forms.setting_f32("iXPBumpBase").unwrap_or(150.0) as f64;
     // The karma titles the plugins hold (`model::karma_title`).
-    let karma_titles: std::collections::HashMap<String, String> = sim
+    let karma_titles: bevy::platform::collections::HashMap<String, String> = sim
         .forms
         .settings
         .iter()

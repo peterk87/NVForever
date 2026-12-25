@@ -697,6 +697,9 @@ impl TraitPathCache {
     }
 }
 
+/// Tile names, each with its place in the file ([`Ui::name_paths`]).
+pub type Names = HashSet<String>;
+
 /// The menus' tile tree.
 #[derive(Default)]
 pub struct Ui {
@@ -2663,7 +2666,7 @@ impl Ui {
     /// `root`, itself included: what a menu file's tiles are called when one source builds
     /// them, to tell a loose replacement's own tiles from the archived file's
     /// (menu-xml.md §7).
-    pub fn name_paths(&self, root: TileId) -> HashSet<String> {
+    pub fn name_paths(&self, root: TileId) -> Names {
         let mut out = HashSet::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
@@ -2679,7 +2682,7 @@ impl Ui {
     /// [design] [`Ui::name_paths`] of the menu file at `path` as `src` builds it alone, in
     /// a tree of its own (`None` when the file cannot be read): the vanilla names a loose
     /// replacement is compared against.
-    pub fn file_name_paths(src: &dyn Source, path: &str) -> Option<HashSet<String>> {
+    pub fn file_name_paths(src: &dyn Source, path: &str) -> Option<Names> {
         let mut ui = Ui::new();
         let root = ui.load_menu(src, path).ok()?;
         Some(ui.name_paths(root))
@@ -2688,7 +2691,7 @@ impl Ui {
     /// [design] [`Ui::file_name_paths`] of the archived copy of the menu file at `path`
     /// ([`Archived`]), also under a loose replacement: the names [`Ui::mod_tile_drawn`]
     /// compares a loose file's tiles with (#975). `None` when no archive has the file.
-    pub fn archived_name_paths(src: &dyn Source, path: &str) -> Option<HashSet<String>> {
+    pub fn archived_name_paths(src: &dyn Source, path: &str) -> Option<Names> {
         Ui::file_name_paths(&Archived(src), path)
     }
 
@@ -2698,7 +2701,7 @@ impl Ui {
     /// includes) only when `vanilla` holds the archived file's names
     /// ([`Ui::file_name_paths`]) and not this tile's name path. Without the vanilla names no
     /// `File` tile is drawn, except a loose UIO include and its file descendants [design].
-    pub fn mod_tile_drawn(&self, id: TileId, vanilla: Option<&HashSet<String>>) -> bool {
+    pub fn mod_tile_drawn(&self, id: TileId, vanilla: Option<&Names>) -> bool {
         match &self.tile(id).origin {
             Origin::Code => false,
             Origin::Injected | Origin::Template => true,

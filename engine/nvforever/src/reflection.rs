@@ -79,7 +79,7 @@ use bevy::window::{PrimaryWindow, WindowResized};
 use fnv_world::cell_of;
 use nvf_play::RefVisual;
 use bevy::camera::primitives::Aabb;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 mod clouds;
 pub(crate) use clouds::MIRROR_CLOUD_LAYER;
@@ -1016,7 +1016,7 @@ mod tests {
     use fnv_esm::{LoadOrder, Plugin as EsmPlugin, Schema};
     use fnv_world::index::{Cell, Worldspace};
     use nvf_assets::{GameData, ModelCache, NifMaterial, TextureCache};
-    use std::collections::{HashMap, HashSet};
+    use bevy::platform::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::LazyLock;

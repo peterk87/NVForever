@@ -89,7 +89,7 @@ use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::{space, PlaySet};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::f32::consts::PI;
 
 /// Seconds the head takes to turn to the player, and back to its animation [design].

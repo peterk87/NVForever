@@ -48,6 +48,7 @@
 //! a `lip summary:` and a `face idle summary:` at the end. `--no-lip` turns it all off,
 //! `--no-face-idle` the faces between lines only.
 
+use fnv_sim::form::FormMap;
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
@@ -61,7 +62,8 @@ use nvf_assets::actor::{PartUse, SpawnedActor};
 use nvf_assets::morph::{Bounds, MorphEyes, MorphViews, Put, VertexWriter, MORPH_COUNTS};
 use nvf_assets::GameData;
 use nvf_play::voice::{sound_position, VoiceState};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -700,7 +702,7 @@ const RIG_WAIT_SECONDS: f64 = 1.5;
 /// Whether a response's speaker without a face rig is looked for again next frame: for
 /// [`RIG_WAIT_SECONDS`] from the first look at that response (`unrigged` keeps it), then
 /// the response is skipped and forgotten.
-fn wait_for_rig(unrigged: &mut HashMap<FormId, (String, f64, f64)>, speaker: FormId, path: &str, started_at: f64, now: f64) -> bool {
+fn wait_for_rig(unrigged: &mut FormMap<(String, f64, f64)>, speaker: FormId, path: &str, started_at: f64, now: f64) -> bool {
     let since = match unrigged.get(&speaker) {
         Some((p, t, since)) if p == path && *t == started_at => *since,
         _ => {
@@ -786,7 +788,7 @@ fn read_lip(bank: &fnv_voice::VoiceBank, lip_path: &str) -> LipLoad {
 
 /// Drop pending `.lip` tasks whose response is no longer being spoken (stopped, cut, or
 /// replaced by another response).
-fn retain_pending_lips(pending: &mut HashMap<FormId, PendingLip>, spoken: &[(FormId, String, f64, f64, f64, FormId, usize)]) {
+fn retain_pending_lips(pending: &mut FormMap<PendingLip>, spoken: &[(FormId, String, f64, f64, f64, FormId, usize)]) {
     pending.retain(|speaker, p| {
         spoken.iter().any(|(s, path, started_at, ..)| s == speaker && path == &p.path && *started_at == p.started_at)
     });
@@ -803,16 +805,16 @@ pub struct LipState {
     /// `.tri` files currently being read and parsed on `nvf_assets::read_pool`.
     tri_tasks: HashMap<String, Task<TriLoad>>,
     faces: HashMap<u32, Face>,
-    speaking: HashMap<FormId, Speaking>,
+    speaking: FormMap<Speaking>,
     /// Speaking responses waiting for their `.lip` file (on `IoTaskPool`), their speaker's
     /// rig, or their `.tri` files before starting.
-    pending_lips: HashMap<FormId, PendingLip>,
+    pending_lips: FormMap<PendingLip>,
     /// (speaker, path, start) of the response last looked at per speaker, animated or
     /// skipped, so that each is handled and logged once.
-    seen: HashMap<FormId, (String, f64)>,
+    seen: FormMap<(String, f64)>,
     /// Speakers of a response just started with no face rig drawn yet: (path, start, real
     /// time of the first look), looked for again for [`RIG_WAIT_SECONDS`].
-    unrigged: HashMap<FormId, (String, f64, f64)>,
+    unrigged: FormMap<(String, f64, f64)>,
     /// The head bones turned this frame: (node, rotation before, rotation written).
     written_heads: Vec<(Entity, Quat, Quat)>,
     hold: Option<Weights>,
@@ -863,10 +865,10 @@ impl LipState {
             tris: HashMap::new(),
             tri_tasks: HashMap::new(),
             faces: HashMap::new(),
-            speaking: HashMap::new(),
-            pending_lips: HashMap::new(),
-            seen: HashMap::new(),
-            unrigged: HashMap::new(),
+            speaking: Default::default(),
+            pending_lips: Default::default(),
+            seen: Default::default(),
+            unrigged: Default::default(),
             written_heads: Vec::new(),
             hold,
             animated: 0,
@@ -1813,7 +1815,7 @@ mod tests {
     /// frames later; its response waits for the face rig that long, then gives up.
     #[test]
     fn a_speaker_drawn_late_is_waited_for_then_given_up() {
-        let mut un = HashMap::new();
+        let mut un = FormMap::default();
         let (who, path) = (FormId(0x0013_CA6B), "sound/voice/a.ogg");
         assert!(wait_for_rig(&mut un, who, path, 10.0, 10.0), "the first look waits");
         assert!(wait_for_rig(&mut un, who, path, 10.0, 10.0 + RIG_WAIT_SECONDS - 0.01), "still within the wait");
@@ -2486,7 +2488,7 @@ mod tests {
             before: None,
             state: PendingLipState::Reading(IoTaskPool::get_or_init(TaskPool::default).spawn(async { LipLoad::Missing })),
         };
-        let mut pending = HashMap::new();
+        let mut pending = FormMap::default();
         pending.insert(a, make("sound/voice/a.ogg", 10.0));
         pending.insert(b, make("sound/voice/b.ogg", 20.0));
 

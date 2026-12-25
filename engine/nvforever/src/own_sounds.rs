@@ -36,7 +36,7 @@ use nvf_play::script::ScriptState;
 use nvf_play::sfx::{PlaySound, Sfx, SoundSource};
 use nvf_play::sim::SimState;
 use fnv_sim::FormId;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// The [`SoundSource::key`] kinds used here.
 const ADDON_KIND: u8 = 10;

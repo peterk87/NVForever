@@ -989,7 +989,7 @@ mod tests {
             }
         }
         let hole = (5usize, 5usize);
-        let mut index = std::collections::HashMap::new();
+        let mut index = bevy::platform::collections::HashMap::new();
         for j in 0..n {
             for i in 0..n {
                 if (i, j) != hole {

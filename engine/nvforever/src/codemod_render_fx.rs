@@ -47,7 +47,8 @@ use nvf_play::codemod_p2a::fnv_codemod;
 use nvf_play::codemod_p3c::{ActiveMaterialLayer, Phase3cBridge, Phase3cEngineOp};
 use nvf_play::hud::HudView;
 use nvf_play::RefVisual;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codemod_vfx::CodemodVfxState;
 use crate::fly::FlyCam;
@@ -1325,7 +1326,7 @@ fn sync_render_fx(
         // Snapshot & fold each targeted entity from its unpatched baseline.
         let elapsed = state.elapsed_secs;
         for (entity, specs) in entity_layers {
-            if let std::collections::hash_map::Entry::Vacant(e) = state.material_snapshots.entry(entity) {
+            if let bevy::platform::collections::hash_map::Entry::Vacant(e) = state.material_snapshots.entry(entity) {
                 if let Ok(mat_comp) = mesh_mats.get(entity) {
                     let orig_handle = mat_comp.0.clone();
                     let Some(orig_mat) = materials.get(&orig_handle).cloned() else {

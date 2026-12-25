@@ -21,7 +21,7 @@ use bevy::log::info;
 use fnv_nav::{Follower, NavGraph, Place, Space, Walker};
 use nvf_play::doors::Doors;
 use nvf_play::phys::PhysState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// How far on along the path the walk may join it again, game units, first choice first
 /// [design: past the leaf of the widest gate seen, 200 units, then less].

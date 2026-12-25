@@ -3,6 +3,7 @@
 //! interpreter to all of it. Behaviour notes with evidence: docs/spec-notes/scripts.md
 //! §4–7.
 
+use fnv_sim::form::FormSet;
 use crate::aid::AidExpiryMode;
 use crate::cond::{self, Condition, Operand, RunOn};
 use crate::data::{Compiled, GameData, UnitId};
@@ -13,6 +14,7 @@ use fnv_script::ir::{Arg, Block, RefIndex, Stmt, VarRef, VarSlot};
 use fnv_script::unit::{RefSlot, VarType};
 use fnv_script::vm::{to_int_storage, ArgValue, Host, RunOpts, Value, Vm, VmError};
 use fnv_sim::form::FormMap;
+use fnv_sim::form_table::{self, FormTable};
 use fnv_sim::world::{Outcome, Snapshot};
 use fnv_sim::{FormId, World};
 use rand_chacha::ChaCha8Rng;
@@ -1998,7 +2000,7 @@ pub type DialogueHook = Box<dyn for<'g> FnMut(&mut Game<'g>) + Send + Sync>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SaidLines {
     pairs: BTreeSet<(FormId, FormId)>,
-    said_infos: std::collections::HashMap<FormId, u32>,
+    said_infos: FormMap<u32>,
 }
 
 impl SaidLines {
@@ -2042,7 +2044,7 @@ impl SaidLines {
     }
 
     fn from_pairs(pairs: BTreeSet<(FormId, FormId)>) -> Self {
-        let mut said_infos = std::collections::HashMap::new();
+        let mut said_infos = FormMap::default();
         for &(_, info) in &pairs {
             *said_infos.entry(info).or_default() += 1;
         }
@@ -2100,8 +2102,8 @@ pub(crate) struct ExtraIndex {
     /// Another one after every change to `package_ends`.
     pub(crate) package_ends_rev: u64,
     /// References running a package (`RefExtra::current_package`), loaded or not.
-    /// Store the weapon-mod roll status and the current leveled pick counter together.
-    pub(crate) packaged: BTreeMap<FormId, (bool, u32)>,
+    /// With each, whether its weapon mods are rolled.
+    pub(crate) packaged: BTreeMap<FormId, bool>,
     /// What the periodic package scan asks of each of those (`crate::package_turns`).
     turns: FormMap<crate::package_turns::Turn>,
     pub(crate) knocked_out: BTreeSet<FormId>,
@@ -2109,9 +2111,13 @@ pub(crate) struct ExtraIndex {
     pub(crate) head_crippled: BTreeSet<FormId>,
     pub(crate) teammates: BTreeSet<FormId>,
     pub(crate) marked_for_delete: BTreeSet<FormId>,
+    /// Another one after every change to `marked_for_delete`.
+    marked_rev: u64,
     pub(crate) burning: BTreeSet<FormId>,
     /// `RefExtra::destroyed`, for [`Game::destroyed_refs`]: the compass asks every frame.
     pub(crate) destroyed: BTreeSet<FormId>,
+    /// The same, as [`Game::destroyed_refs`] gives it out, once somebody has asked.
+    pub(crate) destroyed_set: OnceLock<Arc<FormSet>>,
     /// `RefExtra::damage` where there is any, for [`Game::damaged_refs`].
     pub(crate) damaged: BTreeSet<FormId>,
     /// `RefExtra::furniture`, for [`ExtraState::on_furniture`]: the AI asks whenever an
@@ -2130,25 +2136,33 @@ pub(crate) struct ExtraIndex {
 /// access records the affected reference for the next indexed query. Snapshots
 /// store the underlying map and rebuild the transient indices after restore.
 pub struct ExtraState {
-    refs: BTreeMap<FormId, RefExtra>,
+    refs: FormTable<RefExtra>,
     pub(crate) index: ExtraIndex,
     dirty: BTreeSet<FormId>,
+    written: WrittenRefs,
     rev: u64,
 }
+
+/// The references written to since the effects' sync last went over them
+/// (`Game::sync_loaded_actor_effects`), some more than once; `None` once there are too
+/// many, or when any may have been.
+type WrittenRefs = Option<Vec<FormId>>;
+const MOST_WRITTEN_REFS: usize = 512;
 
 impl Default for ExtraState {
     fn default() -> Self {
         Self {
-            refs: BTreeMap::new(),
+            refs: FormTable::new(),
             index: ExtraIndex::default(),
             dirty: BTreeSet::new(),
+            written: None,
             rev: next_extra_rev(),
         }
     }
 }
 
 impl std::ops::Deref for ExtraState {
-    type Target = BTreeMap<FormId, RefExtra>;
+    type Target = FormTable<RefExtra>;
 
     fn deref(&self) -> &Self::Target {
         &self.refs
@@ -2157,7 +2171,7 @@ impl std::ops::Deref for ExtraState {
 
 impl<'a> IntoIterator for &'a ExtraState {
     type Item = (&'a FormId, &'a RefExtra);
-    type IntoIter = std::collections::btree_map::Iter<'a, FormId, RefExtra>;
+    type IntoIter = form_table::Iter<'a, RefExtra>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.refs.iter()
@@ -2165,11 +2179,12 @@ impl<'a> IntoIterator for &'a ExtraState {
 }
 
 impl ExtraState {
-    pub(crate) fn from_refs(refs: BTreeMap<FormId, RefExtra>) -> Self {
+    pub(crate) fn from_refs(refs: FormTable<RefExtra>) -> Self {
         Self {
             refs,
             index: ExtraIndex::default(),
             dirty: BTreeSet::new(),
+            written: None,
             rev: next_extra_rev(),
         }
     }
@@ -2187,14 +2202,26 @@ impl ExtraState {
         self.rev = next_extra_rev();
     }
 
+    /// The references written to since this was last asked, `None` when any may have been.
+    pub(crate) fn take_written(&mut self) -> Option<Vec<FormId>> {
+        self.written.replace(Vec::new())
+    }
+
     fn mark_dirty(&mut self, r: FormId) {
         self.rev = next_extra_rev();
+        if let Some(written) = &mut self.written {
+            if written.len() == MOST_WRITTEN_REFS {
+                self.written = None;
+            } else if written.last() != Some(&r) {
+                written.push(r);
+            }
+        }
         if self.index.initialized {
             self.dirty.insert(r);
         }
     }
 
-    pub fn entry(&mut self, r: FormId) -> std::collections::btree_map::Entry<'_, FormId, RefExtra> {
+    pub fn entry(&mut self, r: FormId) -> form_table::Entry<'_, RefExtra> {
         self.mark_dirty(r);
         self.refs.entry(r)
     }
@@ -2214,15 +2241,17 @@ impl ExtraState {
         self.refs.remove(r)
     }
 
-    pub(crate) fn iter_mut(&mut self) -> std::collections::btree_map::IterMut<'_, FormId, RefExtra> {
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&FormId, &mut RefExtra)> {
         self.rev = next_extra_rev();
         self.index.initialized = false;
+        self.written = None;
         self.refs.iter_mut()
     }
 
-    pub(crate) fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, FormId, RefExtra> {
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut RefExtra> {
         self.rev = next_extra_rev();
         self.index.initialized = false;
+        self.written = None;
         self.refs.values_mut()
     }
 
@@ -2235,7 +2264,7 @@ impl ExtraState {
     /// every write so far: built, and nothing written since the last
     /// [`ExtraState::refresh_index`]. `None` otherwise; the caller then reads the map
     /// itself, as a `&self` query cannot bring the index up to date.
-    pub(crate) fn packaged_refs(&self) -> Option<&BTreeMap<FormId, (bool, u32)>> {
+    pub(crate) fn packaged_refs(&self) -> Option<&BTreeMap<FormId, bool>> {
         (self.index.initialized && self.dirty.is_empty()).then_some(&self.index.packaged)
     }
 
@@ -2262,7 +2291,7 @@ impl ExtraState {
 
     pub(crate) fn refresh_index(&mut self) {
         if !self.index.initialized {
-            self.index = ExtraIndex { initialized: true, package_ends_rev: next_extra_rev(), ..ExtraIndex::default() };
+            self.index = ExtraIndex { initialized: true, package_ends_rev: next_extra_rev(), marked_rev: next_extra_rev(), ..ExtraIndex::default() };
             for (&r, e) in &self.refs {
                 self.index.update(r, Some(e));
             }
@@ -2295,7 +2324,7 @@ impl ExtraIndex {
             self.package_ends_rev = next_extra_rev();
         }
         if let Some(e) = e.filter(|e| e.current_package.is_some()) {
-            self.packaged.insert(r, (e.npc_weapon_mods_rolled, e.rolls));
+            self.packaged.insert(r, e.npc_weapon_mods_rolled);
             self.turns.insert(r, crate::package_turns::Turn::of(e));
         } else if !self.packaged.is_empty() {
             self.packaged.remove(&r);
@@ -2305,9 +2334,15 @@ impl ExtraIndex {
         set(&mut self.fatigue_damaged, r, e.is_some_and(|e| e.av_damage.contains_key(&crate::actor_values::FATIGUE)));
         set(&mut self.head_crippled, r, e.is_some_and(|e| e.head_crippled));
         set(&mut self.teammates, r, r != FormId::PLAYER_REF && e.is_some_and(|e| e.teammate));
-        set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
+        if self.marked_for_delete.contains(&r) != e.is_some_and(|e| e.marked_for_delete) {
+            set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
+            self.marked_rev = next_extra_rev();
+        }
         set(&mut self.burning, r, e.is_some_and(|e| e.burning.is_some()));
-        set(&mut self.destroyed, r, e.is_some_and(|e| e.destroyed));
+        if self.destroyed.contains(&r) != e.is_some_and(|e| e.destroyed) {
+            set(&mut self.destroyed, r, e.is_some_and(|e| e.destroyed));
+            self.destroyed_set.take();
+        }
         set(&mut self.damaged, r, e.is_some_and(|e| e.damage.is_some()));
         set(&mut self.on_furniture, r, e.is_some_and(|e| e.furniture.is_some()));
         let package = e.and_then(|e| e.current_package);
@@ -2524,11 +2559,11 @@ impl MovedCellIndex {
     }
 }
 
-/// Dirty-tracked quest state map that dereferences to `&BTreeMap<FormId, QuestState>`
+/// Dirty-tracked quest state map that dereferences to `&FormTable<QuestState>`
 /// while maintaining the set of currently running quests in FormID order [design].
 #[derive(Clone)]
 pub struct QuestMap {
-    map: BTreeMap<FormId, QuestState>,
+    map: FormTable<QuestState>,
     running: BTreeSet<FormId>,
     dirty: BTreeSet<FormId>,
     initialized: bool,
@@ -2538,7 +2573,7 @@ pub struct QuestMap {
 impl Default for QuestMap {
     fn default() -> Self {
         Self {
-            map: BTreeMap::new(),
+            map: FormTable::new(),
             running: BTreeSet::new(),
             dirty: BTreeSet::new(),
             initialized: true,
@@ -2548,7 +2583,7 @@ impl Default for QuestMap {
 }
 
 impl std::ops::Deref for QuestMap {
-    type Target = BTreeMap<FormId, QuestState>;
+    type Target = FormTable<QuestState>;
 
     fn deref(&self) -> &Self::Target {
         &self.map
@@ -2557,7 +2592,7 @@ impl std::ops::Deref for QuestMap {
 
 impl<'a> IntoIterator for &'a QuestMap {
     type Item = (&'a FormId, &'a QuestState);
-    type IntoIter = std::collections::btree_map::Iter<'a, FormId, QuestState>;
+    type IntoIter = form_table::Iter<'a, QuestState>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.map.iter()
@@ -2565,7 +2600,7 @@ impl<'a> IntoIterator for &'a QuestMap {
 }
 
 impl QuestMap {
-    pub fn from_map(map: BTreeMap<FormId, QuestState>) -> Self {
+    pub fn from_map(map: FormTable<QuestState>) -> Self {
         Self {
             map,
             running: BTreeSet::new(),
@@ -2575,7 +2610,7 @@ impl QuestMap {
         }
     }
 
-    pub fn to_map(&self) -> BTreeMap<FormId, QuestState> {
+    pub fn to_map(&self) -> FormTable<QuestState> {
         self.map.clone()
     }
 
@@ -2585,7 +2620,7 @@ impl QuestMap {
         }
     }
 
-    pub fn entry(&mut self, q: FormId) -> std::collections::btree_map::Entry<'_, FormId, QuestState> {
+    pub fn entry(&mut self, q: FormId) -> form_table::Entry<'_, QuestState> {
         self.mark_dirty(q);
         self.map.entry(q)
     }
@@ -2622,7 +2657,7 @@ impl QuestMap {
         prev
     }
 
-    pub fn iter_mut(&mut self) -> std::collections::btree_map::IterMut<'_, FormId, QuestState> {
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&FormId, &mut QuestState)> {
         self.initialized = false;
         self.dirty.clear();
         self.map.iter_mut()
@@ -2779,7 +2814,7 @@ pub struct Game<'a> {
     /// them ([`Game::take_session`]), as the original keeps the edited form in memory
     /// until it quits [hypothesis: an MCM mod's item added under the main menu was in
     /// MCM's list on the first pause after a load, job mcm976e, menu-xml.md §10.1].
-    pub(crate) list_edits: std::collections::HashMap<FormId, Vec<FormId>>,
+    pub(crate) list_edits: FormMap<Vec<FormId>>,
     /// xNVSE's queued delayed calls (`crate::delayed`); not saved [documented].
     pub(crate) delayed: Vec<crate::delayed::Delayed>,
     /// The input the extender's input functions read (task D6); the engine fills it.
@@ -2794,7 +2829,7 @@ pub struct Game<'a> {
     pub(crate) lighting_revision: u64,
     /// Owner witness for bounded diagnostic restoration; never part of a save.
     pub(crate) projectile_launch_restore_owner: std::sync::Arc<()>,
-    pub(crate) name_overrides: std::collections::HashMap<FormId, String>,
+    pub(crate) name_overrides: FormMap<String>,
     /// Counts the changes to `name_overrides` and `forms.saved_names`, from 1: the world
     /// takes a copy of them when its stamp differs ([`Game::sync_world_names`], #7305).
     pub(crate) names_stamp: u64,
@@ -2812,7 +2847,7 @@ pub struct Game<'a> {
     /// NX NVSE's variables on references (`crate::nvse_nx`), saved.
     pub(crate) nx: crate::nvse_nx::NxVars,
     /// TempCloneForm's clones and their originals (`crate::nvse_data`).
-    pub(crate) clones: std::collections::HashMap<FormId, FormId>,
+    pub(crate) clones: FormMap<FormId>,
     /// Changes whenever `clones` does, never the same in two games ([`Game::clones_revision`]).
     pub(crate) clones_revision: u64,
     /// Effective CSTY edits and copy-time raw clone values; session only.
@@ -2837,7 +2872,7 @@ pub struct Game<'a> {
     /// Packages a script changed (SetPackageLocationRadius, SetPackageLocationReference,
     /// SetPackageTargetReference): the changed copy, kept for the session (leaked, so it
     /// lives as long as the records; a few per session).
-    pub(crate) package_overrides: std::collections::HashMap<FormId, &'a crate::package::PackageDef>,
+    pub(crate) package_overrides: FormMap<&'a crate::package::PackageDef>,
     /// The N7–N9 functions' session state and what the engine tells them
     /// (`crate::nvse_jip2`).
     pub jip2: crate::nvse_jip2::Jip2State,
@@ -2910,7 +2945,7 @@ pub struct Game<'a> {
     /// the engine).
     pub player_magazine: Option<u32>,
     /// SetIsPlayable's changes, for the session.
-    pub(crate) playable_overrides: std::collections::HashMap<FormId, bool>,
+    pub(crate) playable_overrides: FormMap<bool>,
     /// What GetNextRef gives next (GetFirstRef's walk).
     pub(crate) ref_walk: Vec<FormId>,
     /// Plugins whose debug mode is on (SetDebugMode, DebugPrint); not saved
@@ -3373,7 +3408,7 @@ pub struct Game<'a> {
     pub script_talks: Vec<FormId>,
     /// The speakers (base or reference) of lines that belong to, or set a stage of, a story
     /// quest, found once ([`Game::story_npc`]). Not saved.
-    pub(crate) story_speakers: Option<std::collections::HashMap<FormId, Vec<FormId>>>,
+    pub(crate) story_speakers: Option<FormMap<Vec<FormId>>>,
     /// The host's: checkpoints that took the player's items of a form type into a
     /// container (`RemoveAllTypedItems` on the player: a Strip casino's weapon check) or
     /// gave them back (the container's `RemoveAllItems player`), for the guests to do the
@@ -3476,6 +3511,9 @@ pub struct Game<'a> {
     pub(crate) package_door_lists: crate::ai::PackageDoorLists<'a>,
     /// What the periodic package scans had to do, for the log.
     pub(crate) package_turns: crate::package_turns::Turns,
+    /// The data's answers to [`Game::no_low_level_processing`] by actor base, once asked, and
+    /// where that data is (a reference here would tie the game's lifetime down).
+    pub(crate) no_low_level: std::sync::OnceLock<(usize, fnv_sim::form::FormMap<bool>)>,
     /// Authored ingredient → recipe IDs. Lazy scratch, never carried through a load.
     pub(crate) recipe_inputs: Option<Box<crate::nvse_lutana::RecipeInputs<'a>>>,
     /// Scripted references a script moved (they may have left their authored cell).
@@ -3774,7 +3812,7 @@ pub struct Game<'a> {
     pub npc_door_run: Option<crate::npc_doors::DoorRun>,
     /// By door (or any form): the placed references whose OnTriggerEnter blocks unlock it
     /// or set it open, read once from the scripts (`crate::npc_doors`, doors.md §5.5).
-    pub(crate) door_openers: std::sync::OnceLock<std::collections::HashMap<FormId, Vec<FormId>>>,
+    pub(crate) door_openers: std::sync::OnceLock<FormMap<Vec<FormId>>>,
     /// Reference events the engine reported outside a script run (a container menu
     /// opened or closed: OnOpen, OnClose), run at the start of the next frame with the
     /// world in place ([`Game::queue_ref_event`]).
@@ -3782,7 +3820,7 @@ pub struct Game<'a> {
     /// Each activated reference's action reference: who activated it last
     /// ([`Game::activate`]). A bare `Activate` in the reference's own GameMode uses it
     /// (`functions::refs::activate`). Not part of the saved state.
-    pub action_refs: std::collections::HashMap<FormId, FormId>,
+    pub action_refs: FormMap<FormId>,
     /// Deaths during a script run (KillActor, a script's damage) whose OnDeath blocks wait
     /// for the outermost script to finish, with their killers ([`Game::kill`]).
     deferred_deaths: Vec<(FormId, Option<FormId>)>,
@@ -3810,7 +3848,7 @@ pub struct Game<'a> {
     /// The placed references the plugins mark persistent, by base form, for GetFormRefs
     /// ([`Game::persistent_placed_of_base`]); built on first use, with the address of the
     /// placed table it was built from.
-    pub(crate) persistent_by_base: Option<(usize, std::collections::HashMap<FormId, Vec<FormId>>)>,
+    pub(crate) persistent_by_base: Option<(usize, FormMap<Vec<FormId>>)>,
     /// Tests: how many times every placed actor's inventory source was worked out again.
     #[cfg(test)]
     pub(crate) actor_source_walks: u32,
@@ -3901,7 +3939,6 @@ pub struct Game<'a> {
     /// Which frame that scan runs in (`crate::ai`). Not saved.
     pub(crate) package_scan: crate::ai::ScanFrames,
     /// Last periodic scan's fixed-level template answers, never saved.
-    pub(crate) package_sources: crate::ai::PackageSources<'a>,
     /// Actors choosing their package now (`Game::select_package`): a condition of one
     /// of their packages that asks for the current package gets the one they had
     /// rather than starting the choice again (`Game::current_package`). Not saved.
@@ -3999,9 +4036,9 @@ pub struct GameSnapshot {
     pub retired_scene_bases: BTreeMap<FormId, RetiredSceneBase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_sequence_floor: Option<u32>,
-    pub quests: BTreeMap<FormId, QuestState>,
+    pub quests: FormTable<QuestState>,
     pub instances: Vec<(InstKey, Instance)>,
-    pub extra: BTreeMap<FormId, RefExtra>,
+    pub extra: FormTable<RefExtra>,
     pub player: PlayerState,
     pub form_lists: BTreeMap<FormId, Vec<FormId>>,
     pub loaded_cells: BTreeSet<FormId>,
@@ -4629,28 +4666,28 @@ pub struct Session {
     /// SUP's CallFunctionNextFrame calls with removeOnLoad 0 (`crate::delayed`).
     kept_calls: Vec<crate::delayed::Delayed>,
     /// The form lists' ListAddForm/ListRemove… edits (`Game::list_edits`), issue #2944.
-    list_edits: std::collections::HashMap<FormId, Vec<FormId>>,
+    list_edits: FormMap<Vec<FormId>>,
     /// Session-only `SetOwningFactionRequiredRank` overrides (`OtherState::owner_ranks`).
-    owner_ranks: std::collections::HashMap<FormId, i32>,
+    owner_ranks: FormMap<i32>,
     /// Session-only destruction data edits (`Jip6State::destruction`: `SetDestructionDataHealth`,
     /// `SetDestructionDataTargetable`, `AddDestructionStage`, `RemoveDestructionStage`,
     /// `SetNthDestructionStage*`).
-    destruction: std::collections::HashMap<FormId, crate::data::DestructionDef>,
+    destruction: FormMap<crate::data::DestructionDef>,
     /// Session-only perk definition edits (`Lu3State::perk_edits`: entries, `SetPerkLevel`,
     /// `SetPerkFlag`, `LNSetIsPlayable`).
-    perk_edits: std::collections::HashMap<FormId, crate::data::PerkDef>,
+    perk_edits: FormMap<crate::data::PerkDef>,
     /// Session-only `SetRadius` reference overrides (`LutanaState::ref_radius`).
-    ref_radius: std::collections::HashMap<FormId, f32>,
+    ref_radius: FormMap<f32>,
     /// Session-only `SetRadiationExtraData` overrides (`ShowOffState::radiation`).
-    radiation: std::collections::HashMap<FormId, f32>,
+    radiation: FormMap<f32>,
     /// Session-only `SetPasswordNote` overrides by `TERM` base (`Terminals::password_notes`).
     terminal_password_notes: BTreeMap<FormId, Option<FormId>>,
     /// Session-only authored package overrides (`Game::package_overrides` for forms in
     /// `GameData::package_defs`: SetPackageFlag, SetPackageLocationRadius,
     /// SetPackageTargetDistance, etc.).
-    package_overrides: std::collections::HashMap<FormId, crate::package::PackageDef>,
+    package_overrides: FormMap<crate::package::PackageDef>,
     /// Session-only `SetZoneOwner` and `SetZoneFlag` bit-1 overrides (`OtherState::zone_changes`).
-    zone_changes: std::collections::HashMap<FormId, crate::nvse_anh::ZoneChange>,
+    zone_changes: FormMap<crate::nvse_anh::ZoneChange>,
     drivables_encounters: crate::drivables_encounters::DrivablesEncounters,
     /// Per-reference Drivables vehicle state (`OtherState::drivables.references`), carried across world changes.
     drivables_references: BTreeMap<FormId, crate::drivables::VehicleState>,
@@ -4663,18 +4700,18 @@ pub struct Session {
     base_field_overrides: Vec<((FormId, String), fnv_script::vm::XVal)>,
     /// Loaded plugin base-form `ACBS/flags` overrides (`OtherState::acbs_flags`),
     /// kept synchronized with `base_field_overrides["ACBS/flags"]`.
-    acbs_flags: std::collections::HashMap<FormId, u32>,
+    acbs_flags: FormMap<u32>,
     /// Loaded plugin base-form `SetIsPowerArmor` overrides (`OtherState::power_armor`),
     /// kept synchronized with `base_field_overrides["BMDT/general_flags"]`.
-    power_armor: std::collections::HashMap<FormId, bool>,
+    power_armor: FormMap<bool>,
     /// Loaded plugin base-form `SetIsPlayable` / `LNSetIsPlayable` overrides
     /// (`Game::playable_overrides`), kept synchronized with `World::item_overrides`
     /// and `base_field_overrides["BMDT/general_flags"]`.
-    playable_overrides: std::collections::HashMap<FormId, bool>,
+    playable_overrides: FormMap<bool>,
     /// Session-only JIP `InsertNode` / `AttachModel` runtime node registrations on loaded
     /// plugin forms (excluding transient `0xFF` dynamic references) so nodes inserted in
     /// startup `Begin MenuMode 4` blocks survive save loads.
-    jippp_nodes: std::collections::HashMap<FormId, Vec<crate::nvse_jippp::RuntimeNode>>,
+    jippp_nodes: FormMap<Vec<crate::nvse_jippp::RuntimeNode>>,
 }
 
 /// An event handler: the event (lower case), the function or lambda, the filters by
@@ -4935,7 +4972,7 @@ impl<'a> Game<'a> {
             temp_ref_index: TempRefIndex::default(),
             temp_ref_picks: Vec::new(),
             inventory_order: Default::default(),
-            list_edits: std::collections::HashMap::new(),
+            list_edits: Default::default(),
             delayed: Vec::new(),
             ref_walk: Vec::new(),
             field_overrides: crate::nvse::FieldOverrides::new(),
@@ -4945,7 +4982,7 @@ impl<'a> Game<'a> {
             },
             lighting_revision: 0,
             projectile_launch_restore_owner: std::sync::Arc::new(()),
-            name_overrides: std::collections::HashMap::new(),
+            name_overrides: Default::default(),
             names_stamp: 1,
             mod_data: BTreeMap::new(),
             note_edits: BTreeMap::new(),
@@ -4953,12 +4990,12 @@ impl<'a> Game<'a> {
             note_read_session: BTreeMap::new(),
             menu_picks: BTreeMap::new(),
             nx: Default::default(),
-            clones: std::collections::HashMap::new(),
+            clones: Default::default(),
             clones_revision: crate::nvse_data::next_revision(),
             clone_seq: 0,
             retired_scene_bases: BTreeMap::new(),
             corpses_laid_out: BTreeSet::new(),
-            playable_overrides: std::collections::HashMap::new(),
+            playable_overrides: Default::default(),
             player_magazine: None,
             console_out: Vec::new(),
             plugin_questions: None,
@@ -4975,7 +5012,7 @@ impl<'a> Game<'a> {
             ini: Default::default(),
             pp,
             udf_value_set: false,
-            package_overrides: std::collections::HashMap::new(),
+            package_overrides: Default::default(),
             jip2: Default::default(),
             gaps: Default::default(),
             hud: Default::default(),
@@ -5182,6 +5219,7 @@ impl<'a> Game<'a> {
             placed_effect_actors: None,
             package_door_lists: Default::default(),
             package_turns: Default::default(),
+            no_low_level: Default::default(),
             recipe_inputs: None,
             moved: MovedSet::default(),
             moved_cell_index: Mutex::new(MovedCellIndex::default()),
@@ -5318,7 +5356,6 @@ impl<'a> Game<'a> {
             empty_ref_traced: BTreeSet::new(),
             package_scan_due: 0.0,
             package_scan: Default::default(),
-            package_sources: Default::default(),
             choosing_package: Vec::new(),
             softlock_seen: Default::default(),
         };
@@ -7526,7 +7563,7 @@ impl<'a> Game<'a> {
         session.drivables_horses = std::mem::take(&mut self.other.drivables.horses);
         let sr_registered = self.sr.take_registered();
         session.drivables_rides = std::mem::take(&mut self.other.drivables.rides);
-        let package_overrides: std::collections::HashMap<FormId, crate::package::PackageDef> = self
+        let package_overrides: FormMap<crate::package::PackageDef> = self
             .package_overrides
             .iter()
             .filter(|(id, _)| self.data.package_defs.contains_key(id))
@@ -7547,19 +7584,19 @@ impl<'a> Game<'a> {
             })
             .map(|((form, key), val)| ((*form, key.clone()), val.clone()))
             .collect();
-        let acbs_flags: std::collections::HashMap<FormId, u32> = std::mem::take(&mut self.other.acbs_flags)
+        let acbs_flags: FormMap<u32> = std::mem::take(&mut self.other.acbs_flags)
             .into_iter()
             .filter(|(id, _)| self.data.sigs.contains_key(id))
             .collect();
-        let power_armor: std::collections::HashMap<FormId, bool> = std::mem::take(&mut self.other.power_armor)
+        let power_armor: FormMap<bool> = std::mem::take(&mut self.other.power_armor)
             .into_iter()
             .filter(|(id, _)| self.data.sigs.contains_key(id))
             .collect();
-        let playable_overrides: std::collections::HashMap<FormId, bool> = std::mem::take(&mut self.playable_overrides)
+        let playable_overrides: FormMap<bool> = std::mem::take(&mut self.playable_overrides)
             .into_iter()
             .filter(|(id, _)| self.data.sigs.contains_key(id))
             .collect();
-        let jippp_nodes: std::collections::HashMap<FormId, Vec<crate::nvse_jippp::RuntimeNode>> = std::mem::take(&mut self.jippp.nodes)
+        let jippp_nodes: FormMap<Vec<crate::nvse_jippp::RuntimeNode>> = std::mem::take(&mut self.jippp.nodes)
             .into_iter()
             .filter(|(id, _)| (id.0 >> 24) != 0xFF)
             .collect();
@@ -10218,7 +10255,7 @@ impl<'a> Game<'a> {
             _ => None,
         };
         let lines: Vec<Speech> = lines.into_iter().filter(|l| !(own_talk == Some(l.speaker) && l.target == Some(FormId::PLAYER_REF))).collect();
-        let speaking: std::collections::HashSet<FormId> = lines.iter().map(|l| l.speaker).collect();
+        let speaking: FormSet = lines.iter().map(|l| l.speaker).collect();
         let own: Vec<FormId> = self
             .speech
             .iter()
@@ -12987,15 +13024,19 @@ impl<'a> Game<'a> {
     }
 
     /// References marked for deletion (`RefExtra::marked_for_delete`), using the lazy
-    /// `ExtraIndex` so per-frame checks stay `O(marked)` instead of scanning `self.extra`.
-    pub fn marked_for_delete_refs(&mut self) -> Vec<FormId> {
+    /// `ExtraIndex` instead of scanning `self.extra`. They stay marked, so there are more
+    /// and more of them.
+    pub fn marked_for_delete_refs(&mut self) -> &BTreeSet<FormId> {
         self.extra.refresh_index();
-        self.extra.index
-            .marked_for_delete
-            .iter()
-            .copied()
-            .filter(|r| self.extra.get(r).is_some_and(|e| e.marked_for_delete))
-            .collect()
+        &self.extra.index.marked_for_delete
+    }
+
+    /// [`Game::marked_for_delete_refs`] when they are others than at `seen`, which then
+    /// stands for these. 0 stands for none.
+    pub fn marked_for_delete_since(&mut self, seen: &mut u64) -> Option<&BTreeSet<FormId>> {
+        self.extra.refresh_index();
+        let now = self.extra.index.marked_rev;
+        (std::mem::replace(seen, now) != now).then_some(&self.extra.index.marked_for_delete)
     }
 
     /// Living teammates, sorted by FormID, using the lazy `ExtraIndex`.

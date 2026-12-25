@@ -34,7 +34,8 @@ use nvf_play::{
     seamless::{Phase, Staged},
     Location, PlayerCamera,
 };
-use std::{any::TypeId, collections::HashSet, sync::Arc};
+use bevy::platform::collections::HashSet;
+use std::{any::TypeId, sync::Arc};
 
 pub struct DoorPrewarmPlugin;
 

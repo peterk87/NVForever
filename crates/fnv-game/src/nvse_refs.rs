@@ -3,6 +3,7 @@
 //! …InCell forms, GetRefs, GetRefsInCell) and reading a reference (GetParentWorldspace,
 //! IsPersistent, GetOwner) [documented: their pages].
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -121,7 +122,7 @@ impl Game<'_> {
     pub(crate) fn persistent_placed_of_base(&mut self, base: FormId) -> &[FormId] {
         let table = std::ptr::from_ref(self.world.placed) as usize;
         if self.persistent_by_base.as_ref().is_none_or(|(t, _)| *t != table) {
-            let mut by_base: std::collections::HashMap<FormId, Vec<FormId>> = std::collections::HashMap::new();
+            let mut by_base: FormMap<Vec<FormId>> = Default::default();
             for (&r, p) in &self.world.placed.refs {
                 if p.flags & fnv_sim::refs::FLAG_PERSISTENT != 0 || p.in_persistent_group {
                     by_base.entry(p.base).or_default().push(r);

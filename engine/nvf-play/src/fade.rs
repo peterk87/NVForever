@@ -50,7 +50,7 @@ use bevy::prelude::*;
 use fnv_sim::FormId;
 use nvf_assets::material_anim::HeldCopy;
 use nvf_assets::NifMaterial;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// How long a fade lasts, seconds: a fade out as long as the original kept the reference
 /// enabled while it faded (`fnv_game::functions::FADE_OUT_HOLD`, 2 s [observed: capture

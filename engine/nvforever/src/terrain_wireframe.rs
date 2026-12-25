@@ -51,7 +51,7 @@ use fnv_esm::{LoadOrder, Schema};
 use fnv_world::land_surface::{QuadrantDraw, Surface, SurfaceSpec};
 use fnv_world::WorldIndex;
 use nvf_play::RenderCell;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// The settings row's key, INI key too.
@@ -292,7 +292,7 @@ fn sync(
     let draws_of = |e: Entity| lod.map(|l| l.drawn(e).unwrap_or([QuadrantDraw::FULL; 4]));
     // Cells that unloaded or were hidden lose their lines; cells whose quadrants are drawn
     // otherwise now are outlined again below, keeping their lines until that is done.
-    let gone: Vec<Entity> = w.cells.keys().filter(|e| !shown.contains_key(e)).copied().collect();
+    let gone: Vec<Entity> = w.cells.keys().filter(|e| !shown.contains_key(*e)).copied().collect();
     for e in gone {
         if let Some(c) = w.cells.remove(&e) {
             drop_cell(c, &mut commands, &mut assets);
@@ -380,7 +380,7 @@ mod tests {
     use super::*;
     use fnv_world::land::SIDE;
     use fnv_world::land_surface::{grid_triangles, SmoothMode, SmoothParams};
-    use std::collections::HashSet;
+    use bevy::platform::collections::HashSet;
 
     fn hills(g: (i32, i32)) -> Vec<f32> {
         (0..SIDE * SIDE).map(|i| (((i % SIDE) as f32 * 0.4 + g.0 as f32).sin() * 60.0 + ((i / SIDE) as f32 * 0.3 + g.1 as f32).cos() * 40.0 / 8.0).round() * 8.0).collect()

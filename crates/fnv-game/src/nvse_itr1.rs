@@ -7,11 +7,12 @@
 //! game, so nothing here is observed. State lasts for the session; what a page says
 //! survives a load is carried across it (`ItrKept`, `Game::take_session`).
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
 use fnv_ui::TileId;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 // The defaults published for ITR NVSE's [Events] settings (ext-itr.md §3).
 const DOUBLE_TAP_SECONDS: f64 = 0.30;
@@ -134,7 +135,7 @@ pub struct ItrState {
     pub key_masks: BTreeMap<u16, BTreeSet<i64>>,
     key_gestures: KeyGestures,
     /// SetEyeMesh's meshes by eyes form: left, right.
-    pub eye_meshes: HashMap<FormId, (String, String)>,
+    pub eye_meshes: FormMap<(String, String)>,
     /// Last audible track sent to ITR listeners, independent of broadcast scripts.
     radio_track_event: Option<(FormId, FormId, String, bool)>,
     /// The injected radio queue (paths under Data\Sound\), at most 8, and its loop switch.

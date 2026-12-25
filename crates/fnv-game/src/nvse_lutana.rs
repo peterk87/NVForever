@@ -6,6 +6,7 @@
 //! reads the same value through one accessor (aggro radius, services, casino max
 //! winnings, encounter zone flags) it sees the change too.
 
+use fnv_sim::form::FormMap;
 use crate::casino::CasinoDef;
 use crate::challenges::ChallengeDef;
 use crate::crafting::RecipeDef;
@@ -13,7 +14,6 @@ use crate::game::{Game, RunCtx};
 use crate::nvse::{field_number, record_value, F32, U32, U8};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// What this batch's setters changed, for the session.
 #[derive(Debug, Default)]
@@ -22,22 +22,22 @@ pub struct LutanaState {
     pub lu2: crate::nvse_lu2::State,
     /// Whole copies of the records a setter changed, read by the getters (and by
     /// [`challenge`], [`casino`], [`recipe`]).
-    pub challenges: HashMap<FormId, ChallengeDef>,
-    pub casinos: HashMap<FormId, CasinoDef>,
-    pub recipes: HashMap<FormId, RecipeDef>,
+    pub challenges: FormMap<ChallengeDef>,
+    pub casinos: FormMap<CasinoDef>,
+    pub recipes: FormMap<RecipeDef>,
     /// SetServiceFlag's flags and LNSetAggroRadius's radius, by the actor record changed
     /// (`Game::services`, `Game::aggro_radius`).
-    pub services: HashMap<FormId, u32>,
-    pub aggro_radius: HashMap<FormId, u32>,
+    pub services: FormMap<u32>,
+    pub aggro_radius: FormMap<u32>,
     /// SetRadius on a reference (its XRDS), read by `GetRadius` and
     /// `Game::radiation_markers_in`, and carried across same-run loads in `Game::Session`.
-    pub ref_radius: HashMap<FormId, f32>,
+    pub ref_radius: FormMap<f32>,
     /// SetDefaultMessageTime's seconds.
     pub message_time: Option<f64>,
     /// SetRecipeRequiredSkillLevel's level and the level SetRecipeRequiredSkill keeps when
     /// it takes the skill away: the level stands apart from the skill [observed: lutana1
     /// rcpe.setskill.neg, rcpe.setlevel.noskill].
-    pub recipe_levels: HashMap<FormId, u32>,
+    pub recipe_levels: FormMap<u32>,
 }
 
 /// A challenge as it stands now: a script's changes, else the record's (CHAL).
@@ -60,7 +60,7 @@ pub fn recipe<'a>(g: &'a Game, r: FormId) -> Option<&'a RecipeDef> {
 /// The borrow identifies the immutable data even when tests replace Game::data.
 pub(crate) struct RecipeInputs<'a> {
     source: &'a crate::GameData,
-    by_item: HashMap<FormId, Vec<FormId>>,
+    by_item: FormMap<Vec<FormId>>,
 }
 
 fn ordered_recipe_ids(data: &crate::GameData) -> Vec<FormId> {
@@ -71,7 +71,7 @@ fn ordered_recipe_ids(data: &crate::GameData) -> Vec<FormId> {
 
 impl<'a> RecipeInputs<'a> {
     fn new(source: &'a crate::GameData) -> Self {
-        let mut by_item: HashMap<FormId, Vec<FormId>> = HashMap::new();
+        let mut by_item: FormMap<Vec<FormId>> = Default::default();
         for id in ordered_recipe_ids(source) {
             for &(input, _) in &source.recipes[&id].ingredients {
                 let list = by_item.entry(input).or_default();
@@ -92,7 +92,7 @@ pub fn message_time(g: &Game) -> f64 {
 }
 
 /// The record copied into `map` on the first change, then changed there.
-fn copy_on_write<'a, T: Clone>(map: &'a mut HashMap<FormId, T>, from: Option<&T>, f: FormId) -> Option<&'a mut T> {
+fn copy_on_write<'a, T: Clone>(map: &'a mut FormMap<T>, from: Option<&T>, f: FormId) -> Option<&'a mut T> {
     match map.entry(f) {
         std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
         std::collections::hash_map::Entry::Vacant(e) => Some(e.insert(from?.clone())),

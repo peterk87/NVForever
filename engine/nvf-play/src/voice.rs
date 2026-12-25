@@ -91,6 +91,7 @@
 //! Switches: [`VoiceSettings`] (`nvforever --no-voice`, `--voice-volume`);
 //! `NVF_PLAY_VOICE_LENGTHS=0` keeps the fitted line lengths (sounds still play).
 
+use fnv_sim::form::FormMap;
 use crate::player::Player;
 use crate::script::ScriptState;
 use crate::sfx::{heard_by, heard_distance, heard_pan, ActorSound, Pan, Panned, PcmSound, PlaySound, SecondListener};
@@ -106,7 +107,6 @@ use fnv_combat::rng::SplitMix;
 use fnv_sim::FormId;
 use fnv_voice::cry::{self, Cut};
 use fnv_voice::VoiceBank;
-use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -458,9 +458,9 @@ pub struct VoiceState {
     asked: bool,
     pub bank: Option<Arc<VoiceBank>>,
     /// By speaker.
-    playing: HashMap<FormId, Playing>,
+    playing: FormMap<Playing>,
     /// Voice files being read/checked/decoded on `IoTaskPool`, by speaker.
-    pending: HashMap<FormId, PendingVoice>,
+    pending: FormMap<PendingVoice>,
     /// Sounds started so far.
     pub started: u64,
     /// Responses that started without a file, leaving out the silent ones ([`silent_text`]:

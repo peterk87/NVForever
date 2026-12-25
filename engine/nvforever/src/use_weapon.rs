@@ -80,7 +80,8 @@ use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, EYE_HEIGHT};
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod targets;
 pub(crate) use targets::target_place;

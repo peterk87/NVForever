@@ -1241,7 +1241,7 @@ mod tests {
     fn the_tree_orders_siblings_by_their_previous_links() {
         let node = |parent: Option<u32>, previous: Option<u32>| IdleDef { parent: parent.map(FormId), previous: previous.map(FormId), ..Default::default() };
         // Root 1 with children 4 → 2 → 3 (chained), and 9 outside the chain; root 10 after 1.
-        let idles: std::collections::HashMap<FormId, IdleDef> = [
+        let idles: fnv_sim::form::FormMap<IdleDef> = [
             (1, node(None, None)),
             (10, node(None, Some(1))),
             (2, node(Some(1), Some(4))),

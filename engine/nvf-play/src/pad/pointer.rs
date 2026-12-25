@@ -97,14 +97,14 @@ pub fn follow(
     mut wheel: MessageReader<MouseWheel>,
     mut pointer: ResMut<PadPointer>,
     mut before: Local<Option<InputDevice>>,
-    mut pushed: Local<std::collections::HashMap<Entity, [bool; 2]>>,
+    mut pushed: Local<bevy::platform::collections::HashMap<Entity, [bool; 2]>>,
 ) {
     let device = bindings.map_or(InputDevice::KeyboardMouse, |b| b.device);
     let controller = device == InputDevice::Controller;
     let became_controller = controller && *before != Some(InputDevice::Controller);
     *before = Some(device);
     let mut stick_edge = false;
-    let mut next_pushed = std::collections::HashMap::new();
+    let mut next_pushed = bevy::platform::collections::HashMap::new();
     for (e, g) in &pads {
         let now = [g.left_stick().length() > super::STICK_DEAD, g.right_stick().length() > super::STICK_DEAD];
         let prev = pushed.get(&e).copied().unwrap_or_default();

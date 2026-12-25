@@ -456,7 +456,7 @@ pub struct Written {
     /// The menu whose row template was tried.
     probed: Option<TileId>,
     /// The reasons warned already: once each, as long as the run lasts.
-    warned: std::collections::HashSet<String>,
+    warned: bevy::platform::collections::HashSet<String>,
     /// Tests stand in for the real file's expressions ([`evaluate`]).
     #[cfg(test)]
     stand_in: Option<fn(&mut Ui)>,

@@ -49,7 +49,7 @@
 use crate::hitvol::PartSegment;
 use bevy::prelude::*;
 use fnv_combat::data::Limb;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// A block's radius as a share of the actor's height [design].
 pub const RADIUS_SHARE: f32 = 0.17;
@@ -125,15 +125,15 @@ pub struct ActorBlocks {
     /// Actors playing an attack clip (nvforever `attack_anims`): their blocks stay where
     /// they were when the attack began, so a lunge moves nobody [design; owner
     /// 2026-10-11: a dog gets into range and bites, it does not push the player around].
-    pub attacking: std::collections::HashSet<u32>,
+    pub attacking: bevy::platform::collections::HashSet<u32>,
     /// Actors their attack clip carries (nvforever `attack_anims`, `residents`): their
     /// characters are stopped by the blocks as any walk is, but push nobody aside
     /// ([`clip_pushing_nobody`]) [design: a lunge stops at the player, as a bite does
     /// not push the player around, owner 2026-10-11].
-    pub carried: std::collections::HashSet<u32>,
+    pub carried: bevy::platform::collections::HashSet<u32>,
     /// Actors that are in nobody's way: no block (perched birds, nvforever `residents`;
     /// docs/design/actor-behaviour.md §5.8).
-    pub in_nobodys_way: std::collections::HashSet<u32>,
+    pub in_nobodys_way: bevy::platform::collections::HashSet<u32>,
 }
 
 impl ActorBlocks {

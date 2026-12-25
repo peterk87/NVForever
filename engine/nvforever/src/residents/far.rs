@@ -20,9 +20,10 @@
 //! seconds (`less cpu, residents: …`), and those left out are checked now and then: one whose
 //! level, presence or place is not what it was when it was last looked at counts as late.
 
+use fnv_sim::form::FormMap;
 use super::Streamer;
 use fnv_sim::FormId;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::HashSet;
 
 /// Everyone is looked at at least once in this many frames.
 pub(super) const ROUND: usize = 16;
@@ -49,7 +50,7 @@ pub(super) struct Watch {
     /// This frame has begun ([`Watch::begin`]).
     begun: bool,
     /// Where each actor is in the list.
-    at: HashMap<FormId, u32>,
+    at: FormMap<u32>,
     /// The place staged behind a seamless door in the last frame.
     staged: (Option<u32>, HashSet<(i32, i32)>),
     /// `fnv_ai::Ai::level_changes` after the last look at the levels.

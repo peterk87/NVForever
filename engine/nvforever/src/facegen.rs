@@ -21,7 +21,7 @@ use fnv_actor::facegen::{Egm, Egt};
 use fnv_actor::records::FaceGen;
 use nvf_assets::actor::{ActorCtx, PreparedPart};
 use nvf_assets::{GameData, NifMaterial};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// What an offset image is made of: the `.egt` (archive path) and the texture
@@ -66,7 +66,7 @@ pub struct FaceGenCache {
     /// those that could not be made (a broken `.egt`: made again when drawn, which says
     /// why).
     ahead: HashMap<OffsetKey, (Handle<Image>, f64)>,
-    ahead_failed: std::collections::HashSet<OffsetKey>,
+    ahead_failed: bevy::platform::collections::HashSet<OffsetKey>,
     /// Offset images made ahead on a worker thread, and of them those an NPC was drawn with.
     pub offsets_ahead: usize,
     pub offsets_ahead_used: usize,

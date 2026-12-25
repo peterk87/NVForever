@@ -12,7 +12,7 @@ use bevy::prelude::*;
 use nvf_assets::actor::rigid_local;
 use nvf_assets::anim_play::{BoundClip, Clip, Playing as ModelPlaying};
 use nvf_assets::model::ModelCtx;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// [design] Player-held ANIO entities tracked per rig (first-person / third-person).

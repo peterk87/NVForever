@@ -6,11 +6,12 @@
 //! by editor ID, the system colours, the sleep/wait menu's state and radio tuning
 //! [documented: each page in the wiki export; docs/spec-notes/ext-jg8.md].
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
 use rand_core::RngCore;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// The events of this batch's handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +68,7 @@ pub struct Jg8State {
     /// The wait menu was opened as a sleep (the engine sets it as it opens the menu).
     pub sleep_menu: bool,
     /// TuneRadioRef's stations, by radio reference.
-    pub radio_tuned: HashMap<FormId, FormId>,
+    pub radio_tuned: FormMap<FormId>,
 }
 
 impl Game<'_> {

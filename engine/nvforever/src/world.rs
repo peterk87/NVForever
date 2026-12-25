@@ -21,7 +21,7 @@ use nvf_assets::read_pool::{ReadClass, ReadPriority, ReadTicket};
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::{RefVisual, RenderCell};
 use nvf_play::seamless::{PlaceSwap, StageEvent, StagedRender};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 
@@ -280,7 +280,7 @@ pub struct Streamer {
     pub light_scale: f32,
     /// References another system draws (NPCs travelling on the navmesh, nav.rs): cells
     /// do not spawn them.
-    pub managed: std::collections::HashSet<u32>,
+    pub managed: bevy::platform::collections::HashSet<u32>,
     /// Every placed actor and creature is another system's (`residents.rs`, with
     /// `--npc-packages all`): cells spawn none.
     pub manage_actors: bool,
@@ -787,7 +787,7 @@ fn stream_cells(
     }
 
     let mut missing: Vec<(i32, i32)> =
-        want.iter().filter(|c| !streamer.loaded.contains_key(c) && !streamer.spawning.contains_key(c)).copied().collect();
+        want.iter().filter(|c| !streamer.loaded.contains_key(*c) && !streamer.spawning.contains_key(*c)).copied().collect();
     missing.sort_by_key(|c| steps(c) * 1000 + (c.0 - centre.0).abs() + (c.1 - centre.1).abs());
     for (started, c) in missing.into_iter().enumerate() {
         // Behind a loading screen: as many cells as fit in the frame's loading slice.
@@ -5770,7 +5770,7 @@ mod late_mesh_tests {
             hide: Vec::new(),
             interior: None,
             light_scale: 1.0,
-            managed: std::collections::HashSet::new(),
+            managed: bevy::platform::collections::HashSet::new(),
             manage_actors: false,
             stats: StreamStats::default(),
             buffer: crate::cell_buffer::CellBuffer::default(),

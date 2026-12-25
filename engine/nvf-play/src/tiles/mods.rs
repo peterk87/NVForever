@@ -39,7 +39,6 @@
 use bevy::prelude::info;
 use fnv_game::game::menus;
 use fnv_ui::Ui;
-use std::collections::HashSet;
 
 /// The start menu's name [documented: start_menu.xml].
 pub const START_MENU: &str = "StartMenu";
@@ -54,7 +53,7 @@ pub const MODS_Z: i32 = 115;
 pub const PAUSE_OVERLAY_Z: i32 = 105;
 
 /// The archived start menu file's tile names, kept per file path (`super::draw`).
-pub type KeptNames = Option<(String, Option<HashSet<String>>)>;
+pub type KeptNames = Option<(String, Option<fnv_ui::Names>)>;
 
 /// Whether the column has a Mods entry: the switch on and a tile in `StartMenu` that a mod
 /// adds, as the HUD's mod tiles are told apart (`Ui::mod_tile_drawn`): injected, a

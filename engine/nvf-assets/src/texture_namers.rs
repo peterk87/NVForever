@@ -13,7 +13,7 @@
 //! The player reports ask [`named_by`] when a texture fails to load: a texture that only
 //! base-archive meshes named is not reported. One a loose mesh or a mod's archive named is.
 
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Mutex;
 
 use fnv_nif::scene::Decoded;

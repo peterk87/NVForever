@@ -16,7 +16,8 @@ use crate::emittance::EmittanceState;
 use crate::world::{bevy_to_game, ref_affine, spawn_model, Streamer, WorldData, WorldRoot};
 use bevy::prelude::*;
 use nvf_assets::model::ModelCtx;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 /// The imposters drawn now.
 #[derive(Resource, Default)]

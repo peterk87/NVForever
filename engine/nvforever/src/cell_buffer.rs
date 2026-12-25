@@ -29,11 +29,11 @@
 
 use bevy::prelude::*;
 use fnv_nav::Space;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use crate::world::{Streamer, WorldData};
 use fnv_sim::{FormId, RefTable};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// Exterior cells kept [observed: `uExterior Cell Buffer`, Fallout_default.ini].
 pub const EXTERIOR_CELLS: usize = 36;

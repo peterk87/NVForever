@@ -48,7 +48,7 @@ use nvf_assets::anim_play::Clip;
 use nvf_assets::model::{ModelCtx, Rig};
 use nvf_play::lockpick::{LockView, LockpickScreen, PinClip, LEAVE_SECONDS};
 use nvf_play::pause::AidTime;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub const LOCK_MODEL: &str = "meshes\\terminals\\lockinterface01.nif";
 pub const PIN_MODEL: &str = "meshes\\terminals\\bobbypin01.nif";

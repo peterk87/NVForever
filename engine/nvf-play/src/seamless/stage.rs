@@ -61,7 +61,7 @@ use fnv_phys::{Filter, Key};
 use fnv_sim::refs::{LinkKind, PlacedRef};
 use fnv_sim::FormId;
 use fnv_world::doorway::{door_frame, DoorFrame};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Seconds between selections (5 Hz) [design, #5771].
 pub const SELECT_PERIOD: f32 = 0.2;

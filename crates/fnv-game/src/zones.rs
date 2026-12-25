@@ -235,7 +235,15 @@ impl<'a> Game<'a> {
     /// the session's SetActorBaseFlags overrides.
     pub fn runtime_minor_flags(&self, base: FormId, seed: FormId, at: LevelAt) -> crate::templates::MinorFlags {
         use crate::actor_values::acbs;
-        self.data.template_source_resolved_at_with(base, seed, at, |d| d.template_model, &|id| self.actor_list_override(id)).map_or(Default::default(), |(id, d)| {
+        use std::borrow::Cow;
+        // Asked of every actor near the player in every frame; only an actor made at run
+        // time cannot be lent, so it is not among the kept answers.
+        let found = if self.data.only_authored_actors() {
+            self.runtime_template_source(base, seed, at, |d| d.template_model).map(|(id, d)| (id, Cow::Borrowed(d)))
+        } else {
+            self.data.template_source_resolved_at_with(base, seed, at, |d| d.template_model, &|id| self.actor_list_override(id))
+        };
+        found.map_or(Default::default(), |(id, d)| {
             let crea = &d.sig == b"CREA";
             crate::templates::MinorFlags {
                 not_pushable: self.acbs_flag(id, &d, acbs::NOT_PUSHABLE, |d| d.not_pushable),

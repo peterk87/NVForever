@@ -18,7 +18,7 @@ use crate::sim::SimState;
 use crate::PlaySet;
 use bevy::prelude::*;
 use fnv_sim::FormId;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// The [`SoundSource::key`] kinds of an effect's looping hit sound and its effect sound.
 const HIT_LOOP_KIND: u8 = 8;

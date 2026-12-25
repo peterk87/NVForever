@@ -7,8 +7,9 @@ use nvf_play::{
     PlayData, Travel,
 };
 use serde::Deserialize;
+use bevy::platform::collections::HashSet;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},

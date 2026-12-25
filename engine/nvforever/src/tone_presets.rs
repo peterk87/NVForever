@@ -25,7 +25,7 @@ use bevy::prelude::*;
 use bevy::render::view::{ColorGrading, ColorGradingSection};
 use nvf_play::bindings::{Bindings, Control, ControlInput};
 use nvf_play::settings::{add_choice_list, ChoiceList, Setting};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 

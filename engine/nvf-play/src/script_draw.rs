@@ -36,7 +36,8 @@ use fnv_sim::FormId;
 use fnv_world::placed::{base_object, placement, BaseObject, Placement};
 use fnv_world::transform::ref_rotation;
 use nvf_assets::model::{ModelCtx, PreparedModel};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 /// Base types render streaming draws (world.rs `DRAWN`), without TREE (SpeedTree).
 const DRAWN: [&[u8; 4]; 24] = [

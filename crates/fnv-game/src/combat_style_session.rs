@@ -1,8 +1,9 @@
 //! Typed session CSTY views; raw clone reads stay separate from AI defaults.
 //! See docs/spec-notes/combat-style-session.md.
+use fnv_sim::form::FormMap;
 use crate::{data::CombatStyleDef, game::Game};
 use fnv_sim::FormId;
-use std::{borrow::Cow, collections::HashMap};
+use std::borrow::Cow;
 
 pub(crate) struct RawCombatStyle {
     pub traits: [f64; 64],
@@ -11,8 +12,8 @@ pub(crate) struct RawCombatStyle {
 
 #[derive(Default)]
 pub(crate) struct CombatStyleEdits {
-    pub typed: HashMap<FormId, CombatStyleDef>,
-    pub raw_clones: HashMap<FormId, RawCombatStyle>,
+    pub typed: FormMap<CombatStyleDef>,
+    pub raw_clones: FormMap<RawCombatStyle>,
 }
 
 impl<'a> Game<'a> {

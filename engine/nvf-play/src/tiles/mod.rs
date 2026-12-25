@@ -632,7 +632,7 @@ struct MenusWritten {
     /// start menu's.
     sizes: [menus::SizesWritten; 4],
     /// [design] Each fallback reason is warned once per session, including after reopen.
-    fallbacks: std::collections::HashSet<String>,
+    fallbacks: bevy::platform::collections::HashSet<String>,
 }
 
 impl MenusWritten {

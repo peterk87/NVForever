@@ -31,7 +31,7 @@ use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::TextureViewId;
 use bevy::render::texture::GpuImage;
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

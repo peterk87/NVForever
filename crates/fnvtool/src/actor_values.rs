@@ -1,6 +1,7 @@
 //! `fnvtool actor values`: actor values as the records and formulas give them, and what
 //! the load order's records show about them (docs/spec-notes/actor-values.md).
 
+use fnv_sim::form::FormMap;
 use crate::ai_cmd::winners;
 use fnv_esm::{LoadOrder, Schema};
 use fnv_game::actor_values as av;
@@ -10,7 +11,7 @@ use fnv_game::GameData;
 use fnv_sim::extract::{decode, first};
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// The settings the base values read, with the default used when the load order has none
 /// (actor-values.md §4).
@@ -113,8 +114,8 @@ fn actor(g: &mut Game, refs: &RefTable, name: &str) -> anyhow::Result<Value> {
 /// the stored skills of auto-calculated NPCs for each attribute, and the skill offsets.
 fn records(lo: &LoadOrder, schema: &Schema, g: &Game) -> Value {
     // Each class's tag skills (CLAS DATA), as actor value codes, and attributes (ATTR).
-    let mut tags: HashMap<FormId, Vec<u16>> = HashMap::new();
-    let mut class_attributes: HashMap<FormId, Vec<u64>> = HashMap::new();
+    let mut tags: FormMap<Vec<u16>> = Default::default();
+    let mut class_attributes: FormMap<Vec<u64>> = Default::default();
     for (&id, &(_, r)) in &winners(lo, &[b"CLAS"]) {
         let Ok(d) = decode(r, schema) else { continue };
         let list = first(&d, b"DATA").and_then(|v| v.get("tag_skills")).and_then(Value::as_array).cloned().unwrap_or_default();

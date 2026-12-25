@@ -8,7 +8,7 @@ const SETTINGS_LIMIT: usize = 4096;
 fn may_write() -> bool {
     true
 }
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 #[derive(Resource, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {

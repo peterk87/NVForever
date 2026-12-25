@@ -7,6 +7,7 @@
 //! [`SoundExtenderTable::resolve`] returns `None` immediately without hashing or
 //! allocating, leaving vanilla collision sounds unchanged.
 
+use fnv_sim::form::FormMap;
 use fnv_esm::LoadOrder;
 use fnv_sim::FormId;
 use serde_json::Value;
@@ -63,8 +64,8 @@ impl SoundExtenderReport {
 /// `SOUN` pairs (dedicated interior weapon firing sounds).
 #[derive(Debug, Default, Clone)]
 pub struct SoundExtenderTable {
-    overrides: HashMap<FormId, FormId>,
-    interior_sounds: HashMap<FormId, FormId>,
+    overrides: FormMap<FormId>,
+    interior_sounds: FormMap<FormId>,
     report: SoundExtenderReport,
 }
 
@@ -391,12 +392,12 @@ impl<'a> Resolver<'a> {
     /// When no live `SOUN` EditorID ends with `INTERIOR` (e.g. unmodded vanilla
     /// `FalloutNV.esm` and official DLCs), returns an empty map without building or
     /// allocating a `SOUN` EditorID index (`[design]`).
-    fn build_interior_sounds(&mut self) -> HashMap<FormId, FormId> {
+    fn build_interior_sounds(&mut self) -> FormMap<FormId> {
         if self.sounds.is_none() && !has_any_interior_soun_edid(self.lo) {
-            return HashMap::new();
+            return Default::default();
         }
         let map = self.sounds.get_or_insert_with(|| build_sound_edid_map(self.lo));
-        let mut pairs = HashMap::new();
+        let mut pairs = FormMap::default();
         for (edid, &interior_id) in map.iter() {
             let Some(base_edid) = edid.strip_suffix(INTERIOR_SUFFIX) else {
                 continue;

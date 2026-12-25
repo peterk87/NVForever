@@ -47,7 +47,7 @@ use nvf_assets::anim_play::Clip;
 use nvf_assets::model::{ModelCtx, PreparedModel, Rig};
 use nvf_play::pause::AidTime;
 use nvf_play::roulette::{Phase, RoulettePointer, RouletteScreen, RouletteView};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 pub const DEFAULT_TABLE: &str = "meshes\\terminals\\nv_roulette\\nv_roulette-table.nif";

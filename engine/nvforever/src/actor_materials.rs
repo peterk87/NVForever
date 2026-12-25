@@ -37,7 +37,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::image::CompressedImageFormatSupport;
 use nvf_assets::anim_play::MaterialTarget;
 use nvf_assets::material_anim::{actor_material_values, animator_material_values, pose_actor_material, Driven, DrivenMaterials, Look, StoredLook};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use nvf_assets::{GameData, NifMaterial, TextureCache};
 use nvf_play::fade::Fading;
 use nvf_play::RefVisual;

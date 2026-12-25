@@ -31,7 +31,7 @@ use nvf_play::darts_foes::DartsOpponent;
 use nvf_play::minigames::{arm_draw, BoardFrame, DartsScreen, Page, UP};
 use nvf_play::sim::SimState;
 use nvf_play::space::{to_bevy, to_game};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The arm's bones [observed: the human skeleton's node names].
 const UPPER: &str = "Bip01 R UpperArm";

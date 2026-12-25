@@ -53,7 +53,7 @@ use fnv_world::CELL_SIZE;
 use nvf_assets::NifMaterial;
 use nvf_play::dropped::DroppedRoot;
 use nvf_play::RefVisual;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The part of a mesh's draw distance over which it dithers out beyond it [design].

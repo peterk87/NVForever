@@ -82,7 +82,7 @@ use fnv_world::placed::base_object;
 use nvf_assets::model_glow::ModelGlow;
 use fnv_world::{cell_of, CELL_SIZE};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -1605,7 +1605,7 @@ impl DistantLights {
     fn check_present(&mut self, shows: &impl Fn(Grid, &SourceLight) -> bool, budget: usize) -> usize {
         let mut used = 0;
         let mut fresh: std::collections::VecDeque<Grid> =
-            self.want.iter().filter(|g| self.lists.contains_key(g) && !self.glows.contains_key(g) && !self.merging.contains_key(g)).copied().collect();
+            self.want.iter().filter(|g| self.lists.contains_key(*g) && !self.glows.contains_key(*g) && !self.merging.contains_key(*g)).copied().collect();
         while used < budget {
             if self.checking.is_none() {
                 let next = std::iter::from_fn(|| fresh.pop_front()).find(|g| !self.glows.contains_key(g) && !self.merging.contains_key(g));
@@ -1699,7 +1699,7 @@ impl DistantLights {
     /// then the models they asked for, a few at a time, at most [`Limits::models_per_scan`] in
     /// this scan. `cell_refs` gives a cell's references (copied on this thread).
     fn next_job(&mut self, limits: &Limits, cell_refs: impl Fn(Grid) -> Vec<u32>) -> Option<NextJob> {
-        let missing: Vec<Grid> = self.want.iter().filter(|g| !self.cells.contains_key(g)).take(limits.cells_per_job).copied().collect();
+        let missing: Vec<Grid> = self.want.iter().filter(|g| !self.cells.contains_key(*g)).take(limits.cells_per_job).copied().collect();
         if !missing.is_empty() {
             return Some(NextJob::Cells(missing.into_iter().map(|g| (g, cell_refs(g))).collect()));
         }

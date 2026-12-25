@@ -1,8 +1,9 @@
 //! Render-stage adapter for code mods (code-mods.md, sections 8.11 and 9.1).
 
+use bevy::platform::collections::HashMap;
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     ptr::NonNull,
     sync::{Arc, Mutex},
     time::Duration,

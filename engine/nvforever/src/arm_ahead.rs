@@ -24,7 +24,7 @@ use bevy::prelude::*;
 use bevy::tasks::Task;
 use nvf_assets::actor::PreparedSkeleton;
 use nvf_assets::data::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// `NVF_ASYNC_ARM` (on unless `=0`): the module notes.

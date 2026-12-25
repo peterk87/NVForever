@@ -11,7 +11,8 @@ use nvf_assets::texture::levels::{Drawn, ImageSource, Lost};
 use nvf_assets::texture::TextureUsage;
 use nvf_rtgi::{Directional, Level, Material, Mesh, Room, Texture, Wrap, V3};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 const NEVER: nvf_rtgi::Cancel = &|| false;
 

@@ -5,12 +5,12 @@
 //! ones (GetBodyPartName, GetBodyPartData, GetSkeletonModel, GetBaseEffectFlag,
 //! GetEffectFlag, GetCellFlag, GetCellWaterForm, GetWaterFormEffect, GetWeaponItemMod…).
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use crate::nvse::{field_number, F32};
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
 use serde_json::Value as Json;
-use std::collections::HashMap;
 
 
 /// What this batch keeps for the session (nothing is saved [hypothesis]; the
@@ -19,16 +19,16 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub struct Jip8State {
     /// SetExcludedCombatActions' masks, by actor reference.
-    pub excluded_combat: HashMap<FormId, u32>,
+    pub excluded_combat: FormMap<u32>,
     /// SetBaseEffectFlag's flags, by base effect (`Game::base_effect_flags`).
-    pub base_effect_flags: HashMap<FormId, u32>,
+    pub base_effect_flags: FormMap<u32>,
     /// SetBaseEffectScript's scripts, by base effect.
-    pub base_effect_scripts: HashMap<FormId, FormId>,
+    pub base_effect_scripts: FormMap<FormId>,
     /// AddBaseEffectListEffect's and RemoveBaseEffectListEffect's lists, by base actor
     /// (`Game::actor_effects`).
-    pub actor_effects: HashMap<FormId, Vec<FormId>>,
+    pub actor_effects: FormMap<Vec<FormId>>,
     /// SetWaterFormEffect's effects, by water (`None`: none) (`Game::water_effect`).
-    pub water_effects: HashMap<FormId, Option<FormId>>,
+    pub water_effects: FormMap<Option<FormId>>,
 }
 
 fn form(args: &[XVal], k: usize) -> Option<FormId> {
@@ -190,11 +190,16 @@ impl Game<'_> {
     /// Canonical session view of a base effect (MGEF), overlaying live
     /// `SetBaseEffectFlag` and `SetBaseEffectScript` changes and `TempCloneForm` clones.
     pub fn magic_effect_def(&self, mgef: FormId) -> Option<crate::data::MagicEffectDef> {
-        let base = self.unclone(mgef);
-        let mut def = self.data.magic_effects.get(&base)?.clone();
+        let mut def = self.authored_magic_effect(mgef)?.clone();
         def.flags = self.base_effect_flags(mgef);
         def.script = self.base_effect_script(mgef);
         Some(def)
+    }
+
+    /// The record of `mgef` itself: all but its flags and its script, which scripts change
+    /// in play, is as [`Game::magic_effect_def`] has it, without a copy.
+    pub fn authored_magic_effect(&self, mgef: FormId) -> Option<&crate::data::MagicEffectDef> {
+        self.data.magic_effects.get(&self.unclone(mgef))
     }
 
     /// Canonical session view of an ingestible (ALCH), overlaying live `ENIT` flags

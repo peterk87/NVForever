@@ -22,7 +22,7 @@ use fnv_world::land_surface::{block_of, load_heights, LandIds, Surface, SurfaceS
 use fnv_world::placed::base_object;
 use fnv_world::Placement;
 use nvf_assets::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 

@@ -15,7 +15,7 @@ use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::prelude::*;
 use bevy::ui::{CalculatedClip, ComputedUiTargetCamera, UiGlobalTransform};
 use bevy::window::{AppLifecycle, PrimaryWindow, WindowFocused};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct TouchDialogue {

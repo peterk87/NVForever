@@ -71,7 +71,8 @@ use nvf_assets::model::ModelCtx;
 use nvf_play::combat::Combat;
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
-use std::collections::{BTreeMap, HashSet};
+use bevy::platform::collections::HashSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub struct BodyWeaponsPlugin;

@@ -30,7 +30,7 @@ use crate::world::{Streamer, WorldRoot};
 use bevy::prelude::*;
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_play::grass_fire::{centre, FireEvent, GrassFires, Key};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 pub const SMALL_FIRE: &str = r"mps\mpsfiresmall01.nif";

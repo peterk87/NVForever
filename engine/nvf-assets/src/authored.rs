@@ -19,7 +19,7 @@ use bevy::pbr::ParallaxMappingMethod;
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use fnv_pbr::{Found, Member, PbrIndex, Scalars, SetState};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 

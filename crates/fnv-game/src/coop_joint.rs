@@ -34,6 +34,7 @@
 
 use crate::game::Game;
 use crate::quest::QuestState;
+use fnv_sim::form_table::FormTable;
 use fnv_sim::FormId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -311,7 +312,7 @@ impl std::fmt::Display for TurnedDown {
 /// `SoloBase`) and its ledger (coop-shared-progress.md §3.1.4-5, §3.4) [design]. `prereq_met` evaluates the
 /// quest's prerequisites in its own game; it is asked only at the quest's first claimed
 /// stage, and a quest its own game already started passes.
-pub fn check(own: &BTreeMap<FormId, QuestState>, ledger: &ClaimLedger, offer: &StageOffer, prereq_met: impl FnOnce() -> bool) -> Result<(), TurnedDown> {
+pub fn check(own: &FormTable<QuestState>, ledger: &ClaimLedger, offer: &StageOffer, prereq_met: impl FnOnce() -> bool) -> Result<(), TurnedDown> {
     let mine = own.get(&offer.quest);
     if mine.is_some_and(|s| s.completed || s.failed) {
         return Err(TurnedDown::QuestEnded);
@@ -407,7 +408,7 @@ impl Game<'_> {
 
     /// A guest takes or turns down an offered stage (module notes). `own` is its own
     /// game's quests as at join. A stage taken is written into the character's ledger.
-    pub fn take_joint_offer(&mut self, own: &BTreeMap<FormId, QuestState>, offer: &StageOffer) -> Result<(), TurnedDown> {
+    pub fn take_joint_offer(&mut self, own: &FormTable<QuestState>, offer: &StageOffer) -> Result<(), TurnedDown> {
         // The prerequisites are the data's (`crate::coop_prereqs`).
         let prereq = || self.coop_prereqs().met(offer.quest, own, &self.player.claims);
         check(own, &self.player.claims, offer, prereq)?;

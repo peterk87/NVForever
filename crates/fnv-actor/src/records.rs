@@ -5,6 +5,7 @@
 //! Field meanings: docs/spec-notes/actors.md §1 (layouts from xEdit's public
 //! definitions, `schemas/fnv/gameplay.json` and `objects.json`).
 
+use fnv_sim::form::FormMap;
 use std::collections::{BTreeMap, HashMap};
 
 use fnv_esm::{LoadOrder, Record, Schema};
@@ -407,18 +408,18 @@ pub struct Creature {
 #[derive(Default)]
 pub struct ActorForms {
     pub npcs: BTreeMap<FormId, Npc>,
-    pub races: HashMap<FormId, Race>,
-    pub hairs: HashMap<FormId, Hair>,
-    pub eyes: HashMap<FormId, Eyes>,
-    pub head_parts: HashMap<FormId, HeadPart>,
-    pub armors: HashMap<FormId, Armor>,
-    pub weapons: HashMap<FormId, Weapon>,
-    pub leveled: HashMap<FormId, LeveledNpc>,
+    pub races: FormMap<Race>,
+    pub hairs: FormMap<Hair>,
+    pub eyes: FormMap<Eyes>,
+    pub head_parts: FormMap<HeadPart>,
+    pub armors: FormMap<Armor>,
+    pub weapons: FormMap<Weapon>,
+    pub leveled: FormMap<LeveledNpc>,
     pub creatures: BTreeMap<FormId, Creature>,
     /// Leveled creature lists (LVLC; the LVLN layout).
-    pub leveled_creatures: HashMap<FormId, LeveledNpc>,
+    pub leveled_creatures: FormMap<LeveledNpc>,
     /// Signature of the winning record of every actor-related form, for reports.
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: FormMap<[u8; 4]>,
     pub edids: HashMap<String, FormId>,
     pub issues: Issues,
     /// Alternate textures by (form, model subrecord): ARMO MODL/MOD3 (worn), HDPT MODL,

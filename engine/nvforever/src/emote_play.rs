@@ -51,7 +51,7 @@ use nvf_play::bindings::{Control, ControlInput};
 use nvf_play::control::Pov;
 use nvf_play::emotes::{vanilla, EmoteAsk, EmoteBook, Shape, CATALOG};
 use nvf_play::PlayState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// The standing idle under an emote's clip [observed: buckallobill, FNV 1.4.0.525,

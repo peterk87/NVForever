@@ -1858,7 +1858,7 @@ pub fn cube_sides(choice: usize, _directional: usize) -> (usize, usize) {
 /// Which point lights are kept in the near cube texture: the `cap` nearest the camera,
 /// one already there keeping its place against one [`KEEP`] times nearer. `lights`: each
 /// with its distance to the camera and whether it is in the near texture now.
-pub fn near_set<T: Copy + Eq + std::hash::Hash>(lights: &[(T, f32, bool)], cap: usize) -> std::collections::HashSet<T> {
+pub fn near_set<T: Copy + Eq + std::hash::Hash>(lights: &[(T, f32, bool)], cap: usize) -> bevy::platform::collections::HashSet<T> {
     let mut ranked: Vec<(T, f32)> = lights.iter().map(|&(e, d, near)| (e, if near { d / KEEP } else { d })).collect();
     ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
     ranked.into_iter().take(cap).map(|(e, _)| e).collect()

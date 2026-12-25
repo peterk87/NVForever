@@ -19,125 +19,34 @@ use crate::trace::EventKind;
 use fnv_sim::FormId;
 use std::collections::BTreeSet;
 
-/// Only fixed-level placed references before the temporary handle range.
-/// Reuse cells and levels separately so one new level does not invalidate
-/// all the placement lookups. No loaded-cell, flag or package decisions here.
-#[derive(Default)]
-pub(crate) struct PackageSources<'a> {
-    from: Option<(&'a crate::data::GameData, &'a fnv_sim::RefTable)>,
-    world: u64,
-    cells: u64,
-    levels: u64,
-    lists: u64,
-    overlay: u64,
-    rows: std::collections::VecDeque<PackageSource>,
-}
-
-struct PackageSource {
-    actor: FormId,
-    cell: FormId,
-    base: FormId,
-    seed: FormId,
-    at: fnv_sim::zones::LevelAt,
-    source: Option<(FormId, bool)>,
-}
-
 impl Game<'_> {
     fn package_actor_kind(&self, r: FormId) -> bool {
         self.world.placed.is_placed_actor(r)
             || (r >= FormId::FIRST_DYNAMIC && self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(self.world.forms, s.base)))
     }
 
-    /// Take the same eligibility snapshot before running any package scripts.
-    /// A callback asking for the current list still uses the full live path.
-    pub(crate) fn periodic_actor_list(&mut self) -> Vec<FormId> {
-        let fixed = self.world.fixed_levels();
-        if !self.use_script_cache() || !crate::zones::template_cache_on() || fixed.is_empty() {
-            return self.package_actor_list();
+    /// Whether the periodic choice covers `r`, which runs a package, though its cell may be
+    /// unloaded ([`Game::package_actors`]).
+    pub(crate) fn package_scan_covers(&self, r: FormId) -> bool {
+        self.package_actor_kind(r) && !self.unloaded_without_low_level(r)
+    }
+
+    /// Who the periodic scan goes through, in FormID order, each once: the actors of the
+    /// loaded cells, and everyone else that runs a package with `true`, which
+    /// [`Game::package_scan_covers`] is still to be asked of. Hundreds on a long game, of
+    /// which a scan does something for a handful: asking it of all of them first was most of
+    /// the scan [measured: 0.3 ms four times a second on a test machine].
+    pub(crate) fn package_scan_list(&self) -> Vec<(FormId, bool)> {
+        let loaded = self.loaded_actor_list();
+        let mut list: Vec<(FormId, bool)> = loaded.into_iter().map(|r| (r, false)).collect();
+        let loaded = list.len();
+        self.for_packaged(|r, _| list.push((r, true)));
+        if loaded > 0 {
+            // Two runs in order.
+            list.sort();
+            list.dedup_by_key(|(r, _)| *r);
         }
-        let prior = std::mem::take(&mut self.package_sources);
-        let world = self.world.instance_id();
-        let cells = self.world.cell_or_base_rev();
-        let levels = self.world.fixed_levels_rev();
-        let lists = self.actor_lists_gen;
-        let overlay = self.data.runtime_actor_rev();
-        let same_placement = prior.world == world && prior.cells == cells
-            && prior.from.is_some_and(|(_, p)| std::ptr::eq(p, self.world.placed));
-        let same_levels = prior.world == world && prior.levels == levels;
-        let same_templates = prior.lists == lists && prior.overlay == overlay
-            && prior.from.is_some_and(|(d, _)| std::ptr::eq(d, self.data));
-        let mut cache = prior.rows;
-        let mut old = cache.len();
-        let count = self.extra.packaged_refs().map_or(0, |p| p.len());
-        if old == 0 {
-            cache.reserve(fixed.len().min(count));
-        }
-        let merge = !same_levels && fixed.len() <= count.saturating_mul(8);
-        let mut live = fixed.iter().peekable();
-        let actors = self.package_actor_list_by(|_, _| true, |r, rolls| {
-            if r.0 >= crate::game::TEMP_REF_BASE || r == FormId::PLAYER_REF {
-                return !self.package_actor_kind(r) || self.unloaded_without_low_level(r);
-            }
-            // Both runs in FormID order. Consume the previous scan at the
-            // front and append today's answers at the back.
-            while old > 0 && cache[0].actor < r {
-                cache.pop_front();
-                old -= 1;
-            }
-            let row = if old > 0 && cache[0].actor == r {
-                old -= 1;
-                cache.pop_front()
-            } else {
-                None
-            };
-            let (cell, base) = if let Some(prev) = row.as_ref().filter(|_| same_placement) {
-                (prev.cell, prev.base)
-            } else {
-                if !self.package_actor_kind(r) {
-                    return true;
-                }
-                let Some(c) = self.cell_of(r) else { return false };
-                let Some(b) = functions::base_of(self, r) else { return false };
-                (c, b)
-            };
-            if self.loaded_cells.contains(&cell) {
-                return false;
-            }
-            let at = if let Some(prev) = row.as_ref().filter(|_| same_levels) {
-                Some(prev.at)
-            } else if merge {
-                while live.next_if(|(id, _)| **id < r).is_some() {}
-                live.next_if(|(id, _)| **id == r).map(|(_, at)| *at)
-            } else {
-                fixed.get(&r).copied()
-            };
-            // Unfixed levels can change with player level, zones and settings.
-            let Some(at) = at else { return self.no_low_level_processing(r) };
-            let seed = fnv_sim::leveled::roll_seed(r, rolls);
-            let source = match row {
-                Some(prev) if same_templates && prev.base == base && prev.seed == seed && prev.at == at => prev.source,
-                _ => {
-                    let src = match self.data.untemplated_actor(base) {
-                        Some(d) => Some((base, d)),
-                        None => self.runtime_template_source(base, seed, at, |d| d.template_base),
-                    };
-                    src.map(|(id, def)| (id, def.no_low_level))
-                }
-            };
-            cache.push_back(PackageSource { actor: r, cell, base, seed, at, source });
-            source.is_some_and(|(id, authored)| self.acbs_flags_override(id).map_or(authored, |flags| {
-                flags & (1 << crate::actor_values::acbs::NO_LOW_LEVEL) != 0
-            }))
-        });
-        if self.data.runtime_actor_rev() != overlay {
-            return self.package_actor_list();
-        }
-        cache.drain(..old);
-        self.package_sources = PackageSources {
-            from: Some((self.data, self.world.placed)),
-            world, cells, levels, lists, overlay, rows: cache,
-        };
-        actors
+        list
     }
 }
 
@@ -908,8 +817,11 @@ impl<'a> Game<'a> {
         // asked for every actor every AI step, which threw away every cache keyed on it.
         if !self.extra.get(&actor).is_some_and(|e| e.ai_reset) {
             // The effects' sync reads what its key does not hold (a perk's conditions: a
-            // global, a need) and was kept current by those writes alone: it still runs.
-            self.effects_sync_cache = None;
+            // global, a need) and was kept current by those writes alone: it still runs,
+            // for those whose perks it asks.
+            if let Some(synced) = self.effects_sync_cache.as_mut() {
+                synced.ask_again();
+            }
             return false;
         }
         self.extra.get_mut(&actor).is_some_and(|e| std::mem::take(&mut e.ai_reset))
@@ -1307,22 +1219,49 @@ impl<'a> Game<'a> {
     /// their schedule, together, ai-observer.md §7].
     pub(crate) fn package_actors(&self) -> BTreeSet<FormId> {
         // From a sorted list the set is built in one pass, not by an insert per actor.
-        self.package_actor_list().into_iter().collect()
+        self.package_actor_list_if(|_, _| true).into_iter().collect()
     }
 
-    /// [`Game::package_actors`] as a list in FormID order, each actor once: what the
-    /// periodic scan walks ([`Game::tick_packages`]), four times a second.
-    fn package_actor_list(&self) -> Vec<FormId> {
-        self.package_actor_list_if(|_, _| true)
-    }
-
-    /// The same loaded actors, plus only those running packages that pass
-    /// `keep(reference, weapon_mods_rolled)`. Never filter the loaded group.
+    /// [`Game::package_actors`] as a list in FormID order, each actor once, but of those
+    /// outside the loaded cells only the ones that pass `keep(reference,
+    /// weapon_mods_rolled)`. Never filter the loaded group.
     pub(crate) fn package_actor_list_if(&self, keep: impl Fn(FormId, bool) -> bool) -> Vec<FormId> {
-        self.package_actor_list_by(keep, |r, _| !self.package_actor_kind(r) || self.unloaded_without_low_level(r))
+        let mut list = self.loaded_actor_list();
+        let loaded = list.len();
+        // A created actor that runs a package stays covered once its cell unloads, as a
+        // placed one does (#7046). Unloaded actors flagged No Low Level Processing are
+        // left out until their cell loads (`Game::unloaded_without_low_level`, #7417).
+        self.for_packaged(|r, rolled| {
+            if keep(r, rolled) && self.package_scan_covers(r) {
+                list.push(r);
+            }
+        });
+        // Two runs in FormID order; an actor of a loaded cell that runs a package is in both.
+        if loaded > 0 {
+            list.sort_unstable();
+            list.dedup();
+        }
+        list
     }
 
-    fn package_actor_list_by(&self, keep: impl Fn(FormId, bool) -> bool, mut skip: impl FnMut(FormId, u32) -> bool) -> Vec<FormId> {
+    /// [`Game::package_actors`] that are in a loaded cell, in FormID order.
+    pub(crate) fn loaded_package_actors(&self) -> Vec<FormId> {
+        self.package_actor_list_if(|r, _| self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c)))
+    }
+
+    /// The actors that run a package, in FormID order, with whether their weapon mods are
+    /// rolled. The extras' index lists them without a walk over every reference's extras
+    /// (thousands on a long save, most of them no actor's); it answers only while it stands
+    /// for every write (`ExtraState::packaged_refs`), else the extras are read as before.
+    fn for_packaged(&self, mut each: impl FnMut(FormId, bool)) {
+        match self.extra.packaged_refs().filter(|_| self.use_script_cache()) {
+            Some(packaged) => packaged.iter().for_each(|(&r, &rolled)| each(r, rolled)),
+            None => self.extra.iter().filter(|(_, e)| e.current_package.is_some()).for_each(|(&r, e)| each(r, e.npc_weapon_mods_rolled)),
+        }
+    }
+
+    /// The placed and created actors that are in a loaded cell now, in FormID order.
+    fn loaded_actor_list(&self) -> Vec<FormId> {
         let placed = self.world.placed;
         let is_actor = |r: &FormId| placed.is_placed_actor(*r);
         let mut out: BTreeSet<FormId> = BTreeSet::new();
@@ -1352,27 +1291,7 @@ impl<'a> Game<'a> {
             r >= FormId::FIRST_DYNAMIC && self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(forms, s.base))
         }));
         out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
-        let mut list: Vec<FormId> = out.into_iter().collect();
-        let loaded = list.len();
-        // A created actor that runs a package stays covered once its cell unloads, as a
-        // placed one does (#7046). Unloaded actors flagged No Low Level Processing are
-        // left out until their cell loads (`Game::unloaded_without_low_level`, #7417).
-        // The actors that run a package, in FormID order either way. The extras' index
-        // lists them without a walk over every reference's extras (thousands on a long
-        // save, most of them no actor's); it answers only while it stands for every
-        // write (`ExtraState::packaged_refs`), else the extras are read as before.
-        match self.extra.packaged_refs().filter(|_| self.use_script_cache()) {
-            Some(packaged) => list.extend(packaged.iter().filter_map(|(&r, &(rolled, rolls))| (keep(r, rolled) && !skip(r, rolls)).then_some(r))),
-            None => list.extend(self.extra.iter().filter_map(|(&r, e)| {
-                (e.current_package.is_some() && keep(r, e.npc_weapon_mods_rolled) && !skip(r, e.rolls)).then_some(r)
-            })),
-        }
-        // Two runs in FormID order; an actor of a loaded cell that runs a package is in both.
-        if loaded > 0 {
-            list.sort_unstable();
-            list.dedup();
-        }
-        list
+        out.into_iter().collect()
     }
 
     /// Every actor the periodic choice covers chooses now, as at its turn
@@ -1431,22 +1350,21 @@ impl<'a> Game<'a> {
         // in the same order, and every turn and scan after it falls where it would have.
         let now = put_off.unwrap_or(self.time);
         let mut next = now + interval;
-        // So that the index lists the actors that run a package (`Game::package_actor_list`).
+        // So that the index lists the actors that run a package (`Game::for_packaged`).
         if self.use_script_cache() {
             self.extra.refresh_index();
         }
         let scan = crate::package_turns::Turns::clock();
-        let list = self.periodic_actor_list();
+        let list = self.package_scan_list();
         let actors = list.len();
-        for a in list {
+        for (a, unasked) in list {
             // Nothing to do for it but wait (`crate::package_turns`): not read.
-            if self.package_turn_waits(a, now, next) {
+            if self.package_turn_waits(a, now, next) || (unasked && !self.package_scan_covers(a)) {
                 continue;
             }
             // The same three tests as before, the cheap ones first: a third of the list is
             // dead on a long game, and `present` walks the enable parents.
-            // Earlier actors can run package scripts. Read this actor's live
-            // flags at its turn, never from the eligibility snapshot above.
+            // Earlier actors can run package scripts: this actor's flags are read at its turn.
             let (dead, ai_off, rolled, mut stored) = self.extra.get(&a).map_or((false, false, false, None), |e| {
                 (e.dead, e.ai_off, e.npc_weapon_mods_rolled, e.package_due)
             });

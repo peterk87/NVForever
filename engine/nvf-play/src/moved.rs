@@ -24,7 +24,8 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use fnv_world::transform::ref_rotation;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 /// The reference pose (game space, scale included) baked into an entity's transform,
 /// when it is not the placement's.

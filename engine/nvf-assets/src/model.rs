@@ -31,7 +31,7 @@ use bevy::prelude::*;
 use fnv_nif::anim::{geom_morphers, sequences, transform_track, value_track, BoolTrack, Channel, GeomMorpher, TransformTrack, ValueTrack};
 use fnv_nif::scene::{scene_objects, segment_triangles, Decoded, SceneObject};
 use fnv_nif::{NifFile, Struct};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub use fnv_world::alt_textures::AltTexture;
@@ -1102,7 +1102,7 @@ impl ModelCache {
         if self.tickets.is_empty() {
             return 0;
         }
-        let kept: std::collections::HashSet<&str> = kept.into_iter().map(|k| k.key.as_str()).collect();
+        let kept: bevy::platform::collections::HashSet<&str> = kept.into_iter().map(|k| k.key.as_str()).collect();
         let mut n = 0;
         for k in gone {
             if kept.contains(k.key.as_str()) {
@@ -2104,6 +2104,7 @@ impl ModelCtx<'_> {
     /// by [`Self::take_fetched`]. `shared`: the texture list and handle providers, made
     /// on the first call and reused for the rest of a batch. `priority`: its turn on the read
     /// pool (`crate::read_pool`).
+    #[allow(clippy::too_many_arguments)]
     fn fetch(&mut self, key: String, path: String, keep_cpu: bool, first_person: bool, swaps: Vec<AltTexture>, shared: &mut Option<(Arc<TextureSnapshot>, Providers)>, priority: ReadPriority) {
         if shared.is_none() {
             let providers = Providers {

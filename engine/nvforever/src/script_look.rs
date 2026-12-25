@@ -50,7 +50,7 @@ use nvf_play::player::{Player, EYE_HEIGHT};
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::{space, PlaySet};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 pub struct ScriptLookPlugin;
 

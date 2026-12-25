@@ -66,8 +66,8 @@ mod native {
         gamepad::{GamepadConnection, GamepadConnectionEvent},
         InputSystems,
     };
+    use bevy::platform::collections::HashMap;
     use std::{
-        collections::HashMap,
         ffi::{c_char, c_void, CStr},
     };
 

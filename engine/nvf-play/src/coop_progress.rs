@@ -43,6 +43,7 @@
 //! nvforever's `coop` moves the messages: it sets [`CoopProgress::role`] and
 //! [`CoopProgress::everyone_down`], puts what it heard in `inbox` and sends `outbox`.
 
+use fnv_sim::form::FormMap;
 use crate::save::{LoadRequest, SaveConfig, SaveDone, SaveRequest};
 use crate::script::ScriptState;
 use bevy::prelude::*;
@@ -590,7 +591,7 @@ fn reward_line(host: &str, quest: Option<&str>, xp: impl std::fmt::Display, caps
 
 /// The name a hand-out's line shows: the item's FULL, as the player sees it elsewhere;
 /// its Editor ID only when it has none (design showed an editor ID there).
-fn item_label(full_names: &std::collections::HashMap<FormId, String>, item: FormId, edid: impl FnOnce() -> String) -> String {
+fn item_label(full_names: &FormMap<String>, item: FormId, edid: impl FnOnce() -> String) -> String {
     full_names.get(&item).filter(|n| !n.is_empty()).cloned().unwrap_or_else(edid)
 }
 
@@ -1077,7 +1078,7 @@ fn quest_sync_view(
     let rt = script.as_deref().and_then(|s| s.rt.as_ref());
     let next = match rt {
         Some(rt) if open && p.role == Role::Guest => {
-            let empty = std::collections::BTreeMap::new();
+            let empty = fnv_sim::form_table::FormTable::new();
             let own = solo.as_deref().and_then(|s| s.0.as_deref()).map_or(&empty, |s| &s.game.quests);
             let busy = rt.game.coop_sync_in_progress(own, 0);
             let mut busy_by_line = Vec::new();
@@ -1477,7 +1478,7 @@ mod tests {
 
     #[test]
     fn hand_outs_show_the_items_name_not_its_editor_id() {
-        let mut full = std::collections::HashMap::new();
+        let mut full = FormMap::default();
         full.insert(FormId(0x000E3778), "9mm Pistol".to_string());
         full.insert(FormId(0x0000000F), String::new());
         assert_eq!(item_label(&full, FormId(0x000E3778), || "WeapNV9mmPistol".into()), "9mm Pistol");

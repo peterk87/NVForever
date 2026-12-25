@@ -8,11 +8,11 @@
 //! by the getters; a perk's entries are copied for the session and the perk effects read
 //! the copy (`Game::perk_def`).
 
+use fnv_sim::form::FormMap;
 use crate::data::{PerkDef, PerkEffect};
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 fn form(args: &[XVal], k: usize) -> Option<FormId> {
     match args.get(k)? {
@@ -44,10 +44,10 @@ pub struct Lu3State {
     /// `SetPerkFlag`, `LNSetIsPlayable`): a copy of the record with the changes. Carried
     /// across same-run loads via `Game::take_session` / `put_session`, not saved
     /// [hypothesis: session-only, like other record setters].
-    pub perk_edits: HashMap<FormId, PerkDef>,
+    pub perk_edits: FormMap<PerkDef>,
     /// CopyFaceGenFrom's backup of an actor's look before its first copy, to undo it:
     /// its race, its sex and how many face matches it had.
-    pub face_backup: HashMap<FormId, (Option<FormId>, bool, usize)>,
+    pub face_backup: FormMap<(Option<FormId>, bool, usize)>,
     /// The player's cell at the last frame, for OnCellEnter and OnCellExit; `None` in a
     /// game just started or loaded, so its first cell is entered (`Game::lu3_tick`).
     pub last_cell: Option<FormId>,

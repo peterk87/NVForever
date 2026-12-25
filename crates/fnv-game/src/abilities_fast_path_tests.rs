@@ -376,3 +376,97 @@ fn local_effect_reads_keep_unloaded_indexed_targets_only_while_active() {
     g.world.get(ACTOR_A).unwrap().cell = Some(CELL_A);
     assert_eq!(g.effects_actors_with_indexed(&abilities, &worn), live);
 }
+
+/// The sync that looks only at the actors written to leaves the same effects and spell
+/// lists as one over every actor in every frame, through whatever changes in between.
+#[test]
+fn a_sync_over_the_actors_written_to_does_what_one_over_everyone_does() {
+    use crate::data::{PerkDef, PerkEffect, PerkEntry};
+    const PERKS: [FormId; 3] = [FormId(0xA00), FormId(0xA01), FormId(0xA02)];
+    let mut f = fixture();
+    // The first perk gives what the actors have anyway, the second an ability of its own.
+    let own = FormId(0x872);
+    f.data.spell_types.insert(own, super::SPELL_ABILITY);
+    f.data.effect_items.insert(own, f.data.effect_items[&ABIL_DT].clone());
+    for (perk, spell) in PERKS.into_iter().zip([ABIL_DT, own, own]) {
+        f.data.perks.insert(perk, PerkDef { entries: vec![PerkEntry { rank: 0, effect: PerkEffect::Ability(spell), ..Default::default() }], ..Default::default() });
+        f.data.perk_ability_spells.insert(spell);
+    }
+    let mut seed = 11u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut games = [true, false].map(|kept| {
+        let mut g = game(&f);
+        g.script_cache_enabled = Some(kept);
+        g.loaded_cells.insert(CELL_A);
+        for r in [FormId::PLAYER_REF, ACTOR_A, ACTOR_B] {
+            g.world.add_item(r, HAT_ENCH, 1).unwrap();
+            g.world.add_item(r, HAT_PLAIN, 1).unwrap();
+        }
+        let spawned = g.world.place(NPC_BASE, Some(CELL_A), [0.0; 3], [0.0; 3], 1).unwrap();
+        g.sync_loaded_actor_effects();
+        (g, spawned)
+    });
+    assert_eq!(games[0].1, games[1].1);
+    let actors = [FormId::PLAYER_REF, ACTOR_A, ACTOR_B, games[0].1];
+    let state = |g: &Game<'_>| {
+        let mut effects: Vec<_> = g.effects.iter().map(|e| (e.target, e.source, e.worn, e.inactive)).collect();
+        effects.sort();
+        let lists = actors.map(|r| g.extra.get(&r).map(|x| (x.spells.clone(), x.dispelled.clone(), x.worn_dispelled.clone(), x.abilities_given)));
+        (effects, lists)
+    };
+    let (mut few, mut begun, mut last) = (0, 0, 0);
+    for step in 0..20_000 {
+        let (op, r, pick, on) = (below(26), actors[below(4)], below(3), below(2) == 0);
+        for (g, _) in &mut games {
+            match op {
+                0 => _ = g.set_actor_place(r, Some([CELL_A, CELL_B][pick % 2]), [10.0, 20.0, 0.0], 0.0),
+                1 => g.extra.entry(r).or_default().current_package = on.then_some(PKG),
+                2 => g.extra.entry(r).or_default().teammate = on && r != FormId::PLAYER_REF,
+                3 if on => _ = g.extra.entry(r).or_default().perks.insert(PERKS[pick], 1),
+                3 => _ = g.extra.entry(r).or_default().perks.remove(&PERKS[pick]),
+                4 if on => _ = g.player.perks.insert(PERKS[pick], 1),
+                4 => _ = g.player.perks.remove(&PERKS[pick]),
+                5 if on => _ = g.player.teammate_perks.insert(PERKS[pick]),
+                5 => _ = g.player.teammate_perks.remove(&PERKS[pick]),
+                6 => g.loaded_cells = [vec![CELL_A], vec![CELL_B], vec![CELL_A, CELL_B]][pick].iter().copied().collect(),
+                7 if on => _ = g.world.equip(r, [HAT_ENCH, HAT_PLAIN][pick % 2]),
+                7 => _ = g.world.unequip(r, [HAT_ENCH, HAT_PLAIN][pick % 2]),
+                8 => _ = g.set_object_effect([HAT_ENCH, HAT_PLAIN][pick % 2], on.then_some(ENCH_APPAREL_ALT)),
+                9 => _ = g.world.set_enabled(r, on),
+                10 => {
+                    let had = g.dispel(r, None, |e| e.source == ABIL_DT && e.worn.is_none());
+                    if had > 0 {
+                        g.extra.entry(r).or_default().dispelled.push(ABIL_DT);
+                        g.note_dispelled_ability(r);
+                    }
+                }
+                11 => g.extra.entry(r).or_default().spells.retain(|s| *s != ABIL_DT),
+                12 => {
+                    let x = g.extra.entry(r).or_default();
+                    if !x.spells.contains(&own) {
+                        x.spells.push(own);
+                    }
+                }
+                13 => g.extra.entry(r).or_default().dead = on,
+                14 => _ = g.extra.values_mut().count(),
+                // Writes that are nothing to the effects, as most frames have.
+                15..=19 => _ = g.extra.get_mut(&r),
+                20..=22 => _ = g.take_ai_reset(r),
+                23 => g.extra.touch_waiting_package(),
+                _ => {}
+            }
+            g.sync_loaded_actor_effects();
+        }
+        let [kept, every] = [0, 1].map(|i| state(&games[i].0));
+        assert_eq!(kept, every, "step {step}: {op} {r} {pick} {on}");
+        few += usize::from(games[0].0.effects_sync_cache.as_ref().and_then(|c| c.all.as_ref()).is_some_and(|all| all.used > 0));
+        begun += usize::from(kept.0.len() != last);
+        last = kept.0.len();
+    }
+    assert!(few > 5_000 && begun > 1_000, "{few} {begun}");
+}

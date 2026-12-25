@@ -52,7 +52,7 @@ use bevy::prelude::*;
 use bevy::render::mesh::NvfMovedVertices;
 use bevy::shape::HalfSpace;
 use fnv_nif::anim::{GeomMorpher, Sequence, ValueTrack};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
@@ -331,6 +331,7 @@ impl PlayingMorph {
 /// does one out of view ([`MorphViews`]).
 /// Scheduled like [`play_vertex_morphs`]: `PostUpdate`, after visibility propagation and
 /// before the asset events.
+#[allow(clippy::type_complexity)]
 pub fn play_sequence_morphs(
     players: Query<&Playing>,
     mut shapes: Query<(&mut Mesh3d, &mut PlayingMorph, Option<&InheritedVisibility>, Option<&GlobalTransform>, Bounds)>,
@@ -512,6 +513,7 @@ pub fn hold_clock(live: In<bool>, time: Res<Time>, mut clock: ResMut<MorphClock>
 /// `AssetEventSystems` (the write reaches this frame's render). `ViewVisibility` (in a view)
 /// is computed after the asset events, so a shape turned into view would show one stale
 /// frame; it is not used.
+#[allow(clippy::too_many_arguments)]
 pub fn play_vertex_morphs(
     time: Res<Time>,
     held: Option<Res<MorphClock>>,

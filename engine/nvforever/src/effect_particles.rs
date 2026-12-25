@@ -49,7 +49,7 @@ use nvf_assets::nif_material::nif_material;
 use nvf_assets::particle_quads::{self, ParticleQuads, QuadDraw, Square};
 use nvf_assets::particles::particle_mesh;
 use nvf_play::script::ScriptState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use crate::effect_shaders::{Shaders, Source};
 use crate::world::WorldRoot;

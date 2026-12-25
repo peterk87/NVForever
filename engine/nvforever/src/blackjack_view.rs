@@ -45,7 +45,7 @@ use nvf_assets::model::{ModelCtx, Rig};
 use nvf_assets::nif_material::NifMaterial;
 use nvf_play::blackjack::{BlackjackScreen, BlackjackView, Shown, Session};
 use nvf_play::pause::AidTime;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub const DEALER_MODEL: &str = "meshes\\terminals\\nv_blackjack\\nv_blackjack-dealer.nif";
 pub const HAND_MODELS: [&str; 2] = ["meshes\\terminals\\nv_blackjack\\nv_blackjack-hand1.nif", "meshes\\terminals\\nv_blackjack\\nv_blackjack-hand2.nif"];

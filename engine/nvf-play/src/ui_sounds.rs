@@ -34,6 +34,7 @@
 //!
 //! A `ui sounds summary` line at the end.
 
+use fnv_sim::form::FormMap;
 use crate::menu::model::{Applied, Category, Command, MenuModel, Mode, Row, Side};
 use crate::menu::ActiveMenu;
 use crate::sfx::{PlaySound, Sfx};
@@ -42,7 +43,8 @@ use crate::{PlaySet, PlayWorld};
 use bevy::prelude::*;
 use fnv_esm::LoadOrder;
 use fnv_sim::FormId;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// The least real time between two hover sounds (a selection move's, [`UiEvent::Focus`]):
@@ -591,7 +593,7 @@ pub struct UiSoundStats {
 #[derive(Resource, Default)]
 pub struct UiSounds {
     /// ALCH: the consume sound, where the record names one.
-    consume: HashMap<FormId, FormId>,
+    consume: FormMap<FormId>,
     seen: Seen,
     pending_inventory_open: bool,
     by_edid: Option<HashMap<String, FormId>>,
@@ -600,8 +602,8 @@ pub struct UiSounds {
 
 /// The consume sound of every ALCH that names one: `ENIT` bytes 16–19, a FormID
 /// [documented: xEdit ALCH ENIT `sound_consume`, schemas/fnv/objects.json].
-fn consume_sounds(lo: &LoadOrder) -> (u32, HashMap<FormId, FormId>) {
-    let (mut records, mut out) = (0, HashMap::new());
+fn consume_sounds(lo: &LoadOrder) -> (u32, FormMap<FormId>) {
+    let (mut records, mut out) = (0, FormMap::default());
     for (&g, defs) in &lo.index {
         let Some(d) = defs.last() else { continue };
         let pi = d.plugin as usize;

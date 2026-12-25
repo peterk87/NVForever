@@ -698,8 +698,8 @@ impl Game<'_> {
     /// actors near the player; docs/spec-notes/combat-groups.md §1].
     pub(crate) fn alarm_hearers(&self, near: &BTreeMap<FormId, [f32; 3]>) -> BTreeMap<FormId, [f32; 3]> {
         let mut out = near.clone();
-        for r in self.package_actors() {
-            if out.contains_key(&r) || !self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c)) {
+        for r in self.loaded_package_actors() {
+            if out.contains_key(&r) {
                 continue;
             }
             if let Some(pos) = self.world.peek(r).map(|s| s.pos).or_else(|| self.world.placed.get(r).map(|p| p.pos)) {

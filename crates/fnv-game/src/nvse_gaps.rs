@@ -3,6 +3,7 @@
 //! peer's gaps2, gaps3 and gaps4 sets in the original game]. Record reads come from the
 //! schema's decoded fields (`GameData::record_fields`, enums as their numbers).
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -52,7 +53,7 @@ pub struct RadioSite {
 #[derive(Debug, Default)]
 pub struct GapsState {
     /// SetCombatDisabled's actors.
-    pub combat_disabled: HashSet<FormId>,
+    pub combat_disabled: FormSet,
     /// The Pip-Boy light, and when a script turned it off: the light reads off from the
     /// next frame on [observed: gaps2, `TogglePipBoyLight 0` still reads 1 in its frame
     /// and 0 in the next; on reads 1 at once].
@@ -62,13 +63,13 @@ pub struct GapsState {
     /// took it ([`Game::sync_pipboy_light`], #7045).
     pub pipboy_light_asked: Option<bool>,
     /// SetRefName's names, by reference; GetName does not read them [observed: gaps4].
-    pub ref_names: HashMap<FormId, String>,
+    pub ref_names: FormMap<String>,
     /// SetActorGravityMult's multipliers.
-    pub gravity: HashMap<FormId, f64>,
+    pub gravity: FormMap<f64>,
     /// ToggleBipedSlotVisibility's hidden slots.
     pub hidden_slots: HashSet<u32>,
     /// References whose activation SetInteractionDisabled turned off.
-    pub interaction_disabled: HashSet<FormId>,
+    pub interaction_disabled: FormSet,
     /// SetNthEffectBase's bases: (item, effect index).
     pub effect_bases: HashMap<(FormId, usize), FormId>,
     /// Actors whose special idle scripts stopped (StopIdle, ForceStopIdle), for the
@@ -81,10 +82,10 @@ pub struct GapsState {
     pub radio_sites: Option<Vec<RadioSite>>,
     /// The armed mines of the loaded cells that someone other than the player put down,
     /// from the engine's mines at their last frame.
-    pub armed_mines: HashSet<FormId>,
+    pub armed_mines: FormSet,
     /// Seconds each actor's body has been off the ground, from the engine's physics at
     /// the last step (absent on the ground).
-    pub air_times: HashMap<FormId, f32>,
+    pub air_times: FormMap<f32>,
     /// The third JIP batch's state (`crate::nvse_jip3`).
     pub jip3: crate::nvse_jip3::Jip3State,
     /// The fourth JIP batch's state (`crate::nvse_jip4`).
@@ -105,7 +106,7 @@ pub struct GapsState {
     /// An actor value change handler runs: the changes it makes are not told again.
     pub av_telling: bool,
     /// SetMapMarkerName's names, by marker reference.
-    pub marker_names: HashMap<FormId, String>,
+    pub marker_names: FormMap<String>,
     /// JohnnyGuitar's quest handlers: (on start, the function, the quest it waits for).
     pub quest_handlers: Vec<(bool, XVal, Option<FormId>)>,
     /// JohnnyGuitar's perk handlers: (on add, the function, the perk it waits for).
@@ -114,7 +115,7 @@ pub struct GapsState {
     /// degrees.
     pub angles_shown: HashMap<(FormId, usize), f64>,
     /// SetMapMarkerRep's reputations, by marker reference (`None`: cleared).
-    pub marker_reputations: HashMap<FormId, Option<FormId>>,
+    pub marker_reputations: FormMap<Option<FormId>>,
     /// SetRecipeCategory's and SetRecipeSubcategory's forms: (recipe, sub).
     pub recipe_categories: HashMap<(FormId, bool), FormId>,
     /// The music type a script last asked for (PlayMusic), and whether the engine plays
@@ -127,7 +128,7 @@ pub struct GapsState {
     /// RunScriptSnippet's snippets waiting: (frames left, source, reference).
     pub snippets: Vec<(u32, String, FormId)>,
     /// ToggleItemUnique's unique weapon/armor base forms (excluded as repair-part sources).
-    pub unique_items: HashSet<FormId>,
+    pub unique_items: FormSet,
     /// Session weapon-sound overrides (`SetWeaponSound`, `SetPickupSound`/`SetPutdownSound`
     /// on `WEAP`, plus `TempCloneForm` snapshots): `(weapon, slot 0..14) -> Some(SOUN)` or
     /// `None` when cleared.
@@ -732,8 +733,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // MGEF DATA [observed: gaps3, RestoreHealth archetype 0, actor value 16, flags
         // 112 so bits 0–3 read 0].
-        "getbaseeffectarchetype" => XVal::Num(form(args, 0).and_then(|f| g.magic_effect_def(f)).map_or(-1.0, |m| m.archetype as f64)),
-        "getbaseeffectav" => XVal::Num(form(args, 0).and_then(|f| g.magic_effect_def(f)).and_then(|m| m.actor_value).map_or(-1.0, f64::from)),
+        "getbaseeffectarchetype" => XVal::Num(form(args, 0).and_then(|f| g.authored_magic_effect(f)).map_or(-1.0, |m| m.archetype as f64)),
+        "getbaseeffectav" => XVal::Num(form(args, 0).and_then(|f| g.authored_magic_effect(f)).and_then(|m| m.actor_value).map_or(-1.0, f64::from)),
         "getbaseeffectflag" => {
             // SetBaseEffectFlag's change first (`crate::nvse_jip8`).
             let flags = form(args, 0).map_or(0, |f| g.base_effect_flags(f));

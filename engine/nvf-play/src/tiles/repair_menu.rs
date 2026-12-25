@@ -49,7 +49,7 @@ use fnv_game::repair::{gain_percent, merged_condition, Gear};
 use fnv_sim::inventory::Extra;
 use fnv_sim::FormId;
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// [documented: repair_menu.xml] The menu and the paths written by this adapter.
 pub const REPAIR_MENU: &str = "RepairMenu";

@@ -35,7 +35,7 @@
 use bevy::prelude::*;
 use fnv_phys::PhysWorld;
 use std::any::Any;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::ptr::NonNull;

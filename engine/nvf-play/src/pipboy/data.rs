@@ -99,8 +99,9 @@ use outline::Outline;
 use travel::{Ask, FastTravelAsk, FastTravelConfirmed, Popup};
 pub(crate) use view::MapView;
 use nvf_assets::GameData;
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use bevy::platform::collections::hash_map::Entry;
+use bevy::platform::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 // ---- the tabs ---------------------------------------------------------------------------
@@ -1561,7 +1562,7 @@ impl DataState {
     /// The markers of `world` not found yet that the map does not show either (no
     /// Visible flag, not shown by a script), for the compass's Hide Unmapped Places
     /// tweak [design: docs/design/tweaks.md].
-    pub fn unmapped_of(&self, world: u32, game: Option<&fnv_game::Game>) -> std::collections::HashSet<u32> {
+    pub fn unmapped_of(&self, world: u32, game: Option<&fnv_game::Game>) -> bevy::platform::collections::HashSet<u32> {
         self.all_markers()
             .filter(|m| {
                 if m.world != world || self.discovered.contains(&m.form) {
@@ -1888,7 +1889,7 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
             let note = st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0)).clone();
             if let Some(note) = note.as_ref() {
                 // The player's tweak takes in every quest under way [design: docs/design/tweaks.md].
-                let under_way = g.tweaks.notes_of_all_quests && note.quest.and_then(|q| g.quests.get_key_value(&FormId(q))).is_some_and(|(q, s)| listed(g, *q, s) && !s.completed && !s.failed);
+                let under_way = g.tweaks.notes_of_all_quests && note.quest.and_then(|q| g.quests.get(&FormId(q)).map(|s| (q, s))).is_some_and(|(q, s)| listed(g, FormId(q), s) && !s.completed && !s.failed);
                 if !st.notes_of_active || (note.quest.is_some() && note.quest == st.active_quest) || under_way {
                     // The player string codes as they read now (the bounty notices'
                     // "&PCName;", "&PCRace;" [observed: FalloutNV.esm]); the cache keeps

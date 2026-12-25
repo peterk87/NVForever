@@ -55,7 +55,7 @@ use fnv_world::land_surface::Surface;
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
 use nvf_play::grass_fire::GrassFires;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -499,7 +499,7 @@ pub struct GrassCache {
     types: Vec<Grass>,
     by_form: HashMap<u32, Option<usize>>,
     /// LTEX FormID → indices into `types`.
-    texture_types: HashMap<u32, Vec<usize>>,
+    texture_types: TextureTypes,
     /// Per index into `types`; `None` remembers a failure.
     models: HashMap<usize, Option<Arc<GrassModel>>>,
     /// The instanced shapes' records and bucket meshes, by (index into `types`, shape).
@@ -878,7 +878,7 @@ impl GrassCtx<'_> {
     /// the landscape's textures grows grass.
     fn seed(&mut self, world: &WorldData, land: &Land, models: &mut ModelCtx) -> Option<GrassSeed> {
         let max_types = self.config.generate.max_types_per_texture;
-        let mut texture_types: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut texture_types = TextureTypes::default();
         for t in land.layers.iter().filter_map(|l| l.texture) {
             if !self.cache.texture_types.contains_key(&t) {
                 // The first types named, in stored order [hypothesis, grass.md §3].
@@ -971,12 +971,15 @@ impl GrassCtx<'_> {
     }
 }
 
+/// LTEX FormID → grass types, as [`place_on`] takes them: std's table with the engine's hasher.
+type TextureTypes = ::std::collections::HashMap<u32, Vec<usize>, bevy::platform::hash::FixedHasher>;
+
 /// What a cell's grass grows from, besides its landscape ([`GrassCtx::seed`]): owned, so
 /// the growing can run on a read thread.
 struct GrassSeed {
     types: Vec<Grass>,
     /// LTEX FormID → indices into `types`, for the landscape's own textures.
-    texture_types: HashMap<u32, Vec<usize>>,
+    texture_types: TextureTypes,
     models: HashMap<usize, Arc<GrassModel>>,
     settings: GrassSettings,
     /// The grass fires want the patches the plants stand on.

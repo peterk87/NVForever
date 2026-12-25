@@ -8,6 +8,7 @@
 //! reach. A person is never ruled out for what a folder lacks: that stays unknown. A
 //! skeleton that cannot be found leaves the answer unknown for anyone.
 
+use fnv_sim::form::FormMap;
 use crate::anims::{actor_folder, file_name, parent, SkeletonIndex};
 use crate::furniture::{entry_points, is_bed, markers, one_per_marker, sleeping_places, Furniture, Marker, UseIdles};
 use crate::idle::meshes_path;
@@ -32,7 +33,7 @@ struct Base {
 /// The facts of a run.
 #[derive(Debug, Default)]
 pub struct AssetFacts {
-    bases: HashMap<FormId, Base>,
+    bases: FormMap<Base>,
     skeletons: SkeletonIndex,
     /// The skeleton folders of every clip of the furniture part of the tree.
     tree_folders: BTreeSet<String>,
@@ -68,7 +69,7 @@ impl AssetFacts {
     pub fn assemble<'a, 'c>(paths: impl IntoIterator<Item = &'a str>, tree_clips: impl IntoIterator<Item = &'c str>, clips_for: impl Fn(u8, FormId) -> Vec<&'c str>, bases: impl IntoIterator<Item = &'a Furniture>, models: &HashMap<String, Vec<Marker>>) -> AssetFacts {
         let skeletons = SkeletonIndex::from_paths(paths);
         let tree_folders = tree_clips.into_iter().map(|c| skeletons.skeleton_for(c).folder).collect();
-        let mut known = HashMap::new();
+        let mut known = FormMap::default();
         for b in bases {
             let mut base = Base::default();
             if let Some(m) = b.model.as_ref().and_then(|m| models.get(m)) {

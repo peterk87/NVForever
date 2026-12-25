@@ -47,7 +47,8 @@ use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::RefVisual;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::actors::{part_uses, ActorStats, ActorWorld};
 use crate::limbs::ActorRig;
@@ -128,7 +129,7 @@ pub struct PuppetEquipment(pub Equipment);
 /// walk of its stacks, without sorting or allocating.
 #[derive(Default)]
 pub struct EquipmentCache {
-    entries: std::collections::HashMap<u32, CachedEquipment>,
+    entries: bevy::platform::collections::HashMap<u32, CachedEquipment>,
     /// Frames counted by [`EquipmentCache::next_frame`], and computations (for tests).
     frame: u64,
     computed: usize,
@@ -522,7 +523,7 @@ fn arm_creatures(
     }
     for (entity, rig, mut player, dead, arms) in &mut actors {
         let force_weapon = (reloads.remove(&FormId(rig.reference)).unwrap_or(0) & fnv_game::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
-        if dead || rig.reference == FormId::PLAYER_REF.0 || !rig.skeleton.to_ascii_lowercase().contains("creatures") {
+        if dead || rig.reference == FormId::PLAYER_REF.0 || !rig.is_creature() {
             continue;
         }
         let Some(p) = player.as_deref_mut() else { continue };

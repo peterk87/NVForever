@@ -42,7 +42,7 @@ use fnv_nif::scene::Decoded;
 use fnv_nif::NifFile;
 use nvf_assets::data::GameData;
 use nvf_assets::model::{ModelNode, PreparedShape};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// The node a collision object hangs on.

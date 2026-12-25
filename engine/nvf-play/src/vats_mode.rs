@@ -72,7 +72,7 @@ use fnv_game::vats::{pick_helper, Helper, HitPerks};
 use fnv_game::actor_values::ACTION_POINTS;
 use fnv_phys::{layers, Filter, Owner};
 use fnv_sim::FormId;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use crate::activate::HudMessage;
 use crate::bindings::{Control, ControlInput};
@@ -3108,7 +3108,7 @@ fn classic_targets_for(
     // Non-actor Classic VATS targets (non-melee weapons): live armed mines, `VATS Targetable`
     // destructibles, live thrown grenades, and tweak-allowed projectiles in flight.
     if !to_body {
-        let mut seen_objects = std::collections::HashSet::new();
+        let mut seen_objects = bevy::platform::collections::HashSet::new();
         if let Some(mines) = mines {
             for (id, pos) in mines.live_entries() {
                 if !sim.present(id.0) || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.extra.get(&id).is_some_and(|e| e.destroyed)) {
@@ -3172,7 +3172,7 @@ fn classic_targets_for(
                 }
             }
         }
-        let mut seen_proj = std::collections::HashSet::new();
+        let mut seen_proj = bevy::platform::collections::HashSet::new();
         for g in combat.live_grenades() {
             let centre = crate::combat::distance(eye, g.at);
             if !(1.0..=reach).contains(&centre) {

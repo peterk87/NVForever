@@ -209,7 +209,7 @@ struct PaceStats {
     /// and a run clip among them (the stop-and-start of a speed on the switch point).
     moving_frames: usize,
     swaps: usize,
-    last: std::collections::HashMap<u32, bool>,
+    last: bevy::platform::collections::HashMap<u32, bool>,
 }
 
 /// A clip set's walk and run speeds for a creature: its clips' root motion × `scale` ×

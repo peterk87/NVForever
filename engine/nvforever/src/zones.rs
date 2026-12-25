@@ -9,10 +9,11 @@
 //! the level its cell's load will fix it at, so an actor drawn just before the game hears
 //! of its cell is drawn as it will stay.
 
+use fnv_sim::form::FormMap;
 use crate::actors::ActorWorld;
 use bevy::prelude::*;
 use nvf_play::script::ScriptState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub struct ZonesPlugin;
 
@@ -27,7 +28,7 @@ impl Plugin for ZonesPlugin {
 #[derive(Default)]
 struct ActorListSync {
     saved: std::collections::BTreeMap<fnv_sim::FormId, Vec<(u16, fnv_sim::FormId)>>,
-    session: HashMap<fnv_sim::FormId, fnv_game::nvse_leveled::LevList>,
+    session: FormMap<fnv_game::nvse_leveled::LevList>,
 }
 
 impl ActorListSync {
@@ -80,7 +81,7 @@ struct LevelSync {
     zones: std::collections::BTreeMap<fnv_sim::FormId, u16>,
     fixed: LevelMap,
     /// The placed actors by the zone governing each (`World::zone_of`), at the last full pass.
-    by_zone: HashMap<fnv_sim::FormId, Vec<fnv_sim::FormId>>,
+    by_zone: FormMap<Vec<fnv_sim::FormId>>,
 }
 
 /// How the copy changes: made anew, or some references read again (`None`: back to the

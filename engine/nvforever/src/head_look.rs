@@ -54,7 +54,7 @@ use nvf_play::combat::{is_dead, Combat};
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::space;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// Heads are turned only on actors this near the camera, game units (about 36 m)
 /// [design]; further away a head eases back to its animation and rests.

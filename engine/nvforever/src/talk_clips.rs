@@ -36,7 +36,7 @@ use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Clip, Layer};
 use nvf_assets::model::ModelCtx;
 use nvf_play::voice::VoiceState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 use crate::limbs::ActorRig;

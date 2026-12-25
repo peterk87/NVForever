@@ -393,7 +393,7 @@ fn refresh_rows(ui: &mut Ui, s: &Snapshot, st: &mut MenuTiles) -> bool {
         let same_rows = rows_live && st.written_rows[i].0 == s.ysi_icons && st.written_rows[i].1 == next_rows && st.row_start(side) == start;
         if !same_rows {
             let prev_ysi = st.written_rows[i].0;
-            let prev_by_tile: std::collections::HashMap<TileId, usize> = if st.virtualize {
+            let prev_by_tile: bevy::platform::collections::HashMap<TileId, usize> = if st.virtualize {
                 st.rows[i].iter().enumerate().filter(|(_, r)| ui.is_live(r.tile)).map(|(idx, r)| (r.tile, idx)).collect()
             } else {
                 Default::default()

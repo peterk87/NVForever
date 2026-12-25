@@ -76,7 +76,8 @@ use fnv_world::land::{load_land, LandParts, SIDE};
 use fnv_world::sky::{srgb_to_linear, ColorType, Water};
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, VecDeque};
 
 /// Height of the noise texture's full range in game units: the record's "noise normals
 /// scale" [hypothesis] times this factor [tuned by eye against in-game screenshots].
@@ -786,8 +787,8 @@ pub fn near_water_surface(c: &fnv_world::Cell, ws: &fnv_world::Worldspace) -> Op
 /// The grid cells of worldspace `ws` that can have a distant water plane ([`lod_water`]
 /// gives them a surface); whether the water stands above the land is found later, only
 /// for the cells under the chosen terrain chunks ([`DistantWater::surface`]).
-pub fn water_candidates(ws: &fnv_world::Worldspace, cells: &HashMap<u32, fnv_world::Cell>) -> BTreeSet<(i32, i32)> {
-    ws.grid.iter().filter(|(_, id)| cells.get(id).is_some_and(|c| lod_water(c, ws).is_some())).map(|(&g, _)| g).collect()
+pub fn water_candidates(ws: &fnv_world::Worldspace, cells: &::std::collections::HashMap<u32, fnv_world::Cell>) -> BTreeSet<(i32, i32)> {
+    ws.grid.iter().filter(|(_, id)| cells.get(*id).is_some_and(|c| lod_water(c, ws).is_some())).map(|(&g, _)| g).collect()
 }
 
 /// The cells of `candidates` under the terrain chunks `chunks` (a level-`l` chunk at
@@ -1037,7 +1038,7 @@ pub fn distant_water(
                 dw.want.clear();
             }
             let want: HashSet<(i32, i32)> = dw.want.iter().copied().collect();
-            let gone: Vec<(i32, i32)> = dw.planes.keys().filter(|c| !want.contains(c)).copied().collect();
+            let gone: Vec<(i32, i32)> = dw.planes.keys().filter(|c| !want.contains(*c)).copied().collect();
             for c in gone {
                 if let Some(e) = dw.planes.remove(&c) {
                     commands.entity(e).try_despawn();
@@ -1854,9 +1855,9 @@ mod distant_tests {
     fn a_frame_after_the_budget_visits_only_the_cells_put_off() {
         let cells: Vec<(i32, i32)> = (0..50).map(|i| (i, 0)).collect();
         // Every fifth cell's surface is known already; the rest need a read.
-        let mut known: std::collections::HashSet<(i32, i32)> = cells.iter().copied().filter(|c| c.0 % 5 == 0).collect();
+        let mut known: bevy::platform::collections::HashSet<(i32, i32)> = cells.iter().copied().filter(|c| c.0 % 5 == 0).collect();
         let mut visits = Vec::new();
-        let mut walk = |list: &[(i32, i32)], known: &mut std::collections::HashSet<(i32, i32)>| {
+        let mut walk = |list: &[(i32, i32)], known: &mut bevy::platform::collections::HashSet<(i32, i32)>| {
             let mut visited = 0;
             let later = walk_with_reads(list, 12, |c, may_read| {
                 visited += 1;
@@ -1934,7 +1935,7 @@ mod distant_tests {
     /// candidates; none in a world flagged No LOD Water.
     #[test]
     fn candidates_are_the_cells_with_lod_water() {
-        let cells: HashMap<u32, fnv_world::Cell> = [
+        let cells: ::std::collections::HashMap<u32, fnv_world::Cell> = [
             cell(1, (0, 0), 2, Some(100.0), Some(0x18)),
             cell(2, (1, 0), 0, Some(100.0), Some(0x18)),
             cell(3, (2, 0), 2 | 8, Some(100.0), Some(0x18)),

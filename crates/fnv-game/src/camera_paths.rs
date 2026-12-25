@@ -24,6 +24,7 @@
 //! target [hypothesis: 22 of FalloutNV.esm's path conditions are GetDistance with a null
 //! reference (observed); a distance to nothing would be meaningless].
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::cond::Condition;
 use crate::game::Game;
 use crate::vats::{CameraRoom, VatsOutcome, VatsShot, VatsState, MODE_PLAYBACK};
@@ -173,14 +174,14 @@ impl CameraPathDef {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CameraPathTree {
     pub roots: Vec<FormId>,
-    pub children: HashMap<FormId, Vec<FormId>>,
+    pub children: FormMap<Vec<FormId>>,
 }
 
 impl CameraPathTree {
     /// A path whose parent is missing is a root. Siblings follow their previous-sibling
     /// links from those with none (or one outside the group), lowest FormID first; any
     /// left (a broken chain) follow in FormID order.
-    pub fn build(paths: &HashMap<FormId, CameraPathDef>) -> CameraPathTree {
+    pub fn build(paths: &FormMap<CameraPathDef>) -> CameraPathTree {
         let mut groups: HashMap<Option<FormId>, Vec<FormId>> = HashMap::new();
         for (&id, p) in paths {
             let parent = p.parent.filter(|q| paths.contains_key(q) && *q != id);
@@ -189,8 +190,8 @@ impl CameraPathTree {
         let mut tree = CameraPathTree::default();
         for (parent, mut members) in groups {
             members.sort();
-            let set: HashSet<FormId> = members.iter().copied().collect();
-            let mut next: HashMap<FormId, Vec<FormId>> = HashMap::new();
+            let set: FormSet = members.iter().copied().collect();
+            let mut next: FormMap<Vec<FormId>> = Default::default();
             for &m in &members {
                 if let Some(prev) = paths[&m].previous.filter(|p| set.contains(p) && *p != m) {
                     next.entry(prev).or_default().push(m);
@@ -340,7 +341,7 @@ impl Game<'_> {
 /// hit, in order; with none, the last shot [design: VATS mode decides on a kill camera
 /// once the shot has landed, so the shots before the hit (Shoot, Fly) have passed;
 /// docs/design/vats-mode.md §19].
-pub fn hit_shots(path: &CameraPathDef, shots: &HashMap<FormId, CameraShotDef>) -> Vec<FormId> {
+pub fn hit_shots(path: &CameraPathDef, shots: &FormMap<CameraShotDef>) -> Vec<FormId> {
     let known: Vec<FormId> = path.shots.iter().copied().filter(|s| shots.contains_key(s)).collect();
     let hit: Vec<FormId> = known.iter().copied().filter(|s| shots[s].action == ShotAction::Hit).collect();
     if hit.is_empty() {
@@ -353,7 +354,7 @@ pub fn hit_shots(path: &CameraPathDef, shots: &HashMap<FormId, CameraShotDef>) -
 /// The shots of a path's list that `action` starts, in order: what the classic VATS
 /// style plays as an attack begins (Shoot) and as it lands (Hit)
 /// (docs/design/vats-classic.md §8) [documented: GECK wiki CameraShot, "Camera Action"].
-pub fn action_shots(path: &CameraPathDef, shots: &HashMap<FormId, CameraShotDef>, action: ShotAction) -> Vec<FormId> {
+pub fn action_shots(path: &CameraPathDef, shots: &FormMap<CameraShotDef>, action: ShotAction) -> Vec<FormId> {
     path.shots.iter().copied().filter(|s| shots.get(s).is_some_and(|d| d.action == action)).collect()
 }
 
@@ -373,7 +374,7 @@ mod tests {
     #[test]
     fn siblings_follow_their_previous_links() {
         // Roots 1 → 3 → 2 by links; 10 and 11 under 3, 11 first.
-        let mut m = HashMap::new();
+        let mut m = FormMap::default();
         m.insert(FormId(1), path(None, None));
         m.insert(FormId(2), path(None, Some(3)));
         m.insert(FormId(3), path(None, Some(1)));
@@ -442,7 +443,7 @@ mod tests {
     #[test]
     fn a_kill_camera_plays_the_hit_shots_or_the_last() {
         let def = |a| CameraShotDef::from_raw(&[shot(a)], &|l| Some(l)).unwrap();
-        let shots: HashMap<FormId, CameraShotDef> = [(FormId(1), def(0)), (FormId(2), def(1)), (FormId(3), def(2)), (FormId(4), def(2))].into_iter().collect();
+        let shots: FormMap<CameraShotDef> = [(FormId(1), def(0)), (FormId(2), def(1)), (FormId(3), def(2)), (FormId(4), def(2))].into_iter().collect();
         let p = CameraPathDef { shots: vec![FormId(1), FormId(2), FormId(3), FormId(4)], ..Default::default() };
         assert_eq!(hit_shots(&p, &shots), vec![FormId(3), FormId(4)]);
         let p = CameraPathDef { shots: vec![FormId(1), FormId(2), FormId(77)], ..Default::default() };
@@ -453,7 +454,7 @@ mod tests {
     #[test]
     fn an_attacks_cameras_go_by_what_starts_them() {
         let def = |a| CameraShotDef::from_raw(&[shot(a)], &|l| Some(l)).unwrap();
-        let shots: HashMap<FormId, CameraShotDef> = [(FormId(1), def(0)), (FormId(2), def(1)), (FormId(3), def(2)), (FormId(4), def(2))].into_iter().collect();
+        let shots: FormMap<CameraShotDef> = [(FormId(1), def(0)), (FormId(2), def(1)), (FormId(3), def(2)), (FormId(4), def(2))].into_iter().collect();
         let p = CameraPathDef { shots: vec![FormId(1), FormId(2), FormId(3), FormId(4), FormId(77)], ..Default::default() };
         assert_eq!(action_shots(&p, &shots, ShotAction::Shoot), vec![FormId(1)]);
         assert_eq!(action_shots(&p, &shots, ShotAction::Fly), vec![FormId(2)]);

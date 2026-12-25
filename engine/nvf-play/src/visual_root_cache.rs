@@ -3,7 +3,7 @@
 use crate::RefVisual;
 use bevy::ecs::{entity::EntityHashMap, lifecycle::HookContext, world::DeferredWorld};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Every entity marked with a reference, including draw-only copies, lights and
 /// children. NIF consumers select roots from the live hierarchy and filters.

@@ -12,6 +12,7 @@
 //! [`table_cards`] puts them, so everything this screen still draws over them (names,
 //! values, outlines, buttons) falls in place [design].
 
+use fnv_sim::form::FormMap;
 use fnv_util::words::{tr, trf};
 use super::{CaravanInput, CaravanScreen, CaravanView, Pick, Session, Stage};
 use crate::interface::{amber, at, u};
@@ -24,7 +25,6 @@ use bevy::window::PrimaryWindow;
 use fnv_game::caravan::{Caravan, Game, Move, MovePreview, Phase, OPPONENT, PLAYER, SOLD_MAX, SOLD_MIN, TRACKS};
 use fnv_sim::FormId;
 use nvf_assets::GameData;
-use std::collections::HashMap;
 
 /// The frame's width: 16:9 of the 960 high view.
 pub const FRAME_W: f32 = 960.0 * 16.0 / 9.0;
@@ -618,7 +618,7 @@ pub fn table_cards(s: &Session) -> Vec<TableCard> {
         }
     }
     let hand_keys = |hand: &[fnv_game::caravan::Card], side: usize| {
-        let mut seen: HashMap<FormId, usize> = HashMap::new();
+        let mut seen: FormMap<usize> = Default::default();
         hand.iter()
             .map(|c| {
                 let n = seen.entry(c.form).or_default();

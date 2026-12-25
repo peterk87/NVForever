@@ -513,7 +513,7 @@ pub(super) fn waited_too_long(coop: &Coop, since: f32, now: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use bevy::platform::collections::HashMap;
 
     /// A host's lobby goes to the next run and comes back as it was: the port, the online
     /// code with its secret, the router's port, and the host's choices.

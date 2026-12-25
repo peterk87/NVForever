@@ -19,6 +19,7 @@
 //! ([`Ai::push`]: over the navmesh, as far as it has room); left alone again it goes
 //! back to where its package has it (docs/design/actor-behaviour.md §5.7).
 
+use fnv_sim::form::FormMap;
 use crate::alert::{Search, NO_WAY_RETRY_MAX, NO_WAY_RETRY_SECONDS};
 use crate::goal::{self, Goal, Route, Talk};
 use crate::sandbox::{Doing, Sandbox};
@@ -29,6 +30,7 @@ use fnv_game::package::{fallout, flags, PackageType};
 use fnv_game::use_weapon::Source;
 use fnv_nav::follow::heading_of;
 use fnv_nav::{NavGraph, PathError, PathParams, Place, Space, WalkEvent, Walker};
+use fnv_sim::form_table::FormTable;
 use fnv_sim::FormId;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -973,7 +975,7 @@ pub struct CodemodDirective {
 #[derive(Default)]
 pub struct Ai {
     pub cfg: AiConfig,
-    pub agents: BTreeMap<FormId, Agent>,
+    pub agents: FormTable<Agent>,
     /// Session-owned Code Mods 0.2 `ai-patrols` directives keyed by actor FormID.
     pub codemod_directives: BTreeMap<FormId, CodemodDirective>,
     pub events: Vec<Logged>,
@@ -1119,15 +1121,15 @@ struct NavPresenceIndex {
     in_place_len: usize,
     obstacle_count: usize,
     doors: std::collections::HashSet<u32>,
-    door_dependents: std::collections::HashMap<FormId, Vec<u32>>,
-    obstacle_dependents: std::collections::HashMap<FormId, Vec<u32>>,
+    door_dependents: FormMap<Vec<u32>>,
+    obstacle_dependents: FormMap<Vec<u32>>,
 }
 
 impl NavPresenceIndex {
     fn index_enable_parents(
         world: &fnv_sim::World<'_>,
         root: u32,
-        dependents: &mut std::collections::HashMap<FormId, Vec<u32>>,
+        dependents: &mut FormMap<Vec<u32>>,
     ) {
         let child = FormId(root);
         let Some(mut parent) = world.enable_parent(child) else { return };
@@ -1144,13 +1146,13 @@ impl NavPresenceIndex {
     fn build(game: &Game, nav: &NavGraph) -> Self {
         let door_refs = nav.door_refs();
         let mut doors = std::collections::HashSet::with_capacity(door_refs.len());
-        let mut door_dependents: std::collections::HashMap<FormId, Vec<u32>> = std::collections::HashMap::new();
+        let mut door_dependents: FormMap<Vec<u32>> = Default::default();
         for d in door_refs {
             doors.insert(d);
             Self::index_enable_parents(&game.world, d, &mut door_dependents);
         }
         let obstacle_count = nav.obstacles.len();
-        let mut obstacle_dependents: std::collections::HashMap<FormId, Vec<u32>> = std::collections::HashMap::new();
+        let mut obstacle_dependents: FormMap<Vec<u32>> = Default::default();
         for &r in nav.obstacles.keys() {
             Self::index_enable_parents(&game.world, r, &mut obstacle_dependents);
         }
@@ -1276,7 +1278,7 @@ impl Agent {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), path_waiting: Vec::new(), path_budget_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, quiet: Default::default(), speeds: BTreeMap::new(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new(), apart_scratch: Default::default(), sidesteppers: Default::default(), laid: Default::default() }
+        Ai { cfg, agents: FormTable::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), path_waiting: Vec::new(), path_budget_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, quiet: Default::default(), speeds: BTreeMap::new(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new(), apart_scratch: Default::default(), sidesteppers: Default::default(), laid: Default::default() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),

@@ -5,6 +5,7 @@
 //! each page in the wiki export; docs/spec-notes/ext-jg5.md]. Setters change the record
 //! for the session, read by the getters (and, for camera shots, by the kill camera).
 
+use fnv_sim::form::FormMap;
 use crate::camera_paths::{CameraShotDef, ShotAction, ShotActor};
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
@@ -32,10 +33,10 @@ pub struct Jg5State {
     pub alt_textures: HashMap<(FormId, [u8; 4]), Vec<AltTexture>>,
     /// SetRegionMapName's map blocks: the name and the header's priority (read through
     /// [`region_map`]).
-    pub region_maps: HashMap<FormId, (String, u8)>,
+    pub region_maps: FormMap<(String, u8)>,
     /// The camera shots a script changed, whole copies of the record's (read through
     /// [`camera_shot`]).
-    pub camera_shots: HashMap<FormId, CameraShotDef>,
+    pub camera_shots: FormMap<CameraShotDef>,
     /// SetCameraShotTraitNumeric's codes for traits 0-2 as given, kept even when outside
     /// the field's table [observed: jg5, trait 1 set to 7 reads 7].
     pub shot_codes: HashMap<(FormId, i64), i64>,

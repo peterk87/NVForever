@@ -23,7 +23,7 @@ use nvf_assets::actor::ShapeName;
 use nvf_assets::NifMaterial;
 use nvf_play::script::ScriptState;
 use nvf_play::PlayerCamera;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 

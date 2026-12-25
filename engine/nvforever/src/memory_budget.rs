@@ -1181,7 +1181,7 @@ fn process_vram_mb(pci_bus_id: &str) -> Option<u64> {
 /// with no client id counts on its own.
 #[cfg(all(not(windows), any(not(target_os = "android"), test)))]
 fn vram_by_client<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<u64> {
-    use std::collections::HashMap;
+    use bevy::platform::collections::HashMap;
     let mut per_client: HashMap<String, u64> = HashMap::new();
     for (i, text) in texts.into_iter().enumerate() {
         let Some(mb) = fdinfo_vram_mb(text) else { continue };

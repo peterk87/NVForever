@@ -1,5 +1,6 @@
 //! `fnvtool sim …`: Layer 4 core simulation (crate `fnv-sim`).
 
+use fnv_sim::form::FormMap;
 use crate::esm_cmd::open_load_order;
 use crate::SimCmd;
 use anyhow::Context;
@@ -606,7 +607,7 @@ fn forms_report(lo: &LoadOrder, forms: &FormStore, refs: &RefTable) -> Value {
 
 /// Merchant containers whose base lacks the Respawns flag, with cell and merchants.
 fn merchant_without_respawn(forms: &FormStore, refs: &RefTable) -> Vec<Value> {
-    let cell_name: std::collections::HashMap<FormId, &String> = refs.cell_edids.iter().map(|(e, c)| (*c, e)).collect();
+    let cell_name: FormMap<&String> = refs.cell_edids.iter().map(|(e, c)| (*c, e)).collect();
     refs.merchant_containers
         .iter()
         .filter_map(|(c, actors)| {

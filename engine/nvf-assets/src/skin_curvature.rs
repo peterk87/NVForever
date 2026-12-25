@@ -20,7 +20,7 @@
 
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Millimetres per game unit (`sss.wesl`, `nvf_dir_skin_thickness_mm`).
 pub const MM_PER_UNIT: f32 = 14.3;

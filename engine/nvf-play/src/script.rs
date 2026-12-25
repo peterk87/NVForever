@@ -80,6 +80,7 @@
 //!   the engine shows closes as soon as it is on screen; a box with two or more buttons
 //!   stays for the player [decision: the flag never chooses an answer].
 
+use fnv_sim::form::FormMap;
 use crate::activate::outcome::{self, Destination, Effect};
 use crate::control::ControlLocks;
 use crate::menu::model::Mode;
@@ -102,7 +103,8 @@ use fnv_sim::world::{ActivateOpts, Activation, Outcome};
 use crate::game_start::GameStart;
 use fnv_sim::{FormId, RefTable, World};
 use fnv_world::WorldIndex;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -433,6 +435,8 @@ pub struct Runtime {
     created_seen: Option<FormId>,
     /// References seen marked for delete (MarkForDelete has no trace event).
     marked: BTreeSet<FormId>,
+    /// `Game::marked_for_delete_since`: when `marked` was brought up to date.
+    marked_seen: u64,
     /// Indices into `game.events` whose effects the caller applied (activation by hand).
     skip: BTreeSet<usize>,
     /// The player answered the open script menu: it closes after this frame's tick (so a
@@ -485,7 +489,7 @@ pub struct Runtime {
     loaded_pending: Option<std::path::PathBuf>,
     pub triggers: crate::script_trigger::Triggers,
     /// Enable parent → references that follow it.
-    children: HashMap<FormId, Vec<FormId>>,
+    children: FormMap<Vec<FormId>>,
     started: Instant,
     /// The scripts have run a frame (`Game::tick`). Under the start's loading screen the
     /// runtime is made but holds its first frame, so OnLoad has not run and the state
@@ -864,7 +868,7 @@ fn with_ray_and_p2b<R>(
     play: &PlayData,
     worldspace: u32,
     p2b_candidates: &[crate::codemod_p2b::SpatialCandidate],
-    p2b_regions: Option<&std::collections::HashMap<FormId, fnv_game::data::RegionDef>>,
+    p2b_regions: Option<&FormMap<fnv_game::data::RegionDef>>,
     f: impl FnOnce() -> R,
 ) -> R {
     let filter = fnv_phys::world::Filter { exclude: phys.player.as_ref().map(|c| vec![c.key()]).unwrap_or_default(), no_terrain: true, ..Default::default() };
@@ -1048,6 +1052,7 @@ impl Runtime {
             inventory: InvView::default(),
             created_seen: None,
             marked: BTreeSet::new(),
+            marked_seen: 0,
             skip: BTreeSet::new(),
             closing: None,
             pause_message_input: false,
@@ -1364,8 +1369,8 @@ impl Runtime {
 
     /// References newly marked for delete (no trace event for it).
     fn newly_marked(&mut self) -> Vec<FormId> {
-        let now = self.game.marked_for_delete_refs();
-        now.into_iter().filter(|r| self.marked.insert(*r)).collect()
+        let Some(now) = self.game.marked_for_delete_since(&mut self.marked_seen) else { return Vec::new() };
+        now.iter().copied().filter(|r| self.marked.insert(*r)).collect()
     }
 
     /// The player picks button `index` of the perks' choice list: a perk's choice runs
@@ -2152,8 +2157,8 @@ pub(crate) fn scripted_pickups(events: &[Event], skip: &BTreeSet<usize>) -> Vec<
 // ---- effects context -----------------------------------------------------------------
 
 /// The references each reference is the enable parent of, from the plugins' placements.
-fn enable_children_index(refs: &RefTable) -> HashMap<FormId, Vec<FormId>> {
-    let mut children: HashMap<FormId, Vec<FormId>> = HashMap::new();
+fn enable_children_index(refs: &RefTable) -> FormMap<Vec<FormId>> {
+    let mut children: FormMap<Vec<FormId>> = Default::default();
     for (id, p) in &refs.refs {
         if let Some(ep) = p.enable_parent {
             children.entry(ep.reference).or_default().push(*id);
@@ -2163,7 +2168,7 @@ fn enable_children_index(refs: &RefTable) -> HashMap<FormId, Vec<FormId>> {
 }
 
 /// The references `r` is the enable parent of, at every level (`r` itself left out).
-fn enable_children(children: &HashMap<FormId, Vec<FormId>>, r: FormId) -> Vec<FormId> {
+fn enable_children(children: &FormMap<Vec<FormId>>, r: FormId) -> Vec<FormId> {
     let mut out = Vec::new();
     let mut todo = vec![r];
     let mut seen = BTreeSet::from([r]);
@@ -2182,8 +2187,8 @@ struct PlayCtx<'a> {
     sim: &'a SimState,
     data: &'a GameData,
     index: &'a WorldIndex,
-    children: &'a HashMap<FormId, Vec<FormId>>,
-    quests: &'a std::collections::BTreeMap<FormId, fnv_game::quest::QuestState>,
+    children: &'a FormMap<Vec<FormId>>,
+    quests: &'a fnv_sim::form_table::FormTable<fnv_game::quest::QuestState>,
     /// The game, for what scripts changed of a form (SetMessageFlags, SetMessageDisplayTime).
     game: &'a Game<'static>,
 }
@@ -4272,6 +4277,7 @@ impl ScriptState {
             inventory: InvView::default(),
             created_seen: None,
             marked: BTreeSet::new(),
+            marked_seen: 0,
             skip: BTreeSet::new(),
             closing: None,
             pause_message_input: false,
@@ -4291,7 +4297,7 @@ impl ScriptState {
             start_frames_before_load: false,
             loaded_pending: None,
             triggers: Default::default(),
-            children: HashMap::new(),
+            children: Default::default(),
             started: Instant::now(),
             ticked: false,
             stats: TickStats::default(),

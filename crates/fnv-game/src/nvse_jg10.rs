@@ -6,6 +6,7 @@
 //! docs/spec-notes/ext-jg10.md]. What the engine does not read yet is kept here for it
 //! (spec note §3).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -83,7 +84,7 @@ pub struct Jg10State {
     pub repair_refreshes: u64,
     /// The last land texture found under each reference, kept for where none lies under
     /// it (GetLandTextureUnderFeet indoors).
-    pub last_land_texture: HashMap<FormId, u32>,
+    pub last_land_texture: FormMap<u32>,
 }
 
 /// The FaceGen value lists of FaceGenGet/SetNthProperty's `Property Type`: 0 the

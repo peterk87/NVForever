@@ -125,7 +125,8 @@ use fnv_game::dialogue::{Challenge, Choice};
 use fnv_game::trace::{Event, EventKind};
 use fnv_game::{Game, GameData};
 use fnv_sim::FormId;
-use std::collections::{HashMap, VecDeque};
+use bevy::platform::collections::HashMap;
+use std::collections::VecDeque;
 
 /// Seconds the choices are on screen before the test aid picks one (so the list is
 /// drawn and logged first).

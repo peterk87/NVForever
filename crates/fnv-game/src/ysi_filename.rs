@@ -1,6 +1,7 @@
 //! Bounded documented ySI configuration -> tag/icon/filename (docs/spec-notes/ysi-filename.md).
 //! Serves `nvse_small.rs` (`ySIGetTrait` / `ySISetTrait` `"tag"`, `"string"`, `"icon"`,
 //! `"filename"`) and `ui_ysi` display lookups.
+use fnv_sim::form::FormMap;
 use crate::{game::Game, mod_files};
 use fnv_script::vm::{form_type_code, XVal};
 use fnv_sim::FormId;
@@ -83,7 +84,7 @@ struct Book {
 }
 struct CompiledTags {
     /// Rules with `formlist == 0` and valid loaded `mod` + hex `form`(s), keyed by resolved FormId.
-    by_explicit_form: HashMap<FormId, Vec<usize>>,
+    by_explicit_form: FormMap<Vec<usize>>,
     /// Non-explicit rules constrained to concrete `formType` integer code(s).
     by_form_type: HashMap<u16, Vec<usize>>,
     /// Remaining generic rules (no `formType`, non-integer `formType`, or malformed explicit `form`).
@@ -571,7 +572,7 @@ impl CompiledTags {
         for (i, plugin) in load_order.iter().enumerate() {
             mod_index.entry(plugin.to_ascii_lowercase()).or_insert(i);
         }
-        let mut by_explicit_form: HashMap<FormId, Vec<usize>> = HashMap::new();
+        let mut by_explicit_form: FormMap<Vec<usize>> = Default::default();
         let mut by_form_type: HashMap<u16, Vec<usize>> = HashMap::new();
         let mut any_type: Vec<usize> = Vec::new();
 

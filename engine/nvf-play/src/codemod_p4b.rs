@@ -389,6 +389,11 @@ impl Phase4bBridge {
         s.pending_events.extend(events);
     }
 
+    /// Whether a mod has a radio station now.
+    pub fn has_radio_station(&self) -> bool {
+        !self.state.lock().unwrap().stations.is_empty()
+    }
+
     /// Snapshot of active Zero-ESP Pip-Boy radio stations `(handle, key, name, signal_strength)`.
     pub fn active_radio_stations(&self) -> Vec<(HandleToken, String, String, f32)> {
         let s = self.state.lock().unwrap();
@@ -1153,7 +1158,7 @@ impl Phase4bHost for Phase4bBridge {
                 // and their pending side effects/events; preserve sibling handles of the same mod.
                 let owner_id = owner.mod_id.as_ref();
                 let owner_gen = owner.generation.0;
-                let mut released_tokens = std::collections::HashSet::new();
+                let mut released_tokens = bevy::platform::collections::HashSet::new();
                 for (token, res) in released {
                     released_tokens.insert(token);
                     match res.kind {
@@ -1455,7 +1460,7 @@ fn step_phase4b_runtime(
     mut actor_cues: Option<ResMut<DispatchedCutsceneActorCues>>,
     mut script_state: Option<ResMut<crate::script::ScriptState>>,
     mut sim: Option<ResMut<crate::sim::SimState>>,
-    mut seen_quest_stages: Local<BTreeMap<u32, i32>>,
+    mut seen_quest_stages: Local<Option<BTreeMap<u32, i32>>>,
 ) {
     if let Some(combat) = combat.as_deref_mut() {
         if combat.phase4b.is_none() {
@@ -1517,13 +1522,20 @@ fn step_phase4b_runtime(
     }
     if let (Some(script), Some(sim)) = (script_state.as_deref_mut(), sim.as_deref_mut()) {
         if let Some(rt) = script.rt.as_mut() {
-            // Detect quest stage transitions and notify active mod radio stations (`radio-quest-news`).
-            for (quest_id, q) in rt.game.quests.iter() {
-                let stage = q.stage();
-                let prev = seen_quest_stages.insert(quest_id.0, stage);
-                if prev.is_some_and(|p| p != stage) {
-                    bridge.notify_quest_stage(quest_id.0, stage.clamp(0, u16::MAX as i32) as u16);
+            // Detect quest stage transitions and notify active mod radio stations
+            // (`radio-quest-news`). Without a station nobody is told, so no quest is looked at
+            // until there is one: what stands then is what later changes are measured against.
+            if bridge.has_radio_station() {
+                let seen = seen_quest_stages.get_or_insert_default();
+                for (quest_id, q) in rt.game.quests.iter() {
+                    let stage = q.stage();
+                    let prev = seen.insert(quest_id.0, stage);
+                    if prev.is_some_and(|p| p != stage) {
+                        bridge.notify_quest_stage(quest_id.0, stage.clamp(0, u16::MAX as i32) as u16);
+                    }
                 }
+            } else {
+                *seen_quest_stages = None;
             }
             for event in bridge.drain_events() {
                 crate::codemods::dispatch_event_v04(rt, sim, event);

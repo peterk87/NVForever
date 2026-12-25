@@ -10,7 +10,7 @@ use crate::rtgi_collect::assemble::LampSeen;
 use crate::rtgi_collect::capture::{LampRow, LightSeen};
 use bevy::prelude::Entity;
 use nvf_rtgi::Directional;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// A part of a light's brightest channel, of a lamp's range, or of a unit direction, that a change
 /// has to pass to count (the prototype's, `rt-game-3009` live.rs `PART`).

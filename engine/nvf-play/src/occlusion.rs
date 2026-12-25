@@ -36,7 +36,7 @@
 //!
 //! A `sound occlusion summary` line at the end of a run with the switch on.
 
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::time::Instant;
 
 use bevy::prelude::*;

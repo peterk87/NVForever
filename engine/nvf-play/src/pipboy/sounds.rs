@@ -33,7 +33,7 @@ use crate::flashlight::Flashlight;
 use crate::sfx::{PlaySound, Sfx};
 use bevy::prelude::*;
 use fnv_sim::FormId;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Seconds from the Pip-Boy being up to the first static, and between statics after
 /// (each a random time in the range) [hypothesis].

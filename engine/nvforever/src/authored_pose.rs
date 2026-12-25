@@ -112,7 +112,7 @@ mod tests {
     use super::*;
     use bevy::math::Quat;
     use bevy::prelude::Transform;
-    use std::collections::HashMap;
+    use bevy::platform::collections::HashMap;
 
     /// #5765: only a placed NPC on the checked root body is held in its stored pose; a
     /// creature settles even when its skeleton's root body has the same name, and so

@@ -85,6 +85,7 @@
 //!   counted twice by the load's Enter, so one Leave left the barrage aimed at the player
 //!   for good].
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::script::Runtime;
 use crate::script_events::{trigger_changes, Capsule, TriggerKind, TriggerShape};
 use crate::phys::PhysState;
@@ -94,7 +95,7 @@ use fnv_phys::CharacterParams;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use fnv_world::transform::ref_rotation;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 struct SoaShapes {
@@ -206,16 +207,16 @@ pub struct Triggers {
     /// built from (`Game::script_primitive`): a reference a script moves, turns or
     /// rescales gets them built again at its new pose (#1091), one whose primitive a
     /// script adds or resizes (AddPrimitive, SetPrimitiveBound) with its new bounds (#7547).
-    shapes: HashMap<FormId, (Pose, ScriptPrim, Vec<TriggerShape>)>,
+    shapes: FormMap<(Pose, ScriptPrim, Vec<TriggerShape>)>,
     /// Scripts with a trigger block, by SCPT.
-    has_blocks: HashMap<FormId, bool>,
+    has_blocks: FormMap<bool>,
     /// Scripts with an OnHit / OnHitWith block, by SCPT (#3662).
-    has_hit_blocks: HashMap<FormId, bool>,
+    has_hit_blocks: FormMap<bool>,
     /// Actor references (ACHR, ACRE) placed in each cell, once listed.
-    actors_by_cell: HashMap<FormId, Vec<FormId>>,
+    actors_by_cell: FormMap<Vec<FormId>>,
     /// Per-cell `(trigger_candidates, hit_candidates)` cached once from immutable ESM
     /// placement and script data so steady frames avoid rescanning `scripted_by_cell`.
-    cell_candidates: HashMap<FormId, (Vec<FormId>, Vec<FormId>)>,
+    cell_candidates: FormMap<(Vec<FormId>, Vec<FormId>)>,
     /// Cached SoA trigger shapes and invalidation metadata (`NVF_SCRIPT_CACHE`) [design].
     soa_valid: bool,
     soa_key: ShapesCacheKey,
@@ -249,20 +250,20 @@ pub struct Triggers {
     /// Of the candidates' volumes, those from Gas Trap-layer phantoms: the gas clouds
     /// shots, blasts and guns fired inside set off (`crate::gas_traps`, #2687). Built
     /// and dropped with [`Triggers::shapes`].
-    gas: HashMap<FormId, Vec<TriggerShape>>,
+    gas: FormMap<Vec<TriggerShape>>,
     /// Scripted non-actor references in loaded cells checked for a Projectile Zone primitive
     /// (`XPRM` with `XTRI 23`, `fnv_phys::layers::PROJECTILE_ZONE`) (#3662): `Zone` holds
     /// the decoded primitive kind and world-space volume at its last pose, `NotZone` records
     /// that the reference is not on layer 23 keyed by reference alone so pose changes never
     /// re-decode its record. Pruned when cells unload.
-    projectile_zones: HashMap<FormId, ProjectileZoneEntry>,
+    projectile_zones: FormMap<ProjectileZoneEntry>,
     /// A co-op guest's game: its story triggers are held ([`Triggers::held_for_guest`]).
     guest: bool,
     /// This game has been a co-op guest's (`Game::coop_guest` set) since it joined.
     was_guest: bool,
     /// Candidates whose volumes come from their model's trigger shapes (traps: bear
     /// traps, tripwires, pressure plates), not from a placed primitive.
-    from_model: std::collections::HashSet<FormId>,
+    from_model: FormSet,
     /// Number of `XPRM` decodes performed for `projectile_zones` (test aid).
     #[cfg(test)]
     projectile_zone_decodes: u64,

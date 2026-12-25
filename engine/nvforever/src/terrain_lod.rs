@@ -66,7 +66,7 @@ use bevy::tasks::{futures::check_ready, Task};
 use fnv_world::land_surface::{QuadrantDraw, QUADRANT_EAST, QUADRANT_NORTH, QUADRANT_SOUTH, QUADRANT_WEST};
 use nvf_assets::model::ModelCtx;
 use nvf_play::smooth_terrain::DistanceRule;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 

@@ -51,6 +51,7 @@
 //! prompt), `shot` (a screenshot `recipe_menu.png` in the working folder). Open the menu through a script, e.g. the console aid's `player.craft
 //! WorkbenchRecipes`.
 
+use fnv_sim::form::FormMap;
 use crate::interface::{amber, bc_supported, plain_font, u};
 use crate::menu::readability::Typeface as Face;
 use crate::menu::look::ROWS_BAR_W;
@@ -186,7 +187,7 @@ pub struct RecipeMenu(pub Option<Open>);
 /// [documented: https://geckwiki.com/index.php?title=EnableImprovedRecipeMenu;
 /// design, #6766: no third-party DLL or source consulted].
 #[derive(Resource, Default)]
-struct ImprovedRecipeMemory(std::collections::HashMap<FormId, (usize, Option<FormId>)>);
+struct ImprovedRecipeMemory(FormMap<(usize, Option<FormId>)>);
 
 /// Whether accepting a craftable recipe opens the "How many?" prompt: vanilla always asks
 /// when `most >= 1`; with `EnableImprovedRecipeMenu` active, single-craft (`most == 1`)

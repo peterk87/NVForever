@@ -13,7 +13,8 @@
 
 use super::*;
 use fnv_combat::data::WeaponStats;
-use std::collections::{HashSet, VecDeque};
+use bevy::platform::collections::HashSet;
+use std::collections::VecDeque;
 
 /// The time between two looks at the queue [design: some 40 files a second; a kind of weapon
 /// plays 50 to 80 files of about 1 MB together, so the one in hand is in within 2 s and a full

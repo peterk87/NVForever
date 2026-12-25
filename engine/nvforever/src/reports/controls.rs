@@ -2,6 +2,7 @@
 //! reports are enabled (`reports/mod.rs`). Runtime fields: `fnv_game::game::Game`;
 //! engine screen state: `nvf_play::{menu,pause,pipboy,wait}`.
 
+use fnv_sim::form::FormMap;
 use super::anomaly::{self, LockProgress};
 use super::Collector;
 use bevy::ecs::system::SystemParam;
@@ -185,7 +186,7 @@ fn sources(standard: [bool; 7], caller: Option<&fnv_game::game::ControlsCaller>,
 fn quest_stages<'a>(
     quests: impl Iterator<Item = (&'a fnv_sim::FormId, &'a fnv_game::quest::QuestState)>,
     owner: Option<fnv_sim::FormId>,
-    at_start: &std::collections::HashMap<fnv_sim::FormId, i32>,
+    at_start: &FormMap<i32>,
 ) -> Vec<Value> {
     quests
         .filter(|(id, q)| Some(**id) == owner || at_start.get(*id).is_none_or(|s| *s != q.stage()))
@@ -428,7 +429,7 @@ pub(super) fn detect(
     menus: Menus,
     mut presses: Presses,
     mut c: ResMut<Collector>,
-    mut stages_at_start: Local<Option<std::collections::HashMap<fnv_sim::FormId, i32>>>,
+    mut stages_at_start: Local<Option<FormMap<i32>>>,
 ) {
     let presses = presses.count();
     let now = real.elapsed_secs_f64();
@@ -474,7 +475,7 @@ pub(super) fn detect(
         })
     });
     let owner = g.and_then(|g| g.player.controls_disabled_by.as_ref()).and_then(|c| c.quest);
-    let none = std::collections::HashMap::new();
+    let none = FormMap::default();
     let quests = g.map(|g| quest_stages(g.quests.iter(), owner, stages_at_start.as_ref().unwrap_or(&none))).unwrap_or_default();
     c.detectors.fire(
         &mut c.summary,
@@ -984,7 +985,7 @@ mod tests {
             quest.stages_done.insert(10);
             quests.insert(fnv_sim::FormId(i), quest);
         }
-        let at_start: std::collections::HashMap<_, _> = quests.iter().map(|(id, q)| (*id, q.stage())).collect();
+        let at_start: FormMap<_> = quests.iter().map(|(id, q)| (*id, q.stage())).collect();
         // Nothing moved, no lock quest: an empty list.
         assert!(quest_stages(quests.iter(), None, &at_start).is_empty());
         // Quest 3 moved; quest 7 holds the lock.

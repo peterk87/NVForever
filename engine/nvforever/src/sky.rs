@@ -51,7 +51,7 @@ use bevy::prelude::*;
 use fnv_nif::scene::{mesh_data, scene_objects, Decoded};
 use fnv_nif::NifFile;
 use fnv_world::imagespace::{adapter, cinematic_at, image_space, weather_adapters, Adapter, Cinematic};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use fnv_world::sky::{
     climate, default_weather, eligible, global_value, moon_phase, roll, roll_due, smoothstep, sun_direction, weather, Climate, ColorType,
     RegionWeather, Weather, WeatherChoice, MOON_PHASES,
@@ -928,9 +928,9 @@ pub fn sync_smooth_sun(
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeatherVisualOverrides {
     /// `SetWeatherRGBColor` (`NAM0` colour types `0..=9`, excluding type 2) by weather FormID.
-    pub colors: HashMap<u32, [[Option<[u8; 3]>; 6]; fnv_world::sky::COLOR_TYPES]>,
+    pub colors: ::std::collections::HashMap<u32, [[Option<[u8; 3]>; 6]; fnv_world::sky::COLOR_TYPES]>,
     /// `SetWeatherRGBColor` type-2 (`PNAM` lower cloud layers `0..=3`) by weather FormID.
-    pub cloud_colors: HashMap<u32, [[Option<[u8; 3]>; 6]; 4]>,
+    pub cloud_colors: ::std::collections::HashMap<u32, [[Option<[u8; 3]>; 6]; 4]>,
     /// `SetWeatherImageSpaceMod` (`0IAD..5IAD`) resolved adapters by weather FormID.
     /// Outer `Some` overrides the authored slot; inner `None` explicitly clears it.
     pub adapters: HashMap<u32, [Option<Option<Adapter>>; 6]>,
@@ -1159,7 +1159,7 @@ pub struct SkyState {
     pub world_image_space_id: Option<u32>,
     /// Session `SetWeatherTraitNumeric` fog overrides (`15..=20`: day near/far, night
     /// near/far, day/night power) keyed by weather FormID, synced by [`sync_weather_fog`].
-    pub weather_fog_overrides: HashMap<u32, [Option<f32>; 6]>,
+    pub weather_fog_overrides: ::std::collections::HashMap<u32, [Option<f32>; 6]>,
     /// Session `SetWeatherRGBColor`, `SetWeatherImageSpaceMod`, and
     /// `SetWeatherTransitionTimeOverride` overrides synced by [`sync_weather_visuals`].
     pub weather_visual_overrides: WeatherVisualOverrides,
@@ -1486,7 +1486,7 @@ impl SkyState {
             choices,
             image_space,
             world_image_space_id,
-            weather_fog_overrides: HashMap::new(),
+            weather_fog_overrides: ::std::collections::HashMap::new(),
             weather_visual_overrides: WeatherVisualOverrides::default(),
             adapters,
             changed: true,
@@ -5092,7 +5092,7 @@ mod tests {
             choices: vec![choice(SAVED), choice(2)],
             image_space: None,
             world_image_space_id: None,
-            weather_fog_overrides: HashMap::new(),
+            weather_fog_overrides: ::std::collections::HashMap::new(),
             weather_visual_overrides: WeatherVisualOverrides::default(),
             adapters: HashMap::new(),
             changed: true,
@@ -5176,7 +5176,7 @@ mod tests {
             choices: vec![Choice { weather: weather(LISTED), chance: 100, global: None }, Choice { weather: weather(GATED), chance: 100, global: Some(gate) }],
             image_space: None,
             world_image_space_id: None,
-            weather_fog_overrides: HashMap::new(),
+            weather_fog_overrides: ::std::collections::HashMap::new(),
             weather_visual_overrides: WeatherVisualOverrides::default(),
             adapters: HashMap::new(),
             changed: true,

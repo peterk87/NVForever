@@ -108,7 +108,7 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use fnv_phys::Filter;
 use nvf_assets::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
@@ -1279,7 +1279,7 @@ struct HeldView {
     on: bool,
     frozen: HashMap<Entity, GlobalTransform>,
     /// The cameras and what hangs from them: never held.
-    skip: std::collections::HashSet<Entity>,
+    skip: bevy::platform::collections::HashSet<Entity>,
     live: Vec<(Entity, GlobalTransform)>,
 }
 
@@ -2593,7 +2593,7 @@ fn keep_start(photo: Res<PhotoMode>, mut held: ResMut<HeldView>, all: Query<(Ent
         info!("photo mode: the view goes live again");
         return;
     }
-    let skip: std::collections::HashSet<Entity> = cams.iter().flat_map(|c| std::iter::once(c).chain(children.iter_descendants(c))).collect();
+    let skip: bevy::platform::collections::HashSet<Entity> = cams.iter().flat_map(|c| std::iter::once(c).chain(children.iter_descendants(c))).collect();
     held.frozen = all.iter().filter(|(e, _)| !skip.contains(e)).map(|(e, g)| (e, *g)).collect();
     held.skip = skip;
     info!("photo mode: the view holds ({} things drawn as they are now; the world goes on)", held.frozen.len());

@@ -21,7 +21,7 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_nif::scene::{mesh_data, scene_objects, Decoded, SceneObject, Transform as NifTransform};
 use fnv_nif::{NifFile, Struct, Value};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 /// Marks the root of a spawned NIF.

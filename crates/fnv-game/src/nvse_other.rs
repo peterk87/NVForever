@@ -1,6 +1,7 @@
 //! The rest of the xNVSE "other" group and the player-control locks
 //! (docs/handoff/xnvse-remaining.md §3) [documented: their pages in the wiki export].
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -84,14 +85,14 @@ pub struct OtherState {
     /// on a per-mod basis"], in the order of `Player::controls_disabled`.
     pub alt_locks: BTreeMap<String, [bool; 7]>,
     /// SetEditorID's names.
-    pub edids: HashMap<FormId, String>,
+    pub edids: FormMap<String>,
     /// SetNthDefaultForm's changes, by place in the DOBJ list.
     pub defaults: HashMap<usize, FormId>,
     /// SetDoorTeleport's destinations: (door, position, z rotation in radians).
-    pub doors: HashMap<FormId, (FormId, [f32; 3], f32)>,
+    pub doors: FormMap<(FormId, [f32; 3], f32)>,
     /// RemoveScript's and SetScript's changes: a base form's script, `None` when taken
     /// away [observed: nvse-fifth, Doc's reference has no script after RemoveScript].
-    pub scripts: HashMap<FormId, Option<FormId>>,
+    pub scripts: FormMap<Option<FormId>>,
     /// The hotkeys 1–8 (SetHotkeyItem); bumped in [`Self::hotkeys_rev`] on every script
     /// write so the engine's `Hotkeys` bridge syncs only on change.
     pub hotkeys: [Option<FormId>; 8],
@@ -103,7 +104,7 @@ pub struct OtherState {
     /// SetNthFactionRankNameEx's titles: (faction, rank, female).
     pub ranks: HashMap<(FormId, usize, bool), String>,
     /// SetIsPowerArmor's changes.
-    pub power_armor: HashMap<FormId, bool>,
+    pub power_armor: FormMap<bool>,
     /// SetConsoleEcho's state; off at the start [observed: nvse-fifth, GetConsoleEcho 0].
     pub echo: bool,
     /// SetPlayerCurrentAmmoRounds, for the engine's combat to take.
@@ -112,52 +113,52 @@ pub struct OtherState {
     pub end_vats_cam_requested: bool,
     /// AddPackageAt's, RemovePackageAt's and RemoveAllPackages' package lists, by actor
     /// base form (`Game::package_list`).
-    pub package_lists: HashMap<FormId, Vec<FormId>>,
+    pub package_lists: FormMap<Vec<FormId>>,
     /// SetFlagsLow/High's record flags.
-    flags: HashMap<FormId, u32>,
+    flags: FormMap<u32>,
     /// Explicit `SetPersistent` session overrides (separate from `flags` so unrelated
     /// `SetReferenceFlag` / `SetFlagsLow` writes do not clear persistent-group refs whose
     /// static record lacks bit `0x400`) [design]. Not saved, like `flags`: a load reads
     /// the authored persistence again [observed: o46e2_setpersistent_reload_7902].
-    pub persistent_overrides: HashMap<FormId, bool>,
+    pub persistent_overrides: FormMap<bool>,
     /// SetActorBaseFlagsLow/High's 32-bit ACBS flags, by actor base form.
-    pub acbs_flags: HashMap<FormId, u32>,
+    pub acbs_flags: FormMap<u32>,
     /// Con_SCOF's file name (nothing is written).
     pub scof: Option<String>,
     /// AddAnimation's and DelAnimation's lists, by actor base.
-    pub animations: HashMap<FormId, Vec<String>>,
+    pub animations: FormMap<Vec<String>>,
     /// SetLeveledListFlags' raw flags of item lists (the list keeps three bits).
-    pub lev_flags: HashMap<FormId, u8>,
+    pub lev_flags: FormMap<u8>,
     /// Edited actor lists (LVLN, LVLC) (`Game::lev_list`).
-    pub lev_actors: HashMap<FormId, crate::nvse_leveled::LevList>,
+    pub lev_actors: FormMap<crate::nvse_leveled::LevList>,
     /// Generic*Form's changed lists, by (list code, form) (`Game::generic_list`).
     pub generic: HashMap<(i64, FormId), Vec<FormId>>,
     /// SetOwningFactionRequiredRank's ranks, by reference (over the record's XRNK), read
     /// through `Game::owner_rank` / `Game::ownership_in` and carried across same-run loads
     /// in `Game::Session`.
-    pub owner_ranks: HashMap<FormId, i32>,
+    pub owner_ranks: FormMap<i32>,
     /// SetZoneOwner's and session SetZoneFlag bit-1 changes, by encounter zone (`nvse_anh`).
     /// Carried across same-run loads in `Game::Session`.
-    pub zone_changes: HashMap<FormId, crate::nvse_anh::ZoneChange>,
+    pub zone_changes: FormMap<crate::nvse_anh::ZoneChange>,
     /// SetShowOffDebugMode's switch (nothing more is printed).
     pub showoff_debug: bool,
     /// LandTextureAddGrass's and LandTextureRemoveGrass's grass lists (`nvse_jip5`).
-    pub ltex_grasses: HashMap<FormId, Vec<FormId>>,
+    pub ltex_grasses: FormMap<Vec<FormId>>,
     /// Lutana batch 1's record changes (`nvse_lutana`).
     pub lutana: crate::nvse_lutana::LutanaState,
     /// SetCasinoChip's chips, by casino (`nvse_jg3`, read through `crate::casino::chip`).
-    pub casino_chips: HashMap<FormId, FormId>,
+    pub casino_chips: FormMap<FormId>,
     /// The Set…TerminalMenuItem… changes, by terminal and item (`nvse_jg3`, read through
     /// `crate::terminal::item`).
     pub terminal_items: HashMap<(FormId, usize), crate::terminal::ItemEdit>,
     /// The idle markers' and regions' weather blocks a script changed, whole copies of
     /// the record's (`nvse_jg4`, read through `nvse_jg4::idle_marker` and
     /// `nvse_jg4::region_weathers`).
-    pub idle_markers: HashMap<FormId, crate::package::IdleCollection>,
+    pub idle_markers: FormMap<crate::package::IdleCollection>,
     /// SetIdleMarkerTraitNumeric's flags, the whole byte as set (the collection keeps
     /// only the two bits it plays by; `nvse_jg4`).
-    pub idle_marker_flags: HashMap<FormId, u8>,
-    pub region_weathers: HashMap<FormId, crate::data::RegionWeathers>,
+    pub idle_marker_flags: FormMap<u8>,
+    pub region_weathers: FormMap<crate::data::RegionWeathers>,
     /// ITR NVSE's state (`nvse_itr1`).
     pub itr: crate::nvse_itr1::ItrState,
     /// ITR NVSE's batch-2 state (`nvse_itr2`).

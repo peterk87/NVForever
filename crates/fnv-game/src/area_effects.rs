@@ -62,8 +62,9 @@ impl Game<'_> {
         let placed = self.world.placed;
         let space = |c: FormId| placed.world_of(c).unwrap_or(c);
         let ignores_los = self.spell_ignores_los(item);
-        let mut actors = self.package_actors();
-        actors.insert(FormId::PLAYER_REF);
+        // The player comes first: no other actor's FormID is lower.
+        let player = std::iter::once(FormId::PLAYER_REF);
+        let actors = player.chain(self.loaded_package_actors().into_iter().filter(|a| *a != FormId::PLAYER_REF));
         let mut out = Vec::new();
         for a in actors {
             if a == center || !self.effects_loaded(a) || self.is_dead(a) {

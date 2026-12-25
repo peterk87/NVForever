@@ -8,11 +8,11 @@
 //! what StopSound names. Headless, nothing says a sound ended: it counts as playing until
 //! stopped [design].
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
 use serde_json::Value as Json;
-use std::collections::HashMap;
 
 /// A sound recorded for script queries.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,7 +48,7 @@ pub struct SoundState {
     /// one frame is not known, docs/spec-notes/audio.md §11.5, observer check 82].
     pub stops: Vec<(FormId, u32)>,
     /// Session `SetSoundFlag` bitmask overrides (and `TempCloneForm` snapshots), by `SOUN`.
-    pub flags: HashMap<FormId, u32>,
+    pub flags: FormMap<u32>,
 }
 
 impl SoundState {

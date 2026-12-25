@@ -175,11 +175,11 @@ struct Glow {
     /// The black and the white a plain shape is drawn in.
     plain: Option<[Handle<StandardMaterial>; 2]>,
     /// The same for a shape drawn through its texture, by the texture and its cut.
-    cut: std::collections::HashMap<(AssetId<Image>, u8), [Handle<StandardMaterial>; 2]>,
+    cut: bevy::platform::collections::HashMap<(AssetId<Image>, u8), [Handle<StandardMaterial>; 2]>,
     overlays: Vec<Entity>,
     /// The meshes whose copy could not use their shape's skin, each told of once
     /// ([`copy_draw`]).
-    warned: std::collections::HashSet<AssetId<Mesh>>,
+    warned: bevy::platform::collections::HashSet<AssetId<Mesh>>,
     shown: u32,
     view: Option<View>,
 }
@@ -336,7 +336,7 @@ struct Overlay<'a> {
 
 /// Spawn a copy (the module's notes) drawn as [`copy_draw`] says; `None` when it is not.
 /// A copy that cannot use its shape's skin is told of once per mesh.
-fn put_copy(commands: &mut Commands, meshes: &mut Assets<Mesh>, warned: &mut std::collections::HashSet<AssetId<Mesh>>, o: Overlay) -> Option<Entity> {
+fn put_copy(commands: &mut Commands, meshes: &mut Assets<Mesh>, warned: &mut bevy::platform::collections::HashSet<AssetId<Mesh>>, o: Overlay) -> Option<Entity> {
     // A mesh extracted to the render world is still in `Assets<Mesh>` with its
     // attributes gone (reading them panics, #7847): only one the main world keeps is read.
     let seen = meshes.get(&o.mesh).filter(|m| m.asset_usage.contains(RenderAssetUsages::MAIN_WORLD)).or(o.layout);
@@ -477,7 +477,7 @@ fn glow(
         let cover = own_material.and_then(|m| own_materials.get(&m.0)).map_or(Cover::Plain, cover_of);
         debug!("vats highlight: shape {e} on {:?}: {cover:?}", shape.bones.first());
         let Some([black, white]) = st.coats_for(&mut materials, cover) else { continue };
-        let put = |commands: &mut Commands, meshes: &mut Assets<Mesh>, warned: &mut std::collections::HashSet<AssetId<Mesh>>, mesh: Handle<Mesh>, material: Handle<StandardMaterial>| {
+        let put = |commands: &mut Commands, meshes: &mut Assets<Mesh>, warned: &mut bevy::platform::collections::HashSet<AssetId<Mesh>>, mesh: Handle<Mesh>, material: Handle<StandardMaterial>| {
             put_copy(commands, meshes, warned, Overlay { parent: e, mesh, layout: Some(&*shape.cpu), skin, material, layer: &layer })
         };
         // The shape as it is drawn, in black: the target hides its own parts.
@@ -789,7 +789,7 @@ mod tests {
         ];
         let spawned = w
             .run_system_once(move |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>| {
-                let mut warned = std::collections::HashSet::new();
+                let mut warned = bevy::platform::collections::HashSet::new();
                 let layer = RenderLayers::layer(MASK_LAYER);
                 cases
                     .iter()
@@ -845,7 +845,7 @@ mod tests {
         let rigid: &'static Mesh = Box::leak(Box::new(tri(false, RenderAssetUsages::default())));
         let spawned = w
             .run_system_once(move |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>| {
-                let mut warned = std::collections::HashSet::new();
+                let mut warned = bevy::platform::collections::HashSet::new();
                 let layer = RenderLayers::layer(MASK_LAYER);
                 [skinned, rigid].map(|layout| put_copy(&mut commands, &mut meshes, &mut warned, Overlay { parent, mesh: gone.clone(), layout: Some(layout), skin: Some(&skin), material: Handle::default(), layer: &layer }))
             })

@@ -34,7 +34,8 @@ use nvf_assets::{ModelCache, NifMaterial, TextureCache};
 use nvf_play::photo_lights::PhotoLightSource;
 use nvf_play::{DrawOnly, RefVisual};
 use nvf_rtgi::{Cull, Directional, Material, Room, V3};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 
 /// [design] The most that one pass reads, looked at before the work it bounds.

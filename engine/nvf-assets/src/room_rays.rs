@@ -18,7 +18,7 @@ use bevy::math::{Vec2, Vec3};
 use bevy::prelude::AlphaMode;
 use fnv_nif::scene::{scene_objects, triangle_indices, Decoded, SceneObject, SHAPE_TYPES};
 use fnv_nif::NifFile;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Edges within this of one direction share it (cosine of 2 degrees) [design].
 const SAME_DIRECTION: f32 = 0.999_39;

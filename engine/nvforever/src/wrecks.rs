@@ -55,7 +55,7 @@ use nvf_assets::data::GameData;
 use nvf_assets::guard::guarded;
 use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// A wreck still moving this long after its parts fell is held at rest where it lies,

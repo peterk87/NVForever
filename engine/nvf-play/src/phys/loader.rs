@@ -9,7 +9,8 @@
 
 use super::cells::PhysCell;
 use super::prepare::Prepared;
-use std::collections::{HashSet, VecDeque};
+use bevy::platform::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 

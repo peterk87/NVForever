@@ -51,7 +51,8 @@ use crate::PlaySet;
 use bevy::prelude::*;
 use fnv_game::Game;
 use fnv_sim::FormId;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 /// Seconds between two tellings of a talk that lasts, and after which one not heard
 /// again is forgotten.

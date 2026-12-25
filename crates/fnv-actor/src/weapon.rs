@@ -3,11 +3,12 @@
 //! the weapon hangs (the `prn:` text keys), and the holstered → equip → drawn → unequip
 //! cycle. Headless; the engine samples the clips and moves the weapon model.
 
+use fnv_sim::form::FormMap;
 use crate::locomotion::{blend_time_of, wrap01, DEFAULT_BLEND};
 use crate::records::Weapon;
 use fnv_sim::FormId;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// WEAP DNAM "Animation Type" [documented: xEdit wbWeaponAnimTypeEnum, names as in
 /// `schemas/fnv`].
@@ -114,7 +115,7 @@ pub fn choice_damage(w: &Weapon) -> f32 {
 /// Layer 6's equip logic, actors.md §9.3]; never one flagged Player Only or Not Used In
 /// Normal Combat (docs/spec-notes/weapon-data-fields.md §1), nor one that can hurt
 /// nothing ([`can_hurt`]: the binoculars, #7803). `None` leaves the actor unarmed.
-pub fn choose_weapon(carried: &[FormId], weapons: &HashMap<FormId, Weapon>) -> Option<FormId> {
+pub fn choose_weapon(carried: &[FormId], weapons: &FormMap<Weapon>) -> Option<FormId> {
     let mut best: Option<((bool, f32), FormId)> = None;
     for &id in carried {
         let Some(w) = weapons.get(&id).filter(|w| drawable(w) && !w.not_for_npcs && can_hurt(w)) else { continue };
@@ -418,7 +419,7 @@ mod tests {
     #[test]
     fn weapon_choice() {
         let (a, b, c, d) = (FormId(1), FormId(2), FormId(3), FormId(4));
-        let ws = HashMap::from([
+        let ws = FormMap::from_iter([
             (a, weapon(Some("w\\a.nif"), "Melee (1 Hand)", 10, false)),
             (b, weapon(Some("w\\b.nif"), "Pistol - Ballistic (1 Hand)", 20, false)),
             (c, weapon(Some("w\\c.nif"), "Rifle - Ballistic (2 Hand)", 20, false)),
@@ -431,7 +432,7 @@ mod tests {
         // A Player Only weapon (the Van Graff laser rifle) is passed over for a weaker one.
         let mut van_graff = weapon(Some("w\\v.nif"), "Rifle - Energy (2 Hand)", 50, false);
         van_graff.not_for_npcs = true;
-        let ws = HashMap::from([(a, van_graff), (b, weapon(Some("w\\b.nif"), "Pistol - Ballistic (1 Hand)", 20, false))]);
+        let ws = FormMap::from_iter([(a, van_graff), (b, weapon(Some("w\\b.nif"), "Pistol - Ballistic (1 Hand)", 20, false))]);
         assert_eq!(choose_weapon(&[a, b], &ws), Some(b));
         assert_eq!(choose_weapon(&[a], &ws), None);
     }
@@ -444,7 +445,7 @@ mod tests {
         incinerator.explosion_damage = 20.0;
         let mut frag = weapon(Some("w\\g.nif"), "Grenade Throw (1 Hand)", 1, false);
         frag.explosion_damage = 100.0;
-        let ws = HashMap::from([
+        let ws = FormMap::from_iter([
             (inc, incinerator),
             (flamer, weapon(Some("w\\f.nif"), "Handle (2 Hand)", 16, false)),
             (grenade, frag),
@@ -468,7 +469,7 @@ mod tests {
             w.skill = Some("Guns".into());
             w
         };
-        let ws = HashMap::from([(gl, grenade_rifle), (varmint, gun(18)), (hunting, gun(52))]);
+        let ws = FormMap::from_iter([(gl, grenade_rifle), (varmint, gun(18)), (hunting, gun(52))]);
         assert_eq!(choose_weapon(&[gl, varmint], &ws), Some(varmint));
         assert_eq!(choose_weapon(&[varmint, gl, hunting], &ws), Some(hunting));
         // Alone, it is still drawn.
@@ -482,7 +483,7 @@ mod tests {
         let (binoculars, pistol, launcher) = (FormId(1), FormId(2), FormId(3));
         let mut fires = weapon(Some("w\\l.nif"), "Rifle - Ballistic (2 Hand)", 0, false);
         fires.projectile = Some(FormId(0x10));
-        let ws = HashMap::from([
+        let ws = FormMap::from_iter([
             (binoculars, weapon(Some("w\\bn.nif"), "Pistol - Ballistic (1 Hand)", 0, false)),
             (pistol, weapon(Some("w\\p.nif"), "Pistol - Ballistic (1 Hand)", 12, false)),
             (launcher, fires),
@@ -502,7 +503,7 @@ mod tests {
     fn weapon_choice_holds_a_hand_weapon_before_a_thrown_one() {
         // A ghost harvester's pair: throwing spear (145) and spear (81): the spear is held.
         let (thrown, spear) = (FormId(1), FormId(2));
-        let ws = HashMap::from([
+        let ws = FormMap::from_iter([
             (thrown, weapon(Some("w\\t.nif"), "Thrown (1 Hand)", 145, false)),
             (spear, weapon(Some("w\\s.nif"), "Melee (2 Hand)", 81, false)),
         ]);

@@ -85,7 +85,7 @@ use fnv_sim::forms::ItemKind;
 use fnv_sim::FormId;
 use fnv_ui::expr::{Arg, Op, OpKind, Src};
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 mod search_input;
 pub(crate) use search_input::Search as InventorySearch;

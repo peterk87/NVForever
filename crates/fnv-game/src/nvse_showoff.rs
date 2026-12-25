@@ -6,6 +6,7 @@
 //! ([`Game::explosion_hit`]), and the aux timers' stop handlers where a timer runs out
 //! (`Game::tick`) or is stopped with its event.
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
@@ -69,7 +70,7 @@ pub struct ShowOffState {
     pub temp_reactions: std::collections::HashMap<(FormId, FormId), i64>,
     /// SetRadiationExtraData's levels, by reference (`Game::radiation_markers_in`),
     /// carried across same-run loads in `Game::Session`.
-    pub radiation: std::collections::HashMap<FormId, f32>,
+    pub radiation: FormMap<f32>,
     /// The plugin (lower case) that started each aux timer, by owner and name
     /// (ClearShowoffSavedData, `nvse_showoff4`).
     pub timer_mods: std::collections::HashMap<(FormId, String), String>,
@@ -78,13 +79,13 @@ pub struct ShowOffState {
     pub corner_handlers: Vec<XVal>,
     pub corner_pending: Vec<(String, String, f64)>,
     /// SetItemHotkeyIconPath's paths, by item base.
-    pub hotkey_icons: std::collections::HashMap<FormId, String>,
+    pub hotkey_icons: FormMap<String>,
     /// FreezeAmmoRegen: no regenerating weapon gains rounds (`fnv_combat::attack::Cycle`).
     pub ammo_regen_frozen: bool,
     /// SetOwnershipTemp's targets (a reference or a cell) and the owner each had before:
     /// a save writes that one (`Game::snapshot`); SetOwnership or SetCellOwnership on the
     /// target drops the entry [documented: SetOwnershipTemp, session persistent].
-    pub temp_owners: std::collections::HashMap<FormId, Option<FormId>>,
+    pub temp_owners: FormMap<Option<FormId>>,
     /// Re-entrancy guard while `ShowOff:OnPreActivateInventoryItem[Alt]` handlers run,
     /// so a handler calling `EquipItem` / `UseAidItem` does not recurse infinitely [design].
     pub in_pre_activate_item: bool,
@@ -94,7 +95,7 @@ pub struct ShowOffState {
     /// `SetWeaponOut 1` pending in `weapon_due`), or `Some(frame)` if `Equip` ended
     /// before `weapon_out` became `true` so same-frame completion still deduplicates
     /// while a later-frame cancelled draw clears cleanly [design].
-    pub unholster_pending: std::collections::HashMap<FormId, Option<u64>>,
+    pub unholster_pending: FormMap<Option<u64>>,
     /// `(frame, [(actor, weapon)])` already dispatched to `ShowOff:OnFireWeapon` this
     /// frame, deduplicating `weapon_fired` -> `projectile_fired` and multi-pellet bursts
     /// [observed: Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, ShowOffNVSE Plugin 184,

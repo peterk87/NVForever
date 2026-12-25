@@ -11,10 +11,10 @@
 //! ([`Game::moon_look`], [`Game::take_rebuild_3d`]); the engine's sky and model loader do
 //! not read them yet (follow-up, ext-vheyes.md §3).
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 fn num(args: &[XVal], k: usize, dflt: f64) -> f64 {
     match args.get(k) {
@@ -85,7 +85,7 @@ pub struct VheyesState {
     pub moon_angle: f64,
     /// QueueRefClone's stamps: reference -> its base's model path (lower case) when last
     /// acknowledged.
-    pub stamps: HashMap<FormId, String>,
+    pub stamps: FormMap<String>,
     /// DeferRefUpdate3D's waiting references, with their stamp flags.
     pub deferred: Vec<(FormId, bool)>,
     /// References whose 3D the engine should build again from their base's model.

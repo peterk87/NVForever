@@ -6,7 +6,7 @@
 //! blow asked: the size alone would score a push backwards as 100 %.
 
 use nvf_play::combat::Knockback;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Under this share of the distance asked the actor did not really move [design: physics'
 /// own jitter on a short push].

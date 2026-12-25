@@ -13,7 +13,6 @@ use fnv_game::GameData;
 use fnv_script::FunctionTable;
 use fnv_sim::{FormId, RefTable};
 use serde_json::Value as Json;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const MASTERS: [&str; 10] = [
@@ -88,7 +87,7 @@ fn a_quest_another_quests_stage_starts_asks_that_stage_of_the_own_game() {
             continue;
         }
         let mut ledger = ClaimLedger::default();
-        let empty: BTreeMap<FormId, fnv_game::quest::QuestState> = BTreeMap::new();
+        let empty: fnv_sim::form_table::FormTable<fnv_game::quest::QuestState> = Default::default();
         // Another way in may be met by an empty game (a way whose needs this table drops
         // asks nothing); only the quests whose every way asks something are checked.
         if p.ways[&q].iter().any(|w| w.is_empty()) {

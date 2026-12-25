@@ -36,12 +36,12 @@ use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::NoAutoAabb;
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy::tasks::{futures::check_ready, Task};
 use fnv_world::placed::{base_object, tree_billboard};
 use fnv_world::{cell_of, CELL_SIZE};
 use nvf_assets::model::ModelCtx;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 type Grid = (i32, i32);
@@ -306,7 +306,7 @@ pub fn update_distant_trees(
         trees.centre = Some(c);
         trees.want = cells_within(g.truncate(), dist);
         let keep: HashSet<Grid> = trees.want.iter().copied().collect();
-        let gone: Vec<Grid> = trees.drawn.keys().filter(|g| !keep.contains(g)).copied().collect();
+        let gone: Vec<Grid> = trees.drawn.keys().filter(|g| !keep.contains(*g)).copied().collect();
         for g in gone {
             if let Some(d) = trees.drawn.remove(&g) {
                 trees.count -= d.trees;
@@ -347,7 +347,7 @@ pub fn update_distant_trees(
     let per_frame = pace.count(CELLS_PER_FRAME);
     let mut missing: Vec<Grid> = Vec::new();
     let on_read_threads = crate::stream_pace::on_read_threads();
-    for &g in trees.want.iter().filter(|g| !trees.drawn.contains_key(g)) {
+    for &g in trees.want.iter().filter(|g| !trees.drawn.contains_key(*g)) {
         if !on_read_threads && missing.len() < per_frame {
             // As before: read here, within the frame's count.
             trees.cells.entry(g).or_insert_with(|| Arc::new(trees_of(world.lo, world.schema, world.index, &cell_refs(&world, g))));
@@ -358,7 +358,7 @@ pub fn update_distant_trees(
             }
         } else if on_read_threads {
             let in_flight = trees.reading.len();
-            if let std::collections::hash_map::Entry::Vacant(reading) = trees.reading.entry(g) {
+            if let bevy::platform::collections::hash_map::Entry::Vacant(reading) = trees.reading.entry(g) {
                 if in_flight < READS_IN_FLIGHT {
                     let (lo, schema, index, refs) = (world.lo, world.schema, world.index, cell_refs(&world, g));
                     let steps = g.0.abs_diff(c.0).max(g.1.abs_diff(c.1));

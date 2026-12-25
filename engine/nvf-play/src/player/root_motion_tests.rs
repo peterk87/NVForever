@@ -108,7 +108,7 @@ fn npc_feet(app: &App) -> [f32; 3] {
 
 #[test]
 fn root_motion_moves_a_walked_actor() {
-    let mut npcs = std::collections::HashMap::new();
+    let mut npcs = bevy::platform::collections::HashMap::new();
     npcs.insert(NPC, [0.0, 120.0]);
     let mut app = walk_scene_with(RootMotionOverride { player: None, npcs, ..Default::default() });
     walk(&mut app, 5);

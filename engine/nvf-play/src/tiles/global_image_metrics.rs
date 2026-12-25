@@ -4,7 +4,7 @@ use super::draw::FontKit;
 use crate::script::ScriptState;
 use bevy::prelude::*;
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 // Engine work bounds, not original-game constants. Admission completes before writes.
 const MAX_NODES: usize = 4096;
@@ -75,6 +75,7 @@ fn write(ui: &mut Ui, state: &mut Metrics, read: &mut impl FnMut(&str) -> Option
     }
     let wanted: HashSet<_> = images.iter().map(|(_, _, key, _)| key.as_str()).collect();
     state.dimensions.retain(|name, _| wanted.contains(name.as_str()));
+    drop(wanted);
     let mut report = Report { images: images.len(), ..Default::default() };
     for (id, is_empty, key, zoom) in images {
         if is_empty {

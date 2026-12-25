@@ -15,7 +15,8 @@ use bevy::prelude::*;
 use fnv_ai::NavBody;
 use fnv_sim::FormId;
 use nvf_play::phys::PhysState;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 pub struct NavBodiesPlugin;
 

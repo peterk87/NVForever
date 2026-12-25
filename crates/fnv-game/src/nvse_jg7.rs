@@ -5,6 +5,7 @@
 //! game keeps each value for the session; the engine parts that read them are listed in
 //! the spec note.
 
+use fnv_sim::form::FormMap;
 use crate::game::{menus, Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -109,7 +110,7 @@ pub struct Jg7State {
     pub cinematic: Vec<CinematicText>,
     pub objectives: Vec<ObjectiveText>,
     /// SetCustomMapMarkerIcon's paths, by map marker reference.
-    pub marker_icons: HashMap<FormId, String>,
+    pub marker_icons: FormMap<String>,
     pub requests: Vec<Request>,
 }
 

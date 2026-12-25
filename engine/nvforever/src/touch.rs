@@ -9,7 +9,7 @@ use bevy::input::{
 use bevy::prelude::*;
 use bevy::window::{AppLifecycle, CursorMoved, PrimaryWindow, WindowFocused};
 use nvf_play::bindings::{Bindings, Control};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 mod action_presentation;
 mod aiming;

@@ -35,7 +35,7 @@ use bevy::prelude::*;
 use fnv_game::crime::{Kind, Note};
 use fnv_sim::forms::BaseData;
 use fnv_sim::FormId;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// Seconds of game time between trespass checks [design: as often as detection measures].
 const TICK: f64 = 0.25;

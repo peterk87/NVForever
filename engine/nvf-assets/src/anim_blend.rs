@@ -1191,7 +1191,7 @@ impl Animator {
 mod tests {
     use super::*;
     use fnv_nif::anim::{Channel, TransformTrack};
-    use std::collections::HashMap;
+    use bevy::platform::collections::HashMap;
 
     /// Root, Bip01 (accumulation root), Bone A, Bone B.
     fn skeleton() -> Arc<PreparedSkeleton> {

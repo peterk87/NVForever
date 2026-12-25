@@ -10,6 +10,7 @@
 //! present, leaving unmodded vanilla untouched when absent (akimbo sets stay unloaded
 //! until a documented source is found; `ext-pp.md` §7).
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use crate::trace::EventKind;
 use fnv_script::vm::{ArrayKind, Value, XKey, XVal};
@@ -102,14 +103,14 @@ pub struct PpState {
     pub mod_handlers: Vec<ModHandler>,
     /// The extended slots' mods by object (a base form, an instance or a reference):
     /// slot lower case -> (slot as given, item mod). Session only [hypothesis].
-    pub attached: HashMap<FormId, BTreeMap<String, (String, FormId)>>,
+    pub attached: FormMap<BTreeMap<String, (String, FormId)>>,
     /// The extended slots Devkit defines (lower case); AttachMod attaches only in these.
     /// Populated by `crate::nvse_pp_devkit` when `Data/Devkit/` files are present; empty
     /// on unmodded vanilla.
     pub slots: std::collections::BTreeSet<String>,
     /// Per-form extended slot compatibility lists populated by `crate::nvse_pp_devkit`:
     /// base form -> (slot lower case -> (slot display name, compatible item mods)).
-    pub slot_mods: HashMap<FormId, BTreeMap<String, (String, Vec<SlotModEntry>)>>,
+    pub slot_mods: FormMap<BTreeMap<String, (String, Vec<SlotModEntry>)>>,
     /// Per-form Devkit traits populated by `crate::nvse_pp_devkit`:
     /// (base form, trait key lower case) -> ordered trait values.
     pub traits: HashMap<(FormId, String), Vec<XVal>>,
@@ -125,7 +126,7 @@ pub struct PpState {
     /// two instances share one (restored from the saved editor IDs on a load).
     pub inst_seq: u32,
     /// SetWeaponDegradationMult's multipliers by weapon base.
-    pub degradation: HashMap<FormId, f64>,
+    pub degradation: FormMap<f64>,
 }
 
 fn form(args: &[XVal], k: usize) -> Option<FormId> {

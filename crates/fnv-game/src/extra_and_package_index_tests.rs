@@ -1,3 +1,4 @@
+use fnv_sim::form::FormSet;
 use crate::common::{group, record, sub, tes4, top, z};
 use crate::data::GameData;
 use crate::game::{Game, GameConfig};
@@ -66,7 +67,7 @@ fn extra_index_tracks_sparse_flags_across_cold_build_and_live_mutations() {
     g.extra.entry(b).or_default().burning = Some(5.0);
 
     assert_eq!(g.teammates_indexed(), vec![a]);
-    assert_eq!(g.marked_for_delete_refs(), vec![a]);
+    assert_eq!(*g.marked_for_delete_refs(), [a].into());
     assert!(g.extra.index.initialized);
     assert!(g.extra.index.burning.contains(&b));
 
@@ -77,8 +78,14 @@ fn extra_index_tracks_sparse_flags_across_cold_build_and_live_mutations() {
     g.extra.entry(a).or_default().teammate = false;
     assert_eq!(g.teammates_indexed(), vec![c]);
 
+    let mut seen = 0;
+    assert_eq!(g.marked_for_delete_since(&mut seen).cloned(), Some([a].into()));
+    assert_eq!(g.marked_for_delete_since(&mut seen), None);
     g.extra.entry(c).or_default().marked_for_delete = true;
-    assert_eq!(g.marked_for_delete_refs(), vec![a, c]);
+    assert_eq!(*g.marked_for_delete_refs(), [a, c].into());
+    assert_eq!(g.marked_for_delete_since(&mut seen).cloned(), Some([a, c].into()));
+    g.extra.entry(c).or_default().dead = false;
+    assert_eq!(g.marked_for_delete_since(&mut seen), None);
 
     g.extra.entry(b).or_default().burning = None;
     g.extra.refresh_index();
@@ -90,11 +97,12 @@ fn extra_index_tracks_sparse_flags_across_cold_build_and_live_mutations() {
 
     g.extra.remove(&c);
     assert!(g.teammates_indexed().is_empty());
-    assert_eq!(g.marked_for_delete_refs(), vec![a]);
+    assert_eq!(*g.marked_for_delete_refs(), [a].into());
     assert!(g.extra.index.fatigue_damaged.is_empty());
 
     g.extra.values_mut().for_each(|e| e.marked_for_delete = false);
     assert!(g.marked_for_delete_refs().is_empty());
+    assert!(g.marked_for_delete_since(&mut seen).is_some_and(BTreeSet::is_empty));
 
     // Knockouts & concussions stay fast when sparse sets are empty.
     assert!(g.tick_knockouts(0.016).is_empty());
@@ -268,18 +276,18 @@ fn followers_and_teammates_from_the_index_match_the_full_walk() {
 /// down.
 #[test]
 fn destroyed_and_damaged_refs_from_the_index_match_the_full_walk() {
-    use std::collections::HashSet;
+    
 
     fn both_ways(g: &mut Game, want: &[FormId]) {
-        fn check(g: &Game, want: &HashSet<FormId>, how: &str) {
-            assert_eq!(&g.destroyed_refs(), want, "{how}");
+        fn check(g: &Game, want: &FormSet, how: &str) {
+            assert_eq!(&*g.destroyed_refs(), want, "{how}");
             let mut damaged: Vec<_> = g.damaged_refs().collect();
             damaged.sort_unstable();
             let mut want: Vec<_> = want.iter().copied().collect();
             want.sort_unstable();
             assert_eq!(damaged, want, "{how}, each once");
         }
-        let want: HashSet<FormId> = want.iter().copied().collect();
+        let want: FormSet = want.iter().copied().collect();
         check(g, &want, "a pending write");
         g.extra.refresh_index();
         assert!(g.extra.index.initialized);
@@ -493,8 +501,8 @@ fn check_package_actors(g: &mut Game, at: &str) {
     let expected = package_actors_by_definition(g);
     assert_eq!(g.package_actors(), expected, "{at}: as the extras stand");
     g.extra.refresh_index();
-    let packaged: std::collections::BTreeMap<FormId, (bool, u32)> = g.extra.iter()
-        .filter_map(|(&r, e)| e.current_package.map(|_| (r, (e.npc_weapon_mods_rolled, e.rolls)))).collect();
+    let packaged: std::collections::BTreeMap<FormId, bool> = g.extra.iter()
+        .filter_map(|(&r, e)| e.current_package.map(|_| (r, e.npc_weapon_mods_rolled))).collect();
     assert_eq!(g.extra.packaged_refs(), Some(&packaged), "{at}: the index");
     assert_eq!(g.package_actors(), expected, "{at}: with the index up to date");
 }
@@ -960,6 +968,11 @@ fn package_door_list_respects_location_on_a_repeat_visit() {
     }
 }
 
+/// The actors a periodic scan does something for, if all of them were due.
+fn scanned(g: &Game) -> Vec<FormId> {
+    g.package_scan_list().into_iter().filter(|&(r, unasked)| !unasked || g.package_scan_covers(r)).map(|(r, _)| r).collect()
+}
+
 #[test]
 fn periodic_sources_follow_rolls_levels_lists_and_actor_overrides() {
     use crate::data::{ActorDef, LeveledActorDef};
@@ -988,9 +1001,9 @@ fn periodic_sources_follow_rolls_levels_lists_and_actor_overrides() {
     fn agrees(g: &mut Game) -> bool {
         g.extra.refresh_index();
         let expected = g.package_actors();
-        let first = g.periodic_actor_list();
+        let first = scanned(g);
         assert_eq!(first, expected.into_iter().collect::<Vec<_>>());
-        assert_eq!(g.periodic_actor_list(), first);
+        assert_eq!(scanned(g), first);
         first.contains(&B1)
     }
     g.world.set_level(B1, LevelAt::plain(1));
@@ -1039,21 +1052,21 @@ fn periodic_sources_follow_actor_order_loaded_cells_and_changed_bases() {
         g.extra.entry(id).or_default().current_package = Some(SCAN_PACKAGE);
     }
     g.extra.refresh_index();
-    assert_eq!(g.periodic_actor_list(), [A2, B1, B2, B3]);
+    assert_eq!(scanned(&g), [A2, B1, B2, B3]);
     g.world.get(B1).unwrap().base = restricted;
-    assert_eq!(g.periodic_actor_list(), [A2, B2, B3]);
+    assert_eq!(scanned(&g), [A2, B2, B3]);
     g.extra.remove(&A2);
     g.extra.refresh_index();
-    assert_eq!(g.periodic_actor_list(), [B2, B3]);
+    assert_eq!(scanned(&g), [B2, B3]);
     g.loaded_cells.insert(SCAN_CELL_B);
-    assert_eq!(g.periodic_actor_list(), [B1, B2, B3]);
+    assert_eq!(scanned(&g), [B1, B2, B3]);
     g.loaded_cells.clear();
     for i in 0..80 {
         g.world.set_level(FormId(0x3000 + i), LevelAt::plain(2));
     }
-    assert_eq!(g.periodic_actor_list(), [B2, B3]);
+    assert_eq!(scanned(&g), [B2, B3]);
     g.script_cache_enabled = Some(false);
-    assert_eq!(g.periodic_actor_list(), [B2, B3]);
+    assert_eq!(scanned(&g), [B2, B3]);
 }
 
 #[test]
@@ -1071,9 +1084,9 @@ fn periodic_sources_track_materialized_cells_and_replaced_tables() {
     g.extra.refresh_index();
     fn contains(g: &mut Game) -> bool {
         let live = g.package_actors();
-        let current = g.periodic_actor_list();
+        let current = scanned(g);
         assert_eq!(current, live.into_iter().collect::<Vec<_>>());
-        assert_eq!(g.periodic_actor_list(), current);
+        assert_eq!(scanned(g), current);
         current.contains(&B1)
     }
     assert!(!contains(&mut g));

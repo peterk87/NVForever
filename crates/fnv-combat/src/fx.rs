@@ -7,6 +7,7 @@
 //!
 //! Kept apart from [`crate::data::CombatForms`]: the rules do not need any of it.
 
+use fnv_sim::form::FormMap;
 use std::collections::HashMap;
 
 use fnv_esm::{LoadOrder, Record, Schema};
@@ -245,22 +246,22 @@ pub const IMPACT_MATERIALS: [&str; 12] =
 /// The effect forms of a load order.
 #[derive(Debug, Default)]
 pub struct FxForms {
-    pub sounds: HashMap<FormId, Sound>,
-    pub weapons: HashMap<FormId, WeaponFx>,
-    pub projectiles: HashMap<FormId, ProjectileFx>,
-    pub explosions: HashMap<FormId, ExplosionFx>,
+    pub sounds: FormMap<Sound>,
+    pub weapons: FormMap<WeaponFx>,
+    pub projectiles: FormMap<ProjectileFx>,
+    pub explosions: FormMap<ExplosionFx>,
     /// By node index (`DATA`).
     pub addons: HashMap<i32, AddonNode>,
-    pub impacts: HashMap<FormId, Impact>,
+    pub impacts: FormMap<Impact>,
     /// TXST.
-    pub texture_sets: HashMap<FormId, TextureSet>,
+    pub texture_sets: FormMap<TextureSet>,
     /// IPDS: the IPCT of each of [`IMPACT_MATERIALS`].
-    pub impact_sets: HashMap<FormId, [Option<FormId>; 12]>,
+    pub impact_sets: FormMap<[Option<FormId>; 12]>,
     /// NPC_ and CREA `NAM4` Impact Material Type, an index into [`IMPACT_MATERIALS`]
     /// (the enumeration lists the same twelve in the same order) [documented: xEdit].
-    pub actor_impact: HashMap<FormId, usize>,
+    pub actor_impact: FormMap<usize>,
     /// CREA CNAM: each creature's attack impact data set ([`FxForms::creature_impact_set`]).
-    pub creature_impacts: HashMap<FormId, FormId>,
+    pub creature_impacts: FormMap<FormId>,
 }
 
 const SIGS: &[&[u8; 4]] = &[b"SOUN", b"WEAP", b"PROJ", b"EXPL", b"ADDN", b"IPCT", b"IPDS", b"TXST"];
@@ -398,7 +399,7 @@ impl FxForms {
 
 /// `NAM4` of every NPC_ and CREA, read from the raw subrecord (a `u32` enumeration,
 /// [documented: xEdit]); values outside the twelve are left out.
-fn actor_impact_materials(lo: &LoadOrder) -> HashMap<FormId, usize> {
+fn actor_impact_materials(lo: &LoadOrder) -> FormMap<usize> {
     let actors: Vec<(FormId, &Record)> = lo
         .index
         .iter()
@@ -420,7 +421,7 @@ fn actor_impact_materials(lo: &LoadOrder) -> HashMap<FormId, usize> {
 }
 
 /// CREA `CNAM` (Impact Dataset) of every creature that names one, read raw as `NAM4` is.
-fn creature_impact_sets(lo: &LoadOrder) -> HashMap<FormId, FormId> {
+fn creature_impact_sets(lo: &LoadOrder) -> FormMap<FormId> {
     let creatures: Vec<(FormId, usize, &Record)> = lo
         .index
         .iter()

@@ -54,7 +54,7 @@ use fnv_game::game::menus;
 use fnv_game::trace::EventKind;
 use fnv_sim::FormId;
 use nvf_assets::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 #[derive(Resource, Default)]
 pub struct ScriptHud {

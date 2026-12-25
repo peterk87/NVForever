@@ -246,7 +246,7 @@ pub(super) fn leave_out(
 mod tests {
     use super::super::*;
     use super::*;
-    use std::collections::HashSet;
+    use bevy::platform::collections::HashSet;
 
     /// Numbers that repeat from run to run.
     struct Dice(u64);

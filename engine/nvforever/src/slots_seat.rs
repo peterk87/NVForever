@@ -32,7 +32,7 @@ use nvf_assets::anim_play::Clip;
 use nvf_assets::model::ModelCtx;
 use nvf_play::slots::seat::SeatPhase;
 use nvf_play::slots::{SlotsScreen, SlotsSeat, SlotsSpin, SpinPhase};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// [observed: IDLE `NVSlotMachineInsertCoin` MODL].

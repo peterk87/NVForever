@@ -20,7 +20,7 @@ use crate::sim::SimState;
 use bevy::prelude::*;
 use fnv_collide::anim::{sequence_end, AnimSequence, DoorMotion};
 use fnv_sim::FormId;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The timing of a door model's two sequences.
 #[derive(Debug, Clone, PartialEq)]

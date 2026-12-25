@@ -39,9 +39,9 @@ use crate::phys::cells::Space;
 use crate::phys::PhysState;
 use crate::sim::SimState;
 use crate::{space, PlaySet, PlayState, PlayWorld, Travel};
+use bevy::ecs::nvf_share::share_chunks_mut;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
-use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use fnv_phys::{CharacterInput, CharacterStep, Owner, Stroke};
 use fnv_sim::FormId;
@@ -2531,7 +2531,7 @@ const NPC_LOD_HALF_RATE_DIST: f32 = 1600.0;
 const NPC_LOD_THIRD_RATE_DIST: f32 = 3000.0;
 
 #[inline]
-fn npc_lod_skips_tick(lod: &std::collections::HashMap<u32, crate::phys::NpcPlanLod>, id: u32) -> bool {
+fn npc_lod_skips_tick(lod: &bevy::platform::collections::HashMap<u32, crate::phys::NpcPlanLod>, id: u32) -> bool {
     lod.get(&id).is_some_and(|l| l.step + 1 < l.span)
 }
 
@@ -2571,7 +2571,7 @@ fn npc_plan_stride(
 /// is skipped (still inside the previously planned window), or `Some(span)` when `id`
 /// should plan ahead by `span * dt` on this tick.
 fn advance_npc_plan_lod(
-    lod: &mut std::collections::HashMap<u32, crate::phys::NpcPlanLod>,
+    lod: &mut bevy::platform::collections::HashMap<u32, crate::phys::NpcPlanLod>,
     id: u32,
     desired: u8,
 ) -> Option<u8> {
@@ -2607,8 +2607,8 @@ fn move_npcs(
     world: &mut fnv_phys::PhysWorld,
     npcs: &mut std::collections::BTreeMap<u32, crate::phys::NpcBody>,
     player_feet: Option<[f32; 3]>,
-    npc_combat_or_team: &std::collections::HashSet<u32>,
-    npc_plan_lod: &mut std::collections::HashMap<u32, crate::phys::NpcPlanLod>,
+    npc_combat_or_team: &bevy::platform::collections::HashSet<u32>,
+    npc_plan_lod: &mut bevy::platform::collections::HashMap<u32, crate::phys::NpcPlanLod>,
     walking: Vec<[f32; 2]>,
     mut falls: Option<&mut crate::falls::Falls>,
     fell: &mut MessageWriter<crate::falls::Fell>,
@@ -2649,7 +2649,7 @@ fn move_npcs(
     let plans: Vec<_> = if here {
         moving.iter_mut().map(|(_, b, v, step_dt)| plan(b, *v, *step_dt)).collect()
     } else {
-        moving.par_chunk_map_mut(ComputeTaskPool::get(), MOVE_CHUNK, |_, chunk| chunk.iter_mut().map(|(_, b, v, step_dt)| plan(b, *v, *step_dt)).collect::<Vec<_>>()).into_iter().flatten().collect()
+        share_chunks_mut(&mut moving, MOVE_CHUNK, |chunk| chunk.iter_mut().map(|(_, b, v, step_dt)| plan(b, *v, *step_dt)).collect::<Vec<_>>()).into_iter().flatten().collect()
     };
     let wall = start.elapsed();
     let sum = |own: bool| plans.iter().filter(|p| p.4 || !own).map(|p| p.3).sum::<u64>();
@@ -2680,9 +2680,9 @@ fn move_npcs(
 fn step_npcs_alone(
     world: &mut fnv_phys::PhysWorld,
     npcs: &mut std::collections::BTreeMap<u32, crate::phys::NpcBody>,
-    actor_block_radii: &std::collections::HashMap<u32, f32>,
-    npc_combat_or_team: &std::collections::HashSet<u32>,
-    npc_plan_lod: &mut std::collections::HashMap<u32, crate::phys::NpcPlanLod>,
+    actor_block_radii: &crate::phys::BlockRadii,
+    npc_combat_or_team: &bevy::platform::collections::HashSet<u32>,
+    npc_plan_lod: &mut bevy::platform::collections::HashMap<u32, crate::phys::NpcPlanLod>,
     player: Option<([f32; 3], f32, f32)>,
     blocks: Option<&mut crate::blocking::ActorBlocks>,
     falls: Option<&mut crate::falls::Falls>,
@@ -2990,7 +2990,7 @@ mod tests {
             }
         }
 
-        ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
         // Planned here, and handed out: both as one after the other.
         for (n, here) in [(0, true), (1, true), (2, true), (6, true), (1, false), (2, false), (6, false)] {
             few_moves::FORCED.set(Some(here));
@@ -3997,7 +3997,7 @@ mod tests {
         assert_eq!(npc_plan_stride(&far, player, false, false), 1);
 
         // Staggering 6 far NPCs over 9 ticks runs each 1/3 of ticks and evenly spreads load.
-        let mut lod = std::collections::HashMap::new();
+        let mut lod = bevy::platform::collections::HashMap::new();
         let mut per_tick = [0usize; 9];
         let mut per_npc_dt = [0usize; 6];
         for tick in 0..9 {

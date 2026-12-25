@@ -41,8 +41,8 @@
 use crate::actor::ActorParts;
 use crate::model::ModelCache;
 use crate::texture::TextureCache;
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -241,7 +241,7 @@ impl<K: Hash + Eq + Clone> Unused<K> {
         // The unique keys in idle are a subset of since. Equal sizes imply
         // the sets are identical, even if this sweep inserted some new keys.
         if idle.len() != self.since.len() {
-            let current: std::collections::HashSet<_> = idle.into_iter().collect();
+            let current: bevy::platform::collections::HashSet<_> = idle.into_iter().collect();
             self.since.retain(|key, _| current.contains(key));
         }
         Vec::new()
@@ -402,7 +402,7 @@ fn counts_shared_handles_across_the_small_table_boundary() {
 /// (emittance, see-through actors, swapped textures). Made again on the next ask, from
 /// the cached original, without reading a file; dropping them lets the textures they
 /// hold go with their models (issue #904). The number dropped.
-pub fn retain_held<K, A: Asset>(map: &mut HashMap<K, Handle<A>>, own: usize) -> usize {
+pub fn retain_held<K, A: Asset>(map: &mut bevy::platform::collections::HashMap<K, Handle<A>>, own: usize) -> usize {
     let before = map.len();
     map.retain(|_, h| held_beyond(h, own));
     before - map.len()
@@ -563,7 +563,7 @@ impl GpuLedger {
         // Count by Bevy-issued ID only. The table never chooses an eviction order.
         let handles = handles.into_iter();
         let reserve = handles.size_hint().1.unwrap_or(images.len()).min(images.len());
-        let mut own = bevy::platform::collections::HashMap::with_capacity(reserve);
+        let mut own = HashMap::with_capacity(reserve);
         for h in handles {
             own.entry(h.id()).or_insert_with(|| (extra.get(&h.id()).copied().unwrap_or(0), h)).0 += 1;
         }
@@ -607,7 +607,7 @@ impl GpuLedger {
 pub struct CacheShare {
     pub entries: usize,
     pub idle: usize,
-    pub images: std::collections::HashSet<AssetId<Image>>,
+    pub images: bevy::platform::collections::HashSet<AssetId<Image>>,
 }
 
 impl CacheShare {
@@ -849,7 +849,7 @@ mod tests {
             parallax: Parallax::game(height.clone()),
             scripted_tint: None,
         });
-        let got: std::collections::HashSet<_> = material_images(&m).map(Handle::id).collect();
+        let got: bevy::platform::collections::HashSet<_> = material_images(&m).map(Handle::id).collect();
         for h in [&base, &orm, &set_n, &game_n, &mask, &height] {
             assert!(got.contains(&h.id()));
         }
@@ -1183,7 +1183,7 @@ mod tests {
         let mut meshes = Assets::<Mesh>::default();
         let (a, b) = (meshes.add(Mesh::from(Cuboid::default())), meshes.add(Mesh::from(Cuboid::default())));
         let drawn = a.clone();
-        let mut map = HashMap::from([(1, a), (2, b)]);
+        let mut map = bevy::platform::collections::HashMap::from([(1, a), (2, b)]);
         assert_eq!(retain_held(&mut map, 1), 1);
         assert!(map.contains_key(&1));
         drop(drawn);

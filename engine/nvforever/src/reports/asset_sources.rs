@@ -12,8 +12,8 @@
 //! its skeleton's folder. A file named only by other files (a NIF's texture, a script's
 //! path) has no entry.
 
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use bevy::platform::collections::hash_map::Entry;
+use bevy::platform::collections::HashMap;
 
 /// Model files by path (lower case, `meshes\…`), each with the plugin whose winning record
 /// names it.

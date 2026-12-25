@@ -8,7 +8,7 @@
 
 use bevy::prelude::*;
 use fnv_nif::anim::{BoolTrack, Sequence, TrackCursor, TrackData, TransformTrack, ValueTrack};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// A sequence's transform tracks by target node name, shareable between instances.
@@ -1484,6 +1484,8 @@ impl BlendPlayer {
     /// transforms are added to `out` by node entity, nothing is written.
     pub fn sample_into(&mut self, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>) -> usize {
         let n = self.sample(scratch);
+        // At once: a filtered iterator does not say how many it has.
+        out.reserve(scratch.len());
         out.extend(scratch.iter().filter_map(|(i, tr)| self.nodes.get(*i).map(|e| (*e, *tr))));
         n
     }

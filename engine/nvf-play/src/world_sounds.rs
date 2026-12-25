@@ -48,6 +48,7 @@
 //!
 //! A `world sounds summary` line at the end.
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::menu::model::Mode;
 use crate::menu::ActiveMenu;
 use crate::phys::PhysState;
@@ -59,7 +60,8 @@ use bevy::prelude::*;
 use fnv_esm::{LoadOrder, Record};
 use fnv_game::sound::SoundRequest;
 use fnv_sim::FormId;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 /// A change of velocity (game units per second, gravity's share taken off) that knocks.
 pub const KNOCK_LIGHT: f32 = 90.0;
@@ -165,22 +167,22 @@ pub fn knock_speed(before: [f32; 3], after: [f32; 3]) -> f32 {
 #[derive(Default)]
 pub struct SoundForms {
     /// Every item record: (pick up, drop), as the record names them.
-    pub items: HashMap<FormId, (Option<FormId>, Option<FormId>)>,
+    pub items: FormMap<(Option<FormId>, Option<FormId>)>,
     /// Per item record type: records, those naming a pick-up sound, a drop sound.
     pub counts: BTreeMap<String, [u32; 3]>,
     /// Containers: (open, close).
-    pub containers: HashMap<FormId, (Option<FormId>, Option<FormId>)>,
+    pub containers: FormMap<(Option<FormId>, Option<FormId>)>,
     /// Activators without a radio station: their activation sound.
-    pub activators: HashMap<FormId, FormId>,
+    pub activators: FormMap<FormId>,
     /// The own sounds of the bases in [`OWN_SOUNDS`]: the sound and the kind (its index
     /// there).
-    pub object_sounds: HashMap<FormId, (FormId, usize)>,
+    pub object_sounds: FormMap<(FormId, usize)>,
     /// … how many records of each kind name one.
     pub object_sound_counts: [u32; OWN_SOUNDS.len()],
     /// Doors' open sounds (SNAM), for load doors.
-    pub door_open: HashMap<FormId, FormId>,
+    pub door_open: FormMap<FormId>,
     /// Water types' sounds (WATR `SNAM` Sound [documented: xEdit]).
-    pub waters: HashMap<FormId, FormId>,
+    pub waters: FormMap<FormId>,
 }
 
 /// The records whose placed references sound a sound of their own, the subrecord naming
@@ -1133,11 +1135,11 @@ fn report(mut exit: MessageReader<AppExit>, ws: Option<Res<WorldSounds>>) {
 /// playback and reset cleanly on a new session or load.
 #[derive(Default)]
 struct ScriptSoundSync {
-    seen_sources: HashMap<FormId, String>,
+    seen_sources: FormMap<String>,
     seen_traits: HashMap<(FormId, i64), u64>,
-    seen_clones: HashMap<FormId, FormId>,
-    originals: HashMap<FormId, fnv_combat::fx::Sound>,
-    active_clones: HashSet<FormId>,
+    seen_clones: FormMap<FormId>,
+    originals: FormMap<fnv_combat::fx::Sound>,
+    active_clones: FormSet,
     /// The game's trait instance, sound revision and clone revision when last looked at:
     /// while they stand still nothing is walked (#9315).
     seen_revision: Option<(u64, u64, u64)>,
@@ -1183,7 +1185,7 @@ fn apply_sound_overrides(game: &fnv_game::Game, id: FormId, sound: &mut fnv_comb
 
 /// Sync `SetSoundSourceFile`, `SetSoundTraitNumeric`, and `TempCloneForm` SOUN aliases
 /// from `game` into `sounds`. Returns `true` when any entry changed.
-fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_combat::fx::Sound>, state: &mut ScriptSoundSync) -> bool {
+fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut FormMap<fnv_combat::fx::Sound>, state: &mut ScriptSoundSync) -> bool {
     let family = fnv_game::nvse_traits::SOUND_TRAIT_FAMILY;
     // Nothing a sound reads moved since the last look: no walk at all (#9315). Every
     // write of a sound's source or trait and every change of the clone list moves one of
@@ -1236,7 +1238,7 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
     }
 
     // Collect authored SOUN IDs that currently have a direct source or numeric trait override.
-    let mut overridden_authored: HashSet<FormId> = HashSet::new();
+    let mut overridden_authored: FormSet = Default::default();
     for &id in game.traits.sources.keys() {
         if !game.clones().contains_key(&id) && (state.originals.contains_key(&id) || sounds.contains_key(&id)) {
             overridden_authored.insert(id);
@@ -1275,7 +1277,7 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
 
     // Materialize/update every TempCloneForm SOUN alias from its authored origin's base Sound,
     // clearing `edid` so EDID-based lookups never accidentally pick a clone over the original.
-    let mut next_clones: HashMap<FormId, FormId> = HashMap::new();
+    let mut next_clones: FormMap<FormId> = Default::default();
     clone_walk();
     for (&clone_id, &parent) in game.clones() {
         let origin = game.unclone(clone_id);
@@ -1329,9 +1331,9 @@ fn script_sound_files(script: Option<Res<crate::script::ScriptState>>, sfx: Opti
 #[derive(Default)]
 struct WeaponFxSync {
     stamp: Option<(u64, u64)>,
-    originals: HashMap<FormId, fnv_combat::fx::WeaponFx>,
-    inserted: HashSet<FormId>,
-    active_clones: HashSet<FormId>,
+    originals: FormMap<fnv_combat::fx::WeaponFx>,
+    inserted: FormSet,
+    active_clones: FormSet,
 }
 
 /// Session state kept for syncing `Game::weapon_sound_changes` (slots `12..=13`, `YNAM`
@@ -1339,9 +1341,9 @@ struct WeaponFxSync {
 #[derive(Default)]
 struct WeaponItemSoundSync {
     stamp: Option<(u64, u64)>,
-    originals: HashMap<FormId, (Option<FormId>, Option<FormId>)>,
-    inserted: HashSet<FormId>,
-    active_clones: HashSet<FormId>,
+    originals: FormMap<(Option<FormId>, Option<FormId>)>,
+    inserted: FormSet,
+    active_clones: FormSet,
 }
 
 /// Shared resource holding weapon-sound sync state across both frame sync points
@@ -1384,7 +1386,7 @@ fn apply_weapon_item_change(pair: &mut (Option<FormId>, Option<FormId>), change:
 /// aliases from `game` into `weapons`. Returns `true` when the sync ran (stamp changed).
 fn sync_script_weapon_fx(
     game: &fnv_game::Game,
-    weapons: &mut HashMap<FormId, fnv_combat::fx::WeaponFx>,
+    weapons: &mut FormMap<fnv_combat::fx::WeaponFx>,
     state: &mut WeaponFxSync,
 ) -> bool {
     // The clone list's revision, not a digest of it: adding, removing or reassigning a
@@ -1404,7 +1406,7 @@ fn sync_script_weapon_fx(
     }
 
     let changes = game.weapon_sound_changes();
-    let mut overridden_authored: HashSet<FormId> = HashSet::new();
+    let mut overridden_authored: FormSet = Default::default();
     for (&id, change) in &changes {
         if !game.clones().contains_key(&id) && change.slots[..12].iter().any(Option::is_some) {
             overridden_authored.insert(id);
@@ -1458,7 +1460,7 @@ fn sync_script_weapon_fx(
 /// and `TempCloneForm` `WEAP` aliases from `game` into `items`. Returns `true` when synced.
 fn sync_script_weapon_items(
     game: &fnv_game::Game,
-    items: &mut HashMap<FormId, (Option<FormId>, Option<FormId>)>,
+    items: &mut FormMap<(Option<FormId>, Option<FormId>)>,
     state: &mut WeaponItemSoundSync,
 ) -> bool {
     // The clone list's revision, not a digest of it: adding, removing or reassigning a
@@ -1476,7 +1478,7 @@ fn sync_script_weapon_items(
     }
 
     let changes = game.weapon_sound_changes();
-    let mut overridden_authored: HashSet<FormId> = HashSet::new();
+    let mut overridden_authored: FormSet = Default::default();
     for (&id, change) in &changes {
         if !game.clones().contains_key(&id) && (change.slots[12].is_some() || change.slots[13].is_some()) {
             overridden_authored.insert(id);
@@ -1870,7 +1872,7 @@ mod tests {
         let orig = FormId(0x0000_0D60);
         let non_sound = FormId(0x0000_0D61);
 
-        let mut sounds: HashMap<FormId, Sound> = HashMap::from([(
+        let mut sounds: FormMap<Sound> = FormMap::from_iter([(
             orig,
             Sound {
                 edid: Some("OwnedMenuFocus".into()),
@@ -1988,7 +1990,7 @@ mod tests {
         let orig = FormId(0x0000_0D60);
         let non_sound = FormId(0x0000_0D61);
 
-        let mut sounds: HashMap<FormId, Sound> = HashMap::from([(
+        let mut sounds: FormMap<Sound> = FormMap::from_iter([(
             orig,
             Sound {
                 edid: Some("OwnedMenuFocus".into()),
@@ -2577,7 +2579,7 @@ mod tests {
     }
 
     /// A map's entries in order, by their Debug form (the sound types have no `PartialEq`).
-    fn sorted<V: std::fmt::Debug>(m: &HashMap<FormId, V>) -> Vec<String> {
+    fn sorted<V: std::fmt::Debug>(m: &FormMap<V>) -> Vec<String> {
         let mut v: Vec<String> = m.iter().map(|(k, v)| format!("{k:?} {v:?}")).collect();
         v.sort();
         v
@@ -2598,7 +2600,7 @@ mod tests {
         let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         let orig = FormId(0x0000_0D60);
         let non_sound = FormId(0x0000_0D61);
-        let base: HashMap<FormId, Sound> = HashMap::from([(orig, Sound { edid: Some("OwnedMenuFocus".into()), file: Some("fx\\ui\\owned_focus.wav".into()), min_distance: 100.0, ..Sound::default() })]);
+        let base: FormMap<Sound> = [(orig, Sound { edid: Some("OwnedMenuFocus".into()), file: Some("fx\\ui\\owned_focus.wav".into()), min_distance: 100.0, ..Sound::default() })].into_iter().collect();
         let mut sounds = base.clone();
         let mut sync = ScriptSoundSync::default();
         let call = |g: &mut fnv_game::Game, f: &str, args: &[XVal]| fnv_game::nvse::call(g, &Default::default(), f, None, args).unwrap().unwrap();
@@ -2639,8 +2641,8 @@ mod tests {
         let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         let weap = FormId(0x0000_0E50);
         let non_weap = FormId(0x0000_0E51);
-        let base_fx: HashMap<FormId, WeaponFx> = HashMap::from([(weap, WeaponFx { shoot_3d: Some(FormId(0x0E00)), idle: Some(FormId(0x0E06)), ..WeaponFx::default() })]);
-        let base_items: HashMap<FormId, (Option<FormId>, Option<FormId>)> = HashMap::from([(weap, (Some(FormId(0x0E0C)), Some(FormId(0x0E0D))))]);
+        let base_fx: FormMap<WeaponFx> = [(weap, WeaponFx { shoot_3d: Some(FormId(0x0E00)), idle: Some(FormId(0x0E06)), ..WeaponFx::default() })].into_iter().collect();
+        let base_items: FormMap<(Option<FormId>, Option<FormId>)> = [(weap, (Some(FormId(0x0E0C)), Some(FormId(0x0E0D))))].into_iter().collect();
         let (mut fx, mut items) = (base_fx.clone(), base_items.clone());
         let mut sync = WeaponSoundSync::default();
         for step in 0..4 {
@@ -2685,8 +2687,8 @@ mod tests {
         for _ in 0..5000 {
             fnv_game::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap();
         }
-        let mut sounds: HashMap<FormId, Sound> = HashMap::from([(orig, Sound { file: Some("fx\\a.wav".into()), ..Sound::default() })]);
-        let (mut fx, mut items) = (HashMap::new(), HashMap::new());
+        let mut sounds: FormMap<Sound> = [(orig, Sound { file: Some("fx\\a.wav".into()), ..Sound::default() })].into_iter().collect();
+        let (mut fx, mut items) = (FormMap::default(), FormMap::default());
         let (mut s, mut w) = (ScriptSoundSync::default(), WeaponSoundSync::default());
         let frame = |sounds: &mut _, fx: &mut _, items: &mut _, s: &mut _, w: &mut WeaponSoundSync| {
             sync_script_sounds(&game, sounds, s);

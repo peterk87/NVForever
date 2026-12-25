@@ -60,7 +60,7 @@ use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::PrimaryWindow;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The em the glow is measured in, in interface units: the HUD font's (font 7's) sharp em,
 /// so a line of the HUD has the glow of the HUD's words [design].
