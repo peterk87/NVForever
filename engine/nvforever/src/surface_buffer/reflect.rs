@@ -3006,7 +3006,7 @@ mod tests {
     /// is written every frame or only on a change; an unchanged one is not written again.
     #[test]
     fn the_views_cube_follows_the_cameras_at_once() {
-        use crate::environment_light::test_light::{put, set_intensity, take_off};
+        use crate::environment_light::light_test::{put, set_intensity, take_off};
         use crate::extract_on_change::test_worlds::{app, render_entity, render_world, written};
         let mut seen = [Vec::new(), Vec::new()];
         for (on_change, seen) in [false, true].into_iter().zip(&mut seen) {
