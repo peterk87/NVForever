@@ -2,7 +2,6 @@
 //! odds and ends (docs/handoff/xnvse-remaining.md, the "other" group) [documented: their
 //! pages].
 
-use crate::traits::*;
 use fnv_game::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
