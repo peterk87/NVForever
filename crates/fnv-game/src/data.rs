@@ -3421,7 +3421,7 @@ impl GameData {
     /// inside a quest; docs/spec-notes/dialogue.md §4].
     pub fn lines_by_priority(&self, topic: FormId) -> Vec<FormId> {
         let mut lines: Vec<FormId> = self.topics.get(&topic).cloned().unwrap_or_default();
-        lines.sort_by_key(|i| std::cmp::Reverse(self.line_priority(*i)));
+        lines.sort_by_cached_key(|i| std::cmp::Reverse(self.line_priority(*i)));
         lines
     }
 
@@ -3430,11 +3430,12 @@ impl GameData {
     /// [observed: Red Lucy's choice VMS38VMS38RedLucyTopic047 has no line of its own and
     /// shares the answer of the topic with the same prompt (VMS38VMS38RedLucyTopic004); of the 257
     /// player lines whose choices all lack lines of their own, 250 get a choice with
-    /// lines this way, dialogue.md §1.2], sorted as [`GameData::lines_by_priority`].
+    /// lines this way, dialogue.md §1.2], sorted as [`GameData::lines_by_priority`]. A
+    /// running game asks [`crate::game::Game::lines_tried`], which keeps the answer.
     pub fn lines_tried(&self, topic: FormId) -> Vec<FormId> {
         let Some(merged) = self.shared_lines.get(&topic) else { return self.lines_by_priority(topic) };
         let mut lines = merged.clone();
-        lines.sort_by_key(|i| std::cmp::Reverse(self.line_priority(*i)));
+        lines.sort_by_cached_key(|i| std::cmp::Reverse(self.line_priority(*i)));
         lines
     }
 

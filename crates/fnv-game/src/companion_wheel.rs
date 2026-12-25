@@ -353,9 +353,8 @@ impl Game<'_> {
     /// Whether `companion` has a line of the topic named `topic` it can say to the player
     /// now (no random pick).
     fn can_say_topic(&mut self, companion: FormId, topic: &str) -> bool {
-        let data = self.data;
-        let Some(t) = data.by_edid(topic) else { return false };
-        data.lines_tried(t).iter().any(|&i| self.can_say(companion, Some(FormId::PLAYER_REF), i))
+        let Some(t) = self.data.by_edid(topic) else { return false };
+        self.lines_tried(t).iter().any(|&i| self.can_say(companion, Some(FormId::PLAYER_REF), i))
     }
 
     /// The wheel's buttons for `companion`, in the file's order.

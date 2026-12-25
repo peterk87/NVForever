@@ -2925,6 +2925,7 @@ pub struct Game<'a> {
     pub(crate) repair_entry_events: std::sync::Mutex<Vec<(FormId, FormId)>>,
     /// Scripts' edits to topics and lines for the session (`crate::dialogue_edits`).
     pub dialogue_edits: crate::dialogue_edits::DialogueEdits,
+    pub(crate) tried: crate::dialogue::Tried,
     /// The 1111 NVSE plugin's condition lists, weapon stat vectors and damage event
     /// (`crate::nvse_one111`).
     pub one111: crate::nvse_one111::One111State,
@@ -5008,6 +5009,7 @@ impl<'a> Game<'a> {
             other: Default::default(),
             repair_entry_events: Default::default(),
             dialogue_edits: Default::default(),
+            tried: Default::default(),
             one111: Default::default(),
             ini: Default::default(),
             pp,
@@ -5360,6 +5362,11 @@ impl<'a> Game<'a> {
             softlock_seen: Default::default(),
         };
         game.other.drivables = crate::drivables::DrivablesState::load(data);
+        // Sorted here, under the loading screen, not when the player first looks at a
+        // creature ([`Game::lines_tried`]).
+        if let Some(greeting) = data.greeting {
+            game.lines_tried(greeting);
+        }
         game
     }
 
