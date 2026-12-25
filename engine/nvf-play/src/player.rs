@@ -4360,10 +4360,10 @@ mod tests {
         let mut lod = bevy::platform::collections::HashMap::new();
         let mut per_tick = [0usize; 9];
         let mut per_npc_dt = [0usize; 6];
-        for tick in 0..9 {
+        for ran in &mut per_tick {
             for idx in 0..6u32 {
                 if let Some(span) = advance_npc_plan_lod(&mut lod, 100 + idx, 3) {
-                    per_tick[tick] += 1;
+                    *ran += 1;
                     per_npc_dt[idx as usize] += usize::from(span);
                 }
             }

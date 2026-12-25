@@ -111,7 +111,7 @@ fn scene(mut commands: Commands, mut images: ResMut<Assets<Image>>, mut meshes: 
         }
     }
     commands.spawn((Out, PointLight { intensity: 900_000.0, range: 9.0, ..default() }, Transform::from_xyz(-31.0, 5.0, -60.0)));
-    commands.spawn((RectLight { color: Color::srgb(1.0, 0.9, 0.7), intensity: 50_000.0, range: 15.0, width: 4.0, height: 2.0, ..default() }, Transform::from_xyz(0.0, 9.0, -20.0).looking_at(Vec3::new(0.0, 0.0, -20.0), Vec3::X)));
+    commands.spawn((RectLight { color: Color::srgb(1.0, 0.9, 0.7), intensity: 50_000.0, range: 15.0, width: 4.0, height: 2.0 }, Transform::from_xyz(0.0, 9.0, -20.0).looking_at(Vec3::new(0.0, 0.0, -20.0), Vec3::X)));
     let spots: Vec<u8> = (0..16 * 16).flat_map(|i| [250, (i * 5 % 256) as u8, 30, if (i / 3) % 2 == 0 { 255 } else { 90 }]).collect();
     let spots = images.add(Image::new(Extent3d { width: 16, height: 16, depth_or_array_layers: 1 }, TextureDimension::D2, spots, TextureFormat::Rgba8UnormSrgb, default()));
     for i in 0..5 {
