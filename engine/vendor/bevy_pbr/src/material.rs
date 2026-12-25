@@ -16,10 +16,9 @@ use bevy_ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy_ecs::system::SystemParam;
 use bevy_ecs::{
     prelude::*,
-    schedule::ScheduleConfigs,
     system::{
         lifetimeless::{SRes, SResMut},
-        ScheduleSystem, SystemParamItem, SystemState,
+        SystemParamItem, SystemState,
     },
 };
 use bevy_image::Image;
@@ -51,6 +50,7 @@ use bevy_render::storage::GpuShaderBuffer;
 use bevy_render::sync_world::MainEntityHashSet;
 use bevy_render::texture::GpuImage;
 use bevy_render::view::RenderVisibleEntities;
+use bevy_render::nvf_quiet::NvfKindExtraction;
 use bevy_render::GpuResourceAppExt;
 use bevy_render::RenderStartup;
 use bevy_render::{
@@ -77,6 +77,10 @@ use tracing::error;
 // NVForever material values (the file says what for).
 #[path = "nvf_material_values.rs"]
 mod nvf_material_values;
+// NVForever, kinds nobody touched (the file says what for).
+#[path = "nvf_quiet_kinds.rs"]
+mod nvf_quiet_kinds;
+use nvf_quiet_kinds::KindChanges;
 use nvf_material_values::{
     nvf_draw_changed_blends_last, nvf_extract_material_values, nvf_material_changes_waiting,
     nvf_render_phase_type, NvfChangedBlends,
@@ -565,14 +569,6 @@ where
     M::Data: PartialEq + Eq + Hash + Clone,
 {
     fn build(&self, app: &mut App) {
-        // NVForever gated materials: with a gate, every system below waits for it.
-        let open = |configs: ScheduleConfigs<ScheduleSystem>| match &self.gate {
-            Some(gate) => {
-                let gate = gate.clone();
-                configs.run_if(move || gate.is_open())
-            }
-            None => configs,
-        };
         let render_assets = match &self.gate {
             Some(gate) => ErasedRenderAssetPlugin::<MeshMaterial3d<M>>::gated(gate.flag()),
             None => ErasedRenderAssetPlugin::<MeshMaterial3d<M>>::default(),
@@ -582,24 +578,28 @@ where
             .init_resource::<EntitiesNeedingSpecialization<M>>()
             // NVForever material values.
             .init_resource::<NvfMaterialChanges<M>>()
-            .add_plugins((render_assets,))
+            .add_plugins((render_assets,));
+        // NVForever, kinds nobody touched: every system below waits until there is something
+        // for it. NVForever gated materials: with a gate, for the gate too.
+        let left = app.world().resource::<NvfMaterialChanges<M>>().left.clone();
+        let conditions = nvf_quiet_kinds::conditions::<M>(app.world_mut(), self.gate.clone(), left);
+        let kind = KindChanges(TypeId::of::<M>());
+        app.configure_sets(PostUpdate, kind.clone().run_if(conditions.changes))
             .add_systems(
                 PostUpdate,
-                open(
-                    (
-                        mark_meshes_as_changed_if_their_materials_changed::<M>
-                            .in_set(NvfMaterialChangesSystems)
-                            .after(AssetEventSystems)
-                            .ambiguous_with_all(),
-                        // NVForever material values: after the system that tells which
-                        // changes it need not look at.
-                        check_entities_needing_specialization::<M>
-                            .after(AssetEventSystems)
-                            .after(mark_meshes_as_changed_if_their_materials_changed::<M>),
-                    )
-                        .after(mark_3d_meshes_as_changed_if_their_assets_changed)
-                        .into_configs(),
-                ),
+                (
+                    mark_meshes_as_changed_if_their_materials_changed::<M>
+                        .in_set(NvfMaterialChangesSystems)
+                        .after(AssetEventSystems)
+                        .ambiguous_with_all(),
+                    // NVForever material values: after the system that tells which
+                    // changes it need not look at.
+                    check_entities_needing_specialization::<M>
+                        .after(AssetEventSystems)
+                        .after(mark_meshes_as_changed_if_their_materials_changed::<M>),
+                )
+                    .after(mark_3d_meshes_as_changed_if_their_assets_changed)
+                    .in_set(kind),
             );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -640,29 +640,35 @@ where
                         );
                 }
             }
-            render_app.add_systems(
-                ExtractSchedule,
-                open(
+            // The type that the plugin of the render assets above is for.
+            let kind = NvfKindExtraction(TypeId::of::<MeshMaterial3d<M>>());
+            render_app
+                .configure_sets(ExtractSchedule, kind.clone().run_if(conditions.extraction))
+                .add_systems(
+                    ExtractSchedule,
                     (
-                        extract_mesh_materials::<M>.in_set(MaterialExtractionSystems),
-                        early_sweep_material_instances::<M>
-                            .after(MaterialExtractionSystems)
-                            .before(late_sweep_material_instances),
-                        extract_entities_needs_specialization::<M>
-                            .in_set(DirtySpecializationSystems::CheckForChanges),
-                        extract_entities_that_need_specializations_removed::<M>
-                            .in_set(DirtySpecializationSystems::CheckForRemovals),
-                        // NVForever material values: before the materials are extracted
-                        // (it says which need not be), after the images are (it reads which
-                        // ones changed).
-                        nvf_extract_material_values::<M>
-                            .run_if(nvf_material_changes_waiting::<M>)
-                            .after(bevy_render::render_asset::AssetExtractionSystems)
-                            .before(bevy_render::erased_render_asset::AssetExtractionSystems),
-                    )
-                        .into_configs(),
-                ),
-            );
+                        extract_mesh_materials::<M>
+                            .in_set(MaterialExtractionSystems)
+                            .run_if(conditions.shown),
+                        (
+                            early_sweep_material_instances::<M>
+                                .after(MaterialExtractionSystems)
+                                .before(late_sweep_material_instances),
+                            extract_entities_needs_specialization::<M>
+                                .in_set(DirtySpecializationSystems::CheckForChanges),
+                            extract_entities_that_need_specializations_removed::<M>
+                                .in_set(DirtySpecializationSystems::CheckForRemovals),
+                            // NVForever material values: before the materials are extracted
+                            // (it says which need not be), after the images are (it reads
+                            // which ones changed).
+                            nvf_extract_material_values::<M>
+                                .run_if(nvf_material_changes_waiting::<M>)
+                                .after(bevy_render::render_asset::AssetExtractionSystems)
+                                .before(bevy_render::erased_render_asset::AssetExtractionSystems),
+                        )
+                            .in_set(kind),
+                    ),
+                );
         }
     }
 }
@@ -1016,6 +1022,7 @@ fn mark_meshes_as_changed_if_their_materials_changed<M>(
             index.upsert(entity, mat.id());
             mesh.set_changed();
         }
+        changes.left.set(changes.any());
         return;
     }
 
@@ -1054,6 +1061,8 @@ fn mark_meshes_as_changed_if_their_materials_changed<M>(
     for entity in stale {
         index.remove(entity);
     }
+    // NVForever, kinds nobody touched. The next system adds its own.
+    changes.left.set(changes.any());
 }
 
 /// Fills the [`RenderMaterialInstances`] resources from the meshes in the
@@ -1292,11 +1301,14 @@ impl<M: Material> MaterialSpecIndex<M> {
         }
     }
 
-    fn remove(&mut self, entity: Entity) {
-        if let Some((old_mesh, old_mat)) = self.entity_assets.remove(&entity) {
-            self.remove_from_mesh(old_mesh, entity);
-            self.remove_from_mat(old_mat, entity);
-        }
+    /// Whether the entity was one of them.
+    fn remove(&mut self, entity: Entity) -> bool {
+        let Some((old_mesh, old_mat)) = self.entity_assets.remove(&entity) else {
+            return false;
+        };
+        self.remove_from_mesh(old_mesh, entity);
+        self.remove_from_mat(old_mat, entity);
+        true
     }
 }
 
@@ -1343,6 +1355,7 @@ pub fn check_entities_needing_specialization<M>(
             seen.insert(entity);
             entities_needing_specialization.changed.push(entity);
         }
+        note_left(values.as_deref(), &entities_needing_specialization);
         return;
     }
 
@@ -1353,8 +1366,11 @@ pub fn check_entities_needing_specialization<M>(
         .read()
         .chain(removed_mesh_material_3d_components.read())
     {
-        index.remove(entity);
-        entities_needing_specialization.removed.push(entity);
+        // NVForever, kinds nobody touched: a mesh of another kind is that kind's matter, and
+        // this one may hear of it a frame late, when the entity has got a mesh again.
+        if index.remove(entity) {
+            entities_needing_specialization.removed.push(entity);
+        }
     }
 
     // Component-level changes use pure `Changed<...>` so Bevy's archetype-table change
@@ -1407,6 +1423,18 @@ pub fn check_entities_needing_specialization<M>(
     }
     for entity in stale {
         index.remove(entity);
+    }
+    note_left(values.as_deref(), &entities_needing_specialization);
+}
+
+/// NVForever, kinds nobody touched (nvf_quiet_kinds.rs): the extraction has these to take, and
+/// the next frame to clear.
+fn note_left<M: Material>(
+    changes: Option<&NvfMaterialChanges<M>>,
+    needing: &EntitiesNeedingSpecialization<M>,
+) {
+    if let Some(changes) = changes.filter(|_| !(needing.changed.is_empty() && needing.removed.is_empty())) {
+        changes.left.set(true);
     }
 }
 

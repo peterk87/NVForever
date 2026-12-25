@@ -1284,6 +1284,18 @@ upstream's way. `nvf_draw_changed_blends_last` keeps upstream's order of equal b
 `NVF_MATERIAL_VALUES=0` restores upstream. Drop this patch if upstream updates material data in
 place. Tests: `nvf_material_values_tests.rs`, `nvf-assets/tests/material_values.rs`.
 
+**Kinds nobody touched.** (2026-12-24, `src/nvf_quiet_kinds.rs`; bevy_render `src/nvf_quiet.rs`,
+bevy_ecs `src/nvf_watch.rs`): `MaterialPlugin` adds seven systems for every kind of material, and
+the game has sixteen kinds. Now a run condition asks once for the two in `PostUpdate` and once for
+those of the extraction whether a mesh or material of the kind was added, changed or removed, and
+they run only then, and once more to clear their lists. `extract_mesh_materials` has a question of
+its own (views change all the time), and so has the extraction of every kind of render asset. The
+question is code that all kinds share, with the component's number as its data. A mesh that lost
+its `Mesh3d` is now only heard of by the kind it had: another kind, which may read the message a
+frame later, would have thrown out what was made for the entity's new mesh.
+`NVF_QUIET_KINDS=0`: all of them run in every frame. Test: `nvf_quiet_kinds_tests.rs` plays random
+frames with and without and compares what the renderer is told.
+
 **Hidden meshes told to the CPU.** Occlusion answers on the CPU (bevy_pbr
 `src/render/nvf_hidden.rs`, new; `mesh_preprocess.wesl`, `gpu_preprocess.rs`, `mesh.rs`;
 bevy_render `src/batching/gpu_preprocessing.rs`): the late culling phase notes hidden meshes in

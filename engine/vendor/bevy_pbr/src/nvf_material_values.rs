@@ -25,7 +25,7 @@
 //!
 //! `NVF_MATERIAL_VALUES=0` turns it off (bevy_render `nvf_material_values`).
 
-use super::{MaterialMeshIndex, PreparedMaterial};
+use super::{nvf_quiet_kinds::Left, MaterialMeshIndex, PreparedMaterial};
 use crate::{DefaultOpaqueRendererMethod, Material, MeshMaterial3d, Transmissive3d};
 use bevy_asset::{AssetEvent, AssetId, Assets};
 use bevy_core_pipeline::core_3d::Transparent3d;
@@ -157,6 +157,8 @@ pub struct NvfMaterialChanges<M: Material> {
     /// Those the extraction could not change in place.
     refused: Mutex<Vec<AssetId<M>>>,
     support: AtomicU8,
+    /// For the run conditions of the systems that read all this (`nvf_quiet_kinds.rs`).
+    pub(super) left: Left,
 }
 
 impl<M: Material> Default for NvfMaterialChanges<M> {
@@ -172,6 +174,7 @@ impl<M: Material> Default for NvfMaterialChanges<M> {
             taken: AtomicBool::new(false),
             refused: Default::default(),
             support: AtomicU8::new(Support::Unknown as u8),
+            left: Left::default(),
         }
     }
 }
@@ -194,6 +197,23 @@ impl<M: Material> NvfMaterialChanges<M> {
     /// at this frame's extraction. Call it after [`NvfMaterialChangesSystems`].
     pub fn show_now(&mut self, material: AssetId<M>) {
         self.late.insert(material);
+        self.left.set(true);
+    }
+
+    /// Whether the extraction has something to take, or the next frame's [`Self::begin`]
+    /// something to clear.
+    pub(super) fn any(&self) -> bool {
+        // `again` is part of `full`. What the extraction refuses is from `values` and `late`,
+        // which are cleared together with the taking of it.
+        !(self.values.is_empty()
+            && self.full.is_empty()
+            && self.late.is_empty()
+            && self.probe.is_none())
+    }
+
+    #[cfg(test)]
+    pub(super) fn lengths(&self) -> (usize, usize) {
+        (self.values.len(), self.full.len())
     }
 
     /// Whether the mesh specialization can pass over a `Modified` event of `material`.

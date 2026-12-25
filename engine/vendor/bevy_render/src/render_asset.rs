@@ -1,4 +1,5 @@
 use crate::{
+    nvf_quiet::{note_start, nvf_quiet_kinds, NvfAssetNews},
     render_resource::AsBindGroupError, Extract, ExtractSchedule, MainWorld, Render, RenderApp,
     RenderStartup, RenderSystems, Res,
 };
@@ -8,7 +9,8 @@ use bevy_ecs::{
     prelude::{Commands, IntoScheduleConfigs, Local, MessageReader, ResMut, Resource},
     schedule::{ScheduleConfigs, SystemSet},
     system::{ScheduleSystem, StaticSystemParam, SystemParam, SystemParamItem, SystemState},
-    world::{FromWorld, Mut},
+    nvf_watch::NvfWatch,
+    world::{FromWorld, Mut, World},
 };
 use bevy_log::{debug, error};
 use bevy_platform::collections::{HashMap, HashSet};
@@ -183,6 +185,8 @@ impl<A: RenderAsset, AFTER: RenderAssetDependency + 'static> Plugin
 {
     fn build(&self, app: &mut App) {
         app.init_resource::<CachedExtractRenderAssetSystemState<A>>();
+        // NVForever, kinds nobody touched.
+        let to_extract = anything_to_extract::<A>(app.world_mut());
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .init_resource::<ExtractedAssets<A>>()
@@ -192,7 +196,9 @@ impl<A: RenderAsset, AFTER: RenderAssetDependency + 'static> Plugin
                 .add_systems(RenderStartup, collect_render_assets_to_reextract::<A>)
                 .add_systems(
                     ExtractSchedule,
-                    extract_render_asset::<A>.in_set(AssetExtractionSystems),
+                    extract_render_asset::<A>
+                        .in_set(AssetExtractionSystems)
+                        .run_if(to_extract),
                 );
             AFTER::register_system(
                 render_app,
@@ -310,7 +316,7 @@ struct CachedExtractRenderAssetSystemState<A: RenderAsset> {
 }
 
 impl<A: RenderAsset> FromWorld for CachedExtractRenderAssetSystemState<A> {
-    fn from_world(world: &mut bevy_ecs::world::World) -> Self {
+    fn from_world(world: &mut World) -> Self {
         Self {
             state: SystemState::new(world),
         }
@@ -324,12 +330,31 @@ pub(crate) struct RenderAssetsToReExtract<A: RenderAsset> {
     ids: Vec<AssetId<A::SourceAsset>>,
 }
 
+/// NVForever, kinds nobody touched (nvf_quiet.rs): whether [`extract_render_asset`] would do
+/// anything. The lists that it clears are asked too, for the preparation puts assets that it
+/// held back into them again (`MeshAllocator`).
+fn anything_to_extract<A: RenderAsset>(
+    main: &mut World,
+) -> impl FnMut(Res<MainWorld>, Res<ExtractedAssets<A>>) -> bool + use<A> {
+    let mut news = NvfAssetNews::new::<A::SourceAsset>(main, NvfWatch::default());
+    let always = !nvf_quiet_kinds();
+    move |main, lists| {
+        news.look(&main)
+            || always
+            || !(lists.extracted.is_empty()
+                && lists.removed.is_empty()
+                && lists.modified.is_empty()
+                && lists.added.is_empty())
+    }
+}
+
 /// Drains all asset IDs from [`RenderAssets<A>`] to mark for re-extraction.
 fn collect_render_assets_to_reextract<A: RenderAsset>(
     mut commands: Commands,
     mut render_assets: ResMut<RenderAssets<A>>,
     mut prepare_next_frame: ResMut<PrepareNextFrameAssets<A>>,
 ) {
+    note_start();
     let ids: Vec<_> = render_assets.0.drain().map(|(id, _)| id).collect();
     prepare_next_frame.assets.clear();
     prepare_next_frame.staged = None;

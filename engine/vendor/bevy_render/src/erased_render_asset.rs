@@ -1,4 +1,5 @@
 use crate::{
+    nvf_quiet::{note_start, NvfKindExtraction},
     render_resource::AsBindGroupError, ExtractSchedule, MainWorld, Render, RenderApp,
     RenderStartup, RenderSystems, Res,
 };
@@ -16,6 +17,7 @@ use bevy_log::{debug, error, info};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::render_asset::RenderAssetBytesPerFrameLimiter;
 use alloc::sync::Arc;
+use core::any::TypeId;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use thiserror::Error;
@@ -184,7 +186,10 @@ impl<A: ErasedRenderAsset, AFTER: ErasedRenderAssetDependency + 'static> Plugin
                     collect_erased_render_assets_to_reextract::<A>,
                 );
             // NVForever gated materials: both systems wait for the gate.
-            let extract = extract_erased_render_asset::<A>.in_set(AssetExtractionSystems);
+            let extract = extract_erased_render_asset::<A>
+                .in_set(AssetExtractionSystems)
+                // NVForever, kinds nobody touched.
+                .in_set(NvfKindExtraction(TypeId::of::<A>()));
             let prepare = prepare_erased_assets::<A>.in_set(RenderSystems::PrepareAssets);
             let (extract, prepare) = match &self.gate {
                 Some(gate) => {
@@ -327,7 +332,8 @@ fn collect_erased_render_assets_to_reextract<A: ErasedRenderAsset>(
     mut render_assets: ResMut<ErasedRenderAssets<A::ErasedAsset>>,
     mut prepare_next_frame: ResMut<PrepareNextFrameAssets<A>>,
 ) {
-    let source_type_id = core::any::TypeId::of::<A::SourceAsset>();
+    note_start();
+    let source_type_id = TypeId::of::<A::SourceAsset>();
     // ErasedRenderAssets is shared across all material types that produce
     // the same ErasedAsset type. Drain only the entries matching our SourceAsset.
     let mut ids = Vec::new();

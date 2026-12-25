@@ -41,6 +41,7 @@ pub mod camera;
 pub mod combined_bind_group;
 pub mod diagnostic;
 pub mod erased_render_asset;
+pub mod nvf_quiet;
 pub mod error_handler;
 pub mod extract_component {
     pub type ExtractComponentPlugin<C, F = ()> =
