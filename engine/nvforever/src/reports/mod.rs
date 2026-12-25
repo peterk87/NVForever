@@ -409,18 +409,18 @@ pub fn folders() -> Option<(PathBuf, PathBuf)> {
 /// Per-subsystem log levels from `[Log]` in NVForever.ini (player-reports.md §4.1), e.g.
 /// `script=debug`, so a player asked to reproduce a bug can turn one part up. A name is one
 /// of [`LOG_SUBSYSTEMS`] or a module path (`nvf_play::doors=trace`); levels are trace,
-/// debug, info, warn, error, off. The result is the log plugin's filter: Bevy's default with
-/// these added. `RUST_LOG` still goes on top [observed: bevy_log 0.20.1
+/// debug, info, warn, error, off. The result is the log plugin's filter: Bevy's default
+/// (as [`crate::log_cost::default_filter`] has it) with these added. `RUST_LOG` still goes on top [observed: bevy_log 0.20.1
 /// `LogPlugin::build_filter_layer` adds its directives to this filter; its doc comment says
 /// they replace it, the code does not].
 pub fn log_filter() -> String {
     let ini = EngineHome::user().and_then(|h| std::fs::read_to_string(h.config_file()).ok()).unwrap_or_default();
     let extra = log_directives(&ini);
     if extra.is_empty() {
-        return bevy::log::DEFAULT_FILTER.to_string();
+        return crate::log_cost::default_filter();
     }
     eprintln!("setup: log levels from [Log]: {extra}");
-    format!("{},{extra}", bevy::log::DEFAULT_FILTER)
+    format!("{},{extra}", crate::log_cost::default_filter())
 }
 
 /// `[Log]` names and the modules they turn up.
@@ -504,10 +504,10 @@ struct Collector {
     file: PathBuf,
     started: Instant,
     last_write: Instant,
-    places: std::collections::HashMap<String, usize>,
-    cells_seen: std::collections::HashSet<u32>,
+    places: bevy::platform::collections::HashMap<String, usize>,
+    cells_seen: bevy::platform::collections::HashSet<u32>,
     last_space: Option<(String, Instant)>,
-    space_time: std::collections::HashMap<String, f32>,
+    space_time: bevy::platform::collections::HashMap<String, f32>,
     start_kind: &'static str,
     /// A loading screen up now: (real seconds when it went up, kind).
     load: Option<(f64, &'static str)>,
@@ -1069,7 +1069,7 @@ fn read_quests(g: &fnv_game::game::Game, s: &mut Summary) {
             .filter_map(|(id, d)| official_quest(order, id.0).map(|(f, p)| (f, p, d.edid.clone(), d.name.clone())))
             .collect();
     }
-    let listed: std::collections::HashSet<(&str, &str)> = s.quest_catalog.iter().map(|(f, p, _, _)| (f.as_str(), p.as_str())).collect();
+    let listed: bevy::platform::collections::HashSet<(&str, &str)> = s.quest_catalog.iter().map(|(f, p, _, _)| (f.as_str(), p.as_str())).collect();
     let completed: Vec<(String, String)> = g
         .quests
         .iter()

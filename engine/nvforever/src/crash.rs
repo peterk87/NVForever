@@ -609,8 +609,14 @@ pub fn file_layer(_app: &mut App) -> Option<BoxedLayer> {
         let writer = move || RunLogWriter(log);
         Box::new(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer)) as BoxedLayer
     });
-    let layers: Vec<BoxedLayer> = file.into_iter().chain(crate::events_log::layer()).chain(crate::profile::layer()).chain(crate::reports::warnings_layer()).collect();
-    (!layers.is_empty()).then(|| Box::new(layers) as BoxedLayer)
+    let profile = crate::profile::layer();
+    let spans = crate::log_cost::spans_are_read(profile.is_some());
+    let layers: Vec<BoxedLayer> = file.into_iter().chain(crate::events_log::layer()).chain(profile).chain(crate::reports::warnings_layer()).collect();
+    if spans {
+        (!layers.is_empty()).then(|| Box::new(layers) as BoxedLayer)
+    } else {
+        Some(crate::log_cost::without_spans(layers))
+    }
 }
 
 /// The console's lines (the log plugin's own layer, the same but for the home folder,

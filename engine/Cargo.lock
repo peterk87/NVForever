@@ -6025,6 +6025,7 @@ dependencies = [
  "jni 0.21.1",
  "libc",
  "libloading",
+ "log",
  "mimalloc",
  "nvf-assets",
  "nvf-build",

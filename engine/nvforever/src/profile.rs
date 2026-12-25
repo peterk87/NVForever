@@ -70,7 +70,7 @@ use bevy::core_pipeline::core_3d::{AlphaMask3d, Opaque3d};
 use bevy::core_pipeline::prepass::{AlphaMask3dPrepass, Opaque3dPrepass};
 use bevy::prelude::*;
 use bevy::render::render_phase::ViewBinnedRenderPhases;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -1230,7 +1230,7 @@ fn actors_cast_no_shadows(
     meshes: Query<Entity, (With<Mesh3d>, Without<bevy::light::NotShadowCaster>)>,
     parents: Query<&ChildOf>,
     rigs: Query<(), With<crate::limbs::ActorRig>>,
-    mut checked: Local<std::collections::HashSet<Entity>>,
+    mut checked: Local<bevy::platform::collections::HashSet<Entity>>,
     mut marked: Local<usize>,
 ) {
     let before = *marked;
@@ -1308,7 +1308,7 @@ fn report(
         Some(c) => text.replacen(" ms; ", &format!(" ms, cpu {c:.1} ms a frame; "), 1),
         None => text,
     });
-    let (mut visible, mut ids, mut mats) = (0usize, std::collections::HashSet::new(), std::collections::HashSet::new());
+    let (mut visible, mut ids, mut mats) = (0usize, bevy::platform::collections::HashSet::new(), bevy::platform::collections::HashSet::new());
     for (mesh, material, vis) in &meshes {
         visible += usize::from(vis.get());
         ids.insert(mesh.0.id());
@@ -1347,7 +1347,7 @@ fn report(
     info!("profile visibility: {with_vis} entities with visibility ({shown} not hidden), {bare} with neither a mesh nor children");
     // Transforms written this frame (each makes its tree dirty for propagation), how many
     // of them carry a mesh, the most common names, and how many ended where they were.
-    let mut names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut names: bevy::platform::collections::HashMap<String, usize> = bevy::platform::collections::HashMap::new();
     let (mut changed, mut with_mesh) = (0usize, 0usize);
     for (_, mesh, name) in &changed_transforms {
         changed += 1;
@@ -1686,7 +1686,7 @@ fn thread_group_secs(before: &[ThreadCpu], after: &[ThreadCpu]) -> ([f64; THREAD
             secs[i] += used;
         }
     }
-    let now: std::collections::HashSet<u64> = after.iter().map(|t| t.id).collect();
+    let now: bevy::platform::collections::HashSet<u64> = after.iter().map(|t| t.id).collect();
     let gone = before.iter().filter(|t| !now.contains(&t.id)).count();
     (secs, (after.len(), new, gone))
 }
