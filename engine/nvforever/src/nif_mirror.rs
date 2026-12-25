@@ -858,6 +858,11 @@ impl RigNames {
     }
 }
 
+/// The root of the rig that draws `r` in `view`, if one does.
+pub(crate) fn rig_root(r: u32, view: ModelView, rigs: &Rigs) -> Option<Entity> {
+    rig_of(r, view, rigs).map(|(root, _)| root)
+}
+
 pub(crate) fn rig_names(r: u32, view: ModelView, rigs: &Rigs) -> RigNames {
     rig_of(r, view, rigs)
         .map(|(root, a)| RigNames { root: Some(root), names: a.nodes.iter().zip(&a.skel.names).filter_map(|(e, n)| n.clone().map(|n| (*e, n))).collect() })
@@ -915,7 +920,7 @@ pub(crate) fn bound_entity(root: Entity, identity: SceneIdentity, nodes: &NodeQu
 /// An identity already names one entity, so no skeleton strings are needed.
 /// A short chain of live parent/child edges proves the same membership as
 /// a walk from the root. Fall back to that walk for deep or incomplete links.
-fn resolve_bound_node(
+pub(crate) fn resolve_bound_node(
     root: Entity,
     identity: SceneIdentity,
     nodes: &NodeQuery,

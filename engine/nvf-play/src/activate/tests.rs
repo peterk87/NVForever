@@ -419,7 +419,7 @@ fn staged_objects_nearer_than_the_current_item_do_not_steal_the_crosshair() {
         door: DOOR_DEST, partner: DOOR_REF, kind: LinkKind::InteriorExterior, near, far: near,
         dest: crate::Location { world: WORLD, interior: None }, cell: CELL_EXT, arrival: ([0.0; 3], 0.0),
     };
-    app.insert_resource(SeamlessSettings { on: true })
+    app.insert_resource(SeamlessSettings { on: true, ..default() })
         .insert_resource(crate::Location { world: WORLD, interior: Some(CELL_INT) })
         .insert_resource(Staged {
             on: true,

@@ -179,7 +179,7 @@ pub struct CreatureModelChange {
 }
 
 /// [`CreatureModelChange`]s by creature base.
-pub type CreatureModelChanges = HashMap<FormId, CreatureModelChange>;
+pub type CreatureModelChanges = FormMap<FormId, CreatureModelChange>;
 
 /// Archive path of a creature's NIFZ entry: the name in the skeleton's folder
 /// [observed: docs/spec-notes/animation.md §4].
@@ -801,13 +801,13 @@ impl<'a> Resolver<'a> {
 
     /// [`Self::resolve_creature`] with leveled lists read at `at`.
     pub fn resolve_creature_at(&self, base: FormId, reference: FormId, at: LevelAt) -> Result<CreatureAppearance, ResolveError> {
-        self.resolve_creature_changed(base, reference, at, &CreatureModelChanges::new())
+        self.resolve_creature_changed(base, reference, at, &CreatureModelChanges::default())
     }
 
     /// [`Self::resolve_creature_at`], consulting `pinned` before live lists and returning
     /// all leveled-actor picks encountered.
     pub fn resolve_creature_at_pinned(&self, base: FormId, reference: FormId, at: LevelAt, pinned: Option<&ActorPicks>) -> Result<(CreatureAppearance, ActorPicks), ResolveError> {
-        self.resolve_creature_changed_pinned(base, reference, at, &CreatureModelChanges::new(), pinned)
+        self.resolve_creature_changed_pinned(base, reference, at, &CreatureModelChanges::default(), pinned)
     }
 
     /// [`Self::resolve_creature_at`] with the skeleton and model list scripts gave
@@ -1142,7 +1142,7 @@ mod tests {
         let at = LevelAt::plain(DISPLAY_LEVEL);
         let stock = r.resolve_creature_at(FormId(1), FormId(0x900), at).unwrap();
         assert_eq!(stock.skeleton, "meshes\\creatures\\smspinebreakerdc\\skeleton.nif");
-        let mut changes = CreatureModelChanges::new();
+        let mut changes = CreatureModelChanges::default();
         changes.insert(
             FormId(1),
             CreatureModelChange {

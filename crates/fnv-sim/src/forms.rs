@@ -591,6 +591,7 @@ impl FormStore {
             settings: self.settings.clone(),
             setting_names: self.setting_names.clone(),
             zones: self.zones.clone(),
+            female_icons: self.female_icons.clone(),
             issues: self.issues.clone(),
             has_runtime_overlay: AtomicBool::new(false),
             runtime_overlay: RwLock::default(),

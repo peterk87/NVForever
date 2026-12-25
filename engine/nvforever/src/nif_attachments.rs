@@ -1,6 +1,6 @@
 //! Per-reference AttachModel producer. See docs/spec-notes/nif-attachments.md.
 use crate::nif_mirror::{
-    bound_entity, concrete_view, find, rig_names, NodeQuery, Rigs, Visuals,
+    concrete_view, find, rig_names, NodeQuery, Rigs, Visuals,
 };
 use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
@@ -552,8 +552,8 @@ fn produce_game_with_cache(
         if intent.parent.is_none() {
             intent.parent = match intent.change.captured {
                 SceneTarget::Node(identity) => {
-                    let rig_root = crate::nif_mirror::is_rig_root(key.reference, key.view, &rigs, root);
-                    bound_entity(root, identity, rig_root, &nodes, &parents)
+                    let rig_root = crate::nif_mirror::rig_root(key.reference, key.view, &rigs);
+                    crate::nif_mirror::resolve_bound_node(root, identity, &nodes, &parents, rig_root)
                 }
                 _ if key.target.is_empty() => Some(root),
                 _ => {

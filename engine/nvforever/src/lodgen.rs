@@ -7,6 +7,7 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use fnv_dds::{to_rgba8, Dds, Format};
 use fnv_esm::{LoadOrder, Schema};
