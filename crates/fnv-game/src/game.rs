@@ -3720,7 +3720,7 @@ pub struct Game<'a> {
     /// `crate::respawn`) or ResurrectActor 0 rolls it again, so a living actor keeps its
     /// pin for the rest of the game [design]. Saved, by reference
     /// (`GameSnapshot::actor_picks`); not carried in `Session`.
-    pub(crate) pinned_actor_picks: std::collections::HashMap<FormId, crate::templates::ActorPicks>,
+    pub(crate) pinned_actor_picks: FormMap<crate::templates::ActorPicks>,
     /// Bumped whenever `pinned_actor_picks` changes, so the engine resyncs its copy only
     /// when picks change (zero work on quiet frames).
     pub(crate) actor_picks_gen: u64,
@@ -5572,7 +5572,7 @@ impl<'a> Game<'a> {
             level_news: Vec::new(),
             resurrections: Vec::new(),
             actor_flags_gen: 0,
-            pinned_actor_picks: std::collections::HashMap::new(),
+            pinned_actor_picks: FormMap::default(),
             actor_picks_gen: 0,
             appearance_changes: Vec::new(),
             face_from_base: std::collections::BTreeMap::new(),

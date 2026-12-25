@@ -3183,7 +3183,7 @@ struct BodyRebuildState {
     last_pipboy_resets: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn ensure_body(
     mut commands: Commands,
     world: Option<Res<ActorWorld>>,
@@ -3196,7 +3196,7 @@ fn ensure_body(
     layered: Query<(), crate::place_layers::Layered>,
     (death, knock): (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
     pip: Option<Res<nvf_play::pipboy::PipBoy>>,
-    (mut script, real, mut rebuild): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<BodyRebuildState>),
+    (mut script, real, mut rebuild, mut kept, mut weapon_since): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<BodyRebuildState>, Local<Vec<Arc<nvf_assets::model::PreparedModel>>>, Local<Option<(Option<FormId>, u8, f32)>>),
 ) {
     let (Some(world), Ok(world_root)) = (world, root.single()) else { return };
     // [design, #5771] A seamless door's crossing makes the other world root the current one

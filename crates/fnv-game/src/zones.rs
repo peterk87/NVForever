@@ -431,7 +431,7 @@ impl<'a> Game<'a> {
     }
 
     /// Pinned leveled actor picks keyed by actor pick seed.
-    pub fn pinned_actor_picks(&self) -> &std::collections::HashMap<FormId, crate::templates::ActorPicks> {
+    pub fn pinned_actor_picks(&self) -> &fnv_sim::form::FormMap<crate::templates::ActorPicks> {
         &self.pinned_actor_picks
     }
 

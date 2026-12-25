@@ -104,7 +104,7 @@ pub struct ActorWorld {
     /// (`zones::sync_actor_picks`) and updated immediately on actual body spawns
     /// (`spawn_body`, `spawn_creature_body`) so drawn actors keep their resolved base
     /// even if a script later edits their leveled list (#8384).
-    pub pinned_picks: Mutex<HashMap<FormId, fnv_actor::resolve::ActorPicks>>,
+    pub pinned_picks: Mutex<fnv_sim::form::FormMap<fnv_actor::resolve::ActorPicks>>,
     /// Leveled-actor picks recorded during actual body spawns (`spawn_body`,
     /// `spawn_creature_body`), drained into `Game::pinned_actor_picks` by
     /// `zones::ingest_drawn_picks` before scripts run. Never written by read-ahead or
@@ -177,10 +177,10 @@ impl ActorWorld {
             faces: Mutex::new(HashMap::new()),
             face_bases: Mutex::new(HashMap::new()),
             levels: Mutex::new(HashMap::new()),
-            pinned_picks: Mutex::new(HashMap::new()),
+            pinned_picks: Mutex::default(),
             drawn_picks: Mutex::new(HashMap::new()),
             picks_epoch: std::sync::atomic::AtomicU64::new(0),
-            creature_models: Mutex::new(HashMap::new()),
+            creature_models: Mutex::default(),
             creature_models_stamp: Default::default(),
         }
     }
