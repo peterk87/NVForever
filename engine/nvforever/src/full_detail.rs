@@ -81,12 +81,13 @@ use bevy::camera::visibility::VisibilityRange;
 use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use fnv_esm::LoadOrder;
 use fnv_world::placed::{placement_visible_when_distant, BaseObject, Placement};
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 pub type Grid = (i32, i32);
@@ -1150,14 +1151,24 @@ impl DrawnCells<'_> {
     /// gpu_ready.rs's cap is left out until its own ground is on the GPU ([`gate_ground`]),
     /// so the LOD terrain is not cut out under ground that is not drawn yet.
     pub fn full(&self) -> HashSet<Grid> {
-        let mut full: HashSet<Grid> = self.cells(false).into_iter().filter(|(_, full)| *full).map(|(c, _)| c).collect();
+        self.full_of(&self.cells(false)).0
+    }
+
+    /// [`Self::full`] of these [`Self::cells`] (those for the terrain), and whether a cell
+    /// waited for its ground: then the same cells may be fully drawn in another way next time.
+    pub fn full_of(&self, cells: &[(Grid, bool)]) -> (HashSet<Grid>, bool) {
+        let mut full: HashSet<Grid> = cells.iter().filter(|(_, full)| *full).map(|(c, _)| *c).collect();
         // [design] No gate while no cell waits for its ground (nearly always; never without
         // a renderer or with `NVF_GPU_HOLD=0`): one atomic read, the set as it was.
-        if let Some(mut gate) = self.gpu.as_deref().and_then(|g| g.ground_gate()) {
-            let s = &*self.streamer;
-            gate_ground(&mut full, |c| s.loaded.get(c).map(|&e| (e, !s.fades.contains_key(c))), self.ring(), |e| gate.waits(e));
-        }
-        full
+        let Some(mut gate) = self.gpu.as_deref().and_then(|g| g.ground_gate()) else { return (full, false) };
+        let s = &*self.streamer;
+        gate_ground(&mut full, |c| s.loaded.get(c).map(|&e| (e, !s.fades.contains_key(c))), self.ring(), |e| gate.waits(e));
+        (full, true)
+    }
+
+    /// Whether a cell waits for its ground now ([`Self::full_of`]).
+    pub fn ground_waits(&self) -> bool {
+        self.gpu.as_deref().is_some_and(|g| g.ground_waiting())
     }
 
     /// How much of cell `c` is drawn for its LOD segment's crossfade: the loaded cell's
@@ -1209,6 +1220,15 @@ pub fn gate_ground(full: &mut HashSet<Grid>, loaded: impl Fn(&Grid) -> Option<(E
 pub fn block_level(loaded: f32, ring: Option<&HashMap<Grid, RingCellState>>, c: Grid) -> f32 {
     let ring = ring.and_then(|r| r.get(&c)).filter(|s| !s.keep_segment()).map_or(0.0, |s| s.level);
     loaded.max(ring)
+}
+
+#[cfg(test)]
+impl FullDetailRing {
+    /// Tests: a ring cell at `level`, one that keeps its LOD segment if `keep`.
+    pub(crate) fn test_cell(&mut self, c: Grid, level: f32, leaving: bool, keep: bool) {
+        let kept = KeptRefs { never: if keep { BTreeSet::from([1]) } else { BTreeSet::new() }, ..Default::default() };
+        self.cells.insert(c, RingCellState { entity: Entity::PLACEHOLDER, level, leaving, kept, trees_kept: false, under: false, small: Vec::new(), applied: None, shadow: None });
+    }
 }
 
 /// The exit summary (module notes), only when the ring was on at some time.

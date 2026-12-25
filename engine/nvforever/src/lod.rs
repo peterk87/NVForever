@@ -107,12 +107,13 @@ use bevy::camera::visibility::VisibilityRange;
 use bevy::image::{CompressedImageFormats, ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::math::Affine3A;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use fnv_world::{cell_of, CELL_SIZE};
 use nvf_assets::model::ModelCtx;
 use nvf_assets::texture::dds_image;
 use nvf_assets::{nif_material, NifMaterial, PreparedModel, PreparedShape};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Terrain LOD levels in the data, finest first [observed: WastelandNV has 1,024 / 256 /
@@ -1132,19 +1133,69 @@ pub(crate) fn block_masks(cells: &[(Grid, bool)], o: Grid) -> HashMap<Grid, (u16
     masks
 }
 
+/// What the LOD made of the drawn cells ([`crate::full_detail::DrawnCells`]), kept while they
+/// are the same ones: they change only as cells come, fade and go.
+#[derive(Default)]
+pub struct DrawnKept {
+    made: bool,
+    /// [`crate::full_detail::DrawnCells::cells`] for the terrain, and those fully drawn.
+    cells: Vec<(Grid, bool)>,
+    full: HashSet<Grid>,
+    /// `full` was made while a cell waited for its ground, and is made again.
+    waited: bool,
+    /// Moves on when `full` is made again.
+    turn: u64,
+    /// The cells for the object blocks, and their masks on the grid from `origin`.
+    blocks: Vec<(Grid, bool)>,
+    masks: HashMap<Grid, (u16, u16)>,
+    origin: Grid,
+}
+
+impl DrawnKept {
+    fn update(&mut self, drawn: &crate::full_detail::DrawnCells, origin: Grid, keep: bool) {
+        let keep = keep && self.made;
+        let cells = drawn.cells(false);
+        if !keep || self.waited || drawn.ground_waits() || cells != self.cells {
+            (self.full, self.waited) = drawn.full_of(&cells);
+            self.cells = cells;
+            self.turn += 1;
+        }
+        let blocks = drawn.cells(true);
+        if !keep || origin != self.origin || blocks != self.blocks {
+            self.masks = block_masks(&blocks, origin);
+            (self.blocks, self.origin) = (blocks, origin);
+        }
+        self.made = true;
+    }
+}
+
+/// The fade steps of a square's cells ([`crate::full_detail::DrawnCells::block_level`]), given
+/// its masks and whether no loaded cell is fading (`at_rest`): only a cell part of the way is
+/// asked for its level, for a fully drawn one is at the last step and one not there at none.
+fn block_steps(drawn: &crate::full_detail::DrawnCells, sq: Grid, (full, present): (u16, u16), at_rest: bool) -> [u8; CELLS] {
+    std::array::from_fn(|i| match (full >> i & 1, present >> i & 1) {
+        (1, _) => fade::STEPS,
+        (_, 0) if at_rest => 0,
+        _ => fade::step(drawn.block_level(chunk_cell(sq, i))),
+    })
+}
+
 /// Only the current selection is kept. The cut of a chunk depends solely
 /// on its coordinates and the exact set of fully drawn cells. Readiness of
 /// generated data and jobs waiting on meshes are still checked every frame.
 #[derive(Default)]
 pub struct TerrainCuts {
+    /// [`DrawnKept::turn`] when `full` was last looked at.
+    turn: Option<u64>,
     full: HashSet<Grid>,
     chosen: Vec<Chunk>,
     cuts: Vec<Vec<Grid>>,
 }
 
 impl TerrainCuts {
-    fn update(&mut self, full: &HashSet<Grid>, chosen: &[Chunk]) {
-        if self.chosen == chosen && self.full == *full {
+    fn update(&mut self, turn: u64, full: &HashSet<Grid>, chosen: &[Chunk]) {
+        let same = self.turn.replace(turn) == Some(turn) || self.full == *full;
+        if same && self.chosen == chosen {
             return;
         }
         self.full.clone_from(full);
@@ -1174,7 +1225,7 @@ pub fn update_lod(
     mut models: ModelCtx,
     pace: Res<crate::stream_pace::StreamPace>,
     mut contents: ResMut<BlockContents>,
-    mut cuts: Local<TerrainCuts>,
+    (mut kept, mut cuts): (Local<DrawnKept>, Local<TerrainCuts>),
     budget: Option<Res<crate::memory_budget::MemoryBudget>>,
 ) {
     if !lod.enabled {
@@ -1226,20 +1277,20 @@ pub fn update_lod(
             lod.pieces.retain(|sq, _| squares.contains(sq));
         }
         lod.put_off_runs.retain(|sq, _| squares.contains(sq));
-        let gone: Vec<Chunk> = lod.terrain.keys().filter(|ch| !chosen.contains(ch)).copied().collect();
+        let gone: Vec<Chunk> = lod.terrain.keys().filter(|ch| !chosen.contains(*ch)).copied().collect();
         for ch in gone {
             if let Some(t) = lod.terrain.remove(&ch) {
                 lod.outgoing.insert(ch, t);
             }
         }
         // Outgoing chunks chosen again are drawn as they were (their key is checked below).
-        let back: Vec<Chunk> = lod.outgoing.keys().filter(|ch| chosen.contains(ch)).copied().collect();
+        let back: Vec<Chunk> = lod.outgoing.keys().filter(|ch| chosen.contains(*ch)).copied().collect();
         for ch in back {
             if let Some(t) = lod.outgoing.remove(&ch) {
                 lod.terrain.insert(ch, t);
             }
         }
-        let gone: Vec<Grid> = lod.block_entities.keys().filter(|sq| !squares.contains(sq)).copied().collect();
+        let gone: Vec<Grid> = lod.block_entities.keys().filter(|sq| !squares.contains(*sq)).copied().collect();
         for sq in gone {
             if let Some(b) = lod.block_entities.remove(&sq) {
                 despawn_all(&mut commands, b.entities.into_iter().chain(b.pieces.into_iter().map(|(_, e)| e)));
@@ -1249,8 +1300,9 @@ pub fn update_lod(
     // Which cells are drawn (loaded, or the full-detail ring's), and which are fully
     // drawn, per level-4 square. For the terrain a cell let go at gpu_ready.rs's cap is
     // fully drawn only once its own ground is on the GPU.
-    let full: HashSet<Grid> = drawn.full();
-    let masks = block_masks(&drawn.cells(true), bo);
+    let reuse = keep_terrain_cuts();
+    kept.update(&drawn, bo, reuse);
+    let DrawnKept { full, masks, turn, .. } = &*kept;
     let mut changed = false;
     let started = std::time::Instant::now();
     let mut rebuilt = 0usize;
@@ -1258,15 +1310,14 @@ pub fn update_lod(
     let budget_ms = pace.time(std::time::Duration::from_secs_f32(REBUILD_BUDGET_MS / 1000.0)).as_secs_f32() * 1000.0;
     let over_budget = |rebuilt: usize| rebuilt > 0 && started.elapsed().as_secs_f32() * 1000.0 >= budget_ms;
     let chosen = std::mem::take(&mut lod.chosen);
-    let reuse = keep_terrain_cuts();
     if reuse {
-        cuts.update(&full, &chosen);
+        cuts.update(*turn, full, &chosen);
     }
     for (i, &chunk) in chosen.iter().enumerate() {
         let cut: std::borrow::Cow<'_, [Grid]> = if reuse {
             std::borrow::Cow::Borrowed(&cuts.cuts[i])
         } else {
-            std::borrow::Cow::Owned(terrain_cut(&full, chunk))
+            std::borrow::Cow::Owned(terrain_cut(full, chunk))
         };
         let generated = chunk.0 == LEVEL
             && near_gen(&(chunk.1, chunk.2))
@@ -1287,7 +1338,7 @@ pub fn update_lod(
                     continue;
                 };
                 // A model that did not load draws nothing, as before.
-                let trim = (!key.full.is_empty()).then_some(&full);
+                let trim = (!key.full.is_empty()).then_some(full);
                 let surface = model.as_deref().map_or(Surface::Empty, |m| chunk_surface(m, &models.materials, &models.images, trim));
                 if !admit(&surface) {
                     lod.surfaces.texture_waits += 1;
@@ -1302,7 +1353,7 @@ pub fn update_lod(
         if let Some(old) = lod.terrain.remove(&chunk) {
             despawn_all(&mut commands, old.entities);
         }
-        let spawned = spawn_terrain(&mut commands, root, &mut lod, &mut models, chunk, key, &full);
+        let spawned = spawn_terrain(&mut commands, root, &mut lod, &mut models, chunk, key, full);
         lod.terrain.insert(chunk, spawned);
         lod.terrain_rebuilds += 1;
         changed = true;
@@ -1326,12 +1377,13 @@ pub fn update_lod(
     let blocks_started = std::time::Instant::now();
     let mut blocks_this_frame = 0usize;
     let mut waiting = 0usize;
+    let at_rest = drawn.streamer.fades.is_empty();
     for &sq in &squares {
         let (full_mask, present) = masks.get(&sq).copied().unwrap_or_default();
         let key = BlockKey { full: full_mask, present };
         let steps: [u8; CELLS] = match present {
             0 => [0; CELLS],
-            _ => std::array::from_fn(|i| fade::step(drawn.block_level(chunk_cell(sq, i)))),
+            _ => block_steps(&drawn, sq, (full_mask, present), at_rest),
         };
         match lod.block_entities.get_mut(&sq) {
             Some(b) if b.key == key => {
@@ -2026,14 +2078,74 @@ mod tests {
         assert!(block_squares(p, &LodSettings { far: 0.0, ..s }, (0, 0)).is_empty());
     }
 
+    /// Kept from frame to frame, what is made of the drawn cells is what would be made of
+    /// them anew, through cells that come, fade, are replaced and go, loaded ones and the
+    /// ring's.
+    #[test]
+    fn what_is_kept_of_the_drawn_cells_follows_them() {
+        use bevy::ecs::system::SystemState;
+        let mut world = World::new();
+        world.insert_resource(crate::sky::cartographer_live_tests::test_streamer(None));
+        world.init_resource::<crate::full_detail::FullDetailRing>();
+        let mut state: SystemState<crate::full_detail::DrawnCells> = SystemState::new(&mut world);
+        let mut kept = DrawnKept::default();
+        let mut turns = Vec::new();
+        let e = Entity::PLACEHOLDER;
+        type Ring = crate::full_detail::FullDetailRing;
+        let steps: [&dyn Fn(&mut crate::world::Streamer, &mut Ring); 12] = [
+            &|_, _| {},
+            &|s, _| {
+                s.loaded.insert((0, 0), e);
+            },
+            &|_, _| {},
+            &|s, _| {
+                s.loaded.insert((1, 0), e);
+                s.fades.insert((1, 0), fade::CellFade::new(0.25, false));
+            },
+            &|s, _| {
+                s.fades.insert((1, 0), fade::CellFade::new(0.75, false));
+            },
+            &|s, _| {
+                s.fades.remove(&(1, 0));
+            },
+            &|_, r| r.test_cell((3, 0), 0.5, false, false),
+            &|_, r| r.test_cell((3, 0), 1.0, false, false),
+            &|_, r| r.test_cell((-3, 1), 1.0, false, true),
+            &|s, r| {
+                r.test_cell((3, 0), 1.0, true, false);
+                s.fades.insert((0, 0), fade::CellFade::new(0.5, true));
+            },
+            &|s, _| {
+                s.loaded.remove(&(0, 0));
+                s.fades.clear();
+                s.loaded.insert((-5, -5), e);
+            },
+            &|_, _| {},
+        ];
+        for (n, step) in steps.into_iter().enumerate() {
+            world.resource_scope(|world, mut ring: Mut<Ring>| step(&mut world.resource_mut::<crate::world::Streamer>(), &mut ring));
+            let drawn = state.get(&world).unwrap();
+            let origin = if n < 10 { (0, 0) } else { (-10, -8) };
+            kept.update(&drawn, origin, true);
+            turns.push(kept.turn);
+            assert_eq!(kept.full, drawn.full(), "step {n}");
+            assert_eq!(kept.masks, block_masks(&drawn.cells(true), origin), "step {n}");
+            for (sq, masks) in &kept.masks {
+                let asked: [u8; CELLS] = std::array::from_fn(|i| fade::step(drawn.block_level(chunk_cell(*sq, i))));
+                assert_eq!(block_steps(&drawn, *sq, *masks, drawn.streamer.fades.is_empty()), asked, "step {n}, square {sq:?}");
+            }
+        }
+        assert_eq!(turns, [1, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9, 9], "made again only when they change");
+    }
+
     #[test]
     fn cut_cache_follows_cell_replacement_chunk_order_and_an_empty_view() {
         let mut c = TerrainCuts::default();
         let a = (4, -4, 0);
         let b = (8, 0, -8);
-        for full in [HashSet::from([(-4, 0), (3, -1)]), HashSet::from([(-1, 2), (3, -8)]), HashSet::new()] {
+        for (turn, full) in [HashSet::from([(-4, 0), (3, -1)]), HashSet::from([(-1, 2), (3, -8)]), HashSet::new()].into_iter().enumerate() {
             for chunks in [&[a, b][..], &[b, a], &[b, a], &[b], &[]] {
-                c.update(&full, chunks);
+                c.update(turn as u64, &full, chunks);
                 assert_eq!(c.cuts, chunks.iter().map(|&ch| terrain_cut(&full, ch)).collect::<Vec<_>>());
             }
         }

@@ -56,7 +56,8 @@ use bevy::prelude::*;
 use fnv_combat::data::Limb;
 use fnv_phys::{HitVolume, PartCapsule};
 use fnv_sim::FormId;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::blocking::{self, ActorBlocks};
 use crate::phys::{PhysState, PhysSystems};
@@ -499,23 +500,44 @@ type Bounds = BTreeMap<u32, ([f32; 3], [f32; 3])>;
 fn gather<'a>(parts: impl Iterator<Item = (&'a RefVisual, &'a Aabb, &'a GlobalTransform, &'a InheritedVisibility)>, sim: &SimState) -> (Bounds, ScanCounts) {
     let mut bounds = Bounds::new();
     let mut scan = ScanCounts::default();
+    // An actor's meshes come mostly one after another: whether it is one, and its box so far,
+    // are kept until the next actor's.
+    let mut of: Option<(u32, bool)> = None;
+    let mut so_far: Option<([f32; 3], [f32; 3])> = None;
     for (r, aabb, gt, vis) in parts {
         scan.matched += 1;
         if !vis.get() {
             continue;
         }
         scan.visible += 1;
-        // Placed actors and created ones (PlaceAtMe), `SimState::is_actor`.
-        if !sim.is_actor(r.0) && !is_player_puppet(r.0) {
+        let actor = match of {
+            Some((id, actor)) if id == r.0 => actor,
+            _ => {
+                if let (Some((id, _)), Some(whole)) = (of, so_far.take()) {
+                    bounds.insert(id, whole);
+                }
+                // Placed actors and created ones (PlaceAtMe), `SimState::is_actor`.
+                let actor = sim.is_actor(r.0) || is_player_puppet(r.0);
+                of = Some((r.0, actor));
+                if actor {
+                    so_far = bounds.get(&r.0).copied();
+                }
+                actor
+            }
+        };
+        if !actor {
             continue;
         }
         scan.accepted += 1;
         let (lo, hi) = game_box(aabb, gt);
-        let e = bounds.entry(r.0).or_insert((lo, hi));
+        let e = so_far.get_or_insert((lo, hi));
         for k in 0..3 {
             e.0[k] = e.0[k].min(lo[k]);
             e.1[k] = e.1[k].max(hi[k]);
         }
+    }
+    if let (Some((id, _)), Some(whole)) = (of, so_far) {
+        bounds.insert(id, whole);
     }
     (bounds, scan)
 }
@@ -642,19 +664,22 @@ fn sync_volumes(
         // In the player's way where its body is now, unless the character controller
         // walks it (its block is where its character is, `crate::player`).
         if !dead && id != FormId::PLAYER_REF.0 && !puppet && !phys.npcs.contains_key(&id) && !blocks.in_nobodys_way.contains(&id) {
-            let mut block = blocking::block_for(id, lo, hi, posed.and_then(|p| blocking::torso(&p.segments)));
-            // Stopping removes the character (nvforever::residents::think), but must
-            // keep the widened creature circle at its feet [design, #2535].
-            if let Some(&radius) = phys.actor_block_radii.get(&id).filter(|&&r| r > block.radius) {
-                block = blocking::Block::character(id, creature_feet[&id], radius, hi[2] - lo[2], false);
-            }
-            // One that stands where it may be pushed is where its owner has it, with
-            // the pushes still to come.
-            // ACBS "Not Pushable": never pushed aside (actor-fields.md §1). Read only
-            // for one that stands so (`pushed_block`).
-            let not_pushable = || sim.base_of(id).zip(script.as_deref().and_then(|s| s.rt.as_ref())).is_some_and(|(b, rt)| { let (seed, at) = sim.pick(&rt.game, FormId(id)); rt.game.runtime_minor_flags(b, seed, at) }.not_pushable);
-            let block = pushed_block(block, blocks.standing_now(id), not_pushable);
-            blocks.list.push(held.get(&id).copied().unwrap_or(block));
+            // One in an attack keeps the block it has.
+            let block = held.get(&id).copied().unwrap_or_else(|| {
+                let mut block = blocking::block_for(id, lo, hi, posed.and_then(|p| blocking::torso(&p.segments)));
+                // Stopping removes the character (nvforever::residents::think), but must
+                // keep the widened creature circle at its feet [design, #2535].
+                if let Some(&radius) = phys.actor_block_radii.get(&id).filter(|&&r| r > block.radius) {
+                    block = blocking::Block::character(id, creature_feet[&id], radius, hi[2] - lo[2], false);
+                }
+                // One that stands where it may be pushed is where its owner has it, with
+                // the pushes still to come.
+                // ACBS "Not Pushable": never pushed aside (actor-fields.md §1). Read only
+                // for one that stands so (`pushed_block`).
+                let not_pushable = || sim.base_of(id).zip(script.as_deref().and_then(|s| s.rt.as_ref())).is_some_and(|(b, rt)| { let (seed, at) = sim.pick(&rt.game, FormId(id)); rt.game.runtime_minor_flags(b, seed, at) }.not_pushable);
+                pushed_block(block, blocks.standing_now(id), not_pushable)
+            });
+            blocks.list.push(block);
         }
         let lead = lead.as_deref().and_then(|l| l.0.get(&id)).copied().filter(|_| !dead);
         if keep {

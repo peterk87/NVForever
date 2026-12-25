@@ -102,20 +102,31 @@ struct SlotTracks {
     which: Box<[usize]>,
     /// Whether one of them keeps a cycle of its own ([`MaterialTrack::cycle`]).
     own_cycle: bool,
+    /// Whether one of them goes with the clip's time.
+    of_clip: bool,
 }
 
 impl SlotTracks {
     fn new(of: &Arc<Vec<MaterialTrack>>, shape: &str) -> SlotTracks {
         let which: Box<[usize]> = of.iter().enumerate().filter(|(_, tr)| tr.shape == shape).map(|(i, _)| i).collect();
         let own_cycle = which.iter().any(|&i| of[i].cycle.is_some());
-        SlotTracks { of: of.clone(), which, own_cycle }
+        let of_clip = which.iter().any(|&i| of[i].cycle.is_none());
+        SlotTracks { of: of.clone(), which, own_cycle, of_clip }
+    }
+
+    /// The moment at `t` of the clip, after `clock` seconds of play. What none of the tracks
+    /// asks for is left out, so a shape that the clip only holds still, or does not name, is
+    /// posed once.
+    fn moment(&self, t: f32, clock: f32, dark: bool) -> Moment {
+        let lit = |asked: bool, at: f32| (asked && !dark).then(|| at.to_bits());
+        (lit(self.of_clip, t), lit(self.own_cycle, clock), dark)
     }
 }
 
 /// All that the look of a shape depends on while the same tracks pose it: the time in the
-/// clip, the seconds of play where a track has its own cycle (both as bits), and whether the
-/// idle is dark.
-type Moment = (u32, Option<u32>, bool);
+/// clip where a track goes with it, the seconds of play where one has its own cycle (both as
+/// bits, and neither in the dark), and whether the idle is dark.
+type Moment = (Option<u32>, Option<u32>, bool);
 
 impl MaterialSlot {
     pub fn new(shape: String, entity: Entity, handle: Handle<NifMaterial>, emissive: [f32; 3], emissive_mult: f32, alpha: f32) -> MaterialSlot {
@@ -358,7 +369,7 @@ impl RigMaterials {
                     slot.at = None;
                 }
                 let Some(found) = &slot.found else { continue };
-                moment = Some((t.to_bits(), found.own_cycle.then(|| clock.to_bits()), dark));
+                moment = Some(found.moment(t, clock, dark));
                 if slot.at == moment && slot.faded == fade {
                     drawing.driven.stood_still();
                     continue;
@@ -1137,6 +1148,35 @@ mod tests {
         let v = sample(&slots, &tracks, 5.9, 50.0, false)[0].uv;
         assert!((v[1] - 13.333332 / 36.666668).abs() < 1e-4, "{v:?}");
         assert!((v[0] - 5.9 / 44.1).abs() < 1e-4, "{v:?}");
+    }
+
+    #[test]
+    fn a_shape_rests_from_what_does_not_pose_it() {
+        let track = |shape: &str, own: bool| MaterialTrack {
+            shape: shape.into(),
+            target: MaterialTarget::EmissiveMult,
+            values: Arc::new(ValueTrack::Float(Channel::Keys(keys(&[(0.0, [0.0]), (4.0, [1.0])])))),
+            cycle: own.then_some(crate::anim_play::OwnCycle { start: 0.0, stop: 4.0, frequency: 1.0, phase: 0.0, cycle_type: 0 }),
+            priority: 0,
+        };
+        let idle = Arc::new(vec![track("clip", false), track("own", true), track("both", false), track("both", true)]);
+        // Whether the shape is posed again when the clip goes on, when the play does, when it
+        // goes dark, and for the time in the dark.
+        for (shape, clip, play) in [("clip", true, false), ("own", false, true), ("both", true, true), ("none", false, false)] {
+            let found = SlotTracks::new(&idle, shape);
+            let at = found.moment(1.0, 9.0, false);
+            assert_eq!(at, found.moment(1.0, 9.0, false), "{shape}");
+            assert_eq!(at != found.moment(1.5, 9.0, false), clip, "{shape}");
+            assert_eq!(at != found.moment(1.0, 9.5, false), play, "{shape}");
+            assert_ne!(at, found.moment(1.0, 9.0, true), "{shape}");
+            assert_eq!(found.moment(1.0, 9.0, true), found.moment(2.0, 11.0, true), "{shape}");
+            // And what it rests from is what would look the same.
+            let s = slot(shape);
+            let look = |t, clock, dark| sample_slot(&s, naming(&idle, shape), t, clock, dark).0;
+            assert!(clip || look(1.0, 9.0, false) == look(1.5, 9.0, false), "{shape}");
+            assert!(play || look(1.0, 9.0, false) == look(1.0, 9.5, false), "{shape}");
+            assert_eq!(look(1.0, 9.0, true), look(2.0, 11.0, true), "{shape}");
+        }
     }
 
     #[test]
