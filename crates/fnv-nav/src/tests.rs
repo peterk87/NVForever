@@ -2304,14 +2304,22 @@ fn fast_astar_finds_the_same_paths_as_before() {
     assert!(compared > 500, "{compared}");
 }
 
-/// Two big grids far apart: the goal is unreachable but its region is too large for the
-/// backwards checks, so the old search floods all 20,000 triangles.
+/// One walkable area (another would be ruled out by the areas), two big grids with a strip
+/// of water between them that is closed to this actor: the goal is unreachable but its side
+/// is too large for the backwards checks, so the old search floods all 20,000 triangles.
 fn flood() -> (NavGraph, Place, Place, PathParams) {
-    let far = 1_000_000.0_f32;
-    let g = graph(&[(grid(1, [0.0, 0.0], 100, 100, 100.0, &[], flat), W), (grid(2, [far, 0.0], 100, 100, 100.0, &[], flat), W)]);
+    let mut floor = grid(1, [0.0, 0.0], 100, 100, 100.0, &[], flat);
+    let mut water = grid(2, [10_000.0, 0.0], 1, 100, 100.0, &[], flat);
+    let mut beyond = grid(3, [10_100.0, 0.0], 100, 100, 100.0, &[], flat);
+    seam(&mut floor, &mut water, link_kind::PORTAL);
+    seam(&mut water, &mut beyond, link_kind::PORTAL);
+    for t in &mut water.triangles {
+        t.flags |= tri_flags::WATER;
+    }
+    let g = graph(&[(floor, W), (water, W), (beyond, W)]);
     let from = Place { space: W, pos: [50.0, 50.0, 0.0] };
-    let to = Place { space: W, pos: [far + 5050.0, 5050.0, 0.0] };
-    (g, from, to, PathParams { ledges: true, ..Default::default() })
+    let to = Place { space: W, pos: [15_050.0, 5050.0, 0.0] };
+    (g, from, to, PathParams { water: false, ..Default::default() })
 }
 
 #[test]
@@ -2323,13 +2331,29 @@ fn the_expansion_cap_stops_a_flooding_search_as_too_far() {
         other => panic!("old search: {other:?}"),
     }
     g.search_tuning = SearchTuning { expand_cap: 1_000, fail_ttl: None, ..SearchTuning::NEW };
-    assert_eq!(g.find_path(from, to, &p), Err(PathError::TooFar { expanded: 1_001 }));
+    // The cap, and half of it again for the second search, straight for the goal.
+    assert_eq!(g.find_path(from, to, &p), Err(PathError::TooFar { expanded: 1_001 + 501 }));
     // A goal within reach under the cap is found as before.
     let near = Place { space: W, pos: [950.0, 850.0, 0.0] };
     let capped = g.find_path(from, near, &p);
     g.search_tuning = SearchTuning::OLD;
     assert_eq!(capped, g.find_path(from, near, &p));
     assert!(capped.is_ok());
+}
+
+/// A way the cap stops the first search short of is found by the second one, which goes
+/// straight for the goal (#9493): water that costs 50 times as much as land.
+#[test]
+fn a_leg_that_runs_into_the_cap_is_searched_once_more() {
+    let (mut g, from, _, _) = flood();
+    let p = PathParams { water_cost: 50.0, ..Default::default() };
+    let to = Place { space: W, pos: [12_050.0, 50.0, 0.0] };
+    g.search_tuning = SearchTuning::OLD;
+    let whole = g.find_path(from, to, &p).expect("a way through the water");
+    assert!(whole.expanded > 1_000, "{}", whole.expanded);
+    g.search_tuning = SearchTuning { expand_cap: 1_000, fail_ttl: None, ..SearchTuning::NEW };
+    let capped = g.find_path(from, to, &p).expect("the second search finds it");
+    assert!(capped.expanded > 1_000 && capped.expanded <= 1_501, "{}", capped.expanded);
 }
 
 /// The cap is one allowance for all of a find_path's legs, not one per leg.
@@ -2341,6 +2365,8 @@ fn the_expansion_cap_spans_the_whole_call() {
     crate::astar::cap_spend(60, true);
     assert_eq!(crate::astar::cap_left(), 0);
     assert!(crate::astar::cap_hit());
+    crate::astar::cap_second_try(100);
+    assert_eq!(crate::astar::cap_left(), 50);
     crate::astar::cap_restore((usize::MAX, false));
     crate::astar::cap_begin(0);
     assert_eq!(crate::astar::cap_left(), usize::MAX);
@@ -2352,7 +2378,7 @@ fn a_capped_search_is_remembered_until_it_expires() {
     let (mut g, from, to, p) = flood();
     g.search_tuning = SearchTuning { expand_cap: 1_000, fail_ttl: Some(std::time::Duration::from_secs(60)), ..SearchTuning::NEW };
     let first = g.find_path(from, to, &p);
-    assert_eq!(first, Err(PathError::TooFar { expanded: 1_001 }));
+    assert_eq!(first, Err(PathError::TooFar { expanded: 1_001 + 501 }));
     assert_eq!(g.fail_cache.lock().unwrap().len(), 1);
     // From elsewhere in the same area: the remembered failure, at once.
     let t0 = std::time::Instant::now();
@@ -2360,7 +2386,7 @@ fn a_capped_search_is_remembered_until_it_expires() {
     assert!(t0.elapsed() < std::time::Duration::from_millis(5) || cfg!(miri));
     // Other parameters are another search.
     let other = PathParams { radius: 30.0, ..p.clone() };
-    assert_eq!(g.find_path(from, to, &other), Err(PathError::TooFar { expanded: 1_001 }));
+    assert_eq!(g.find_path(from, to, &other), Err(PathError::TooFar { expanded: 1_001 + 501 }));
     assert_eq!(g.fail_cache.lock().unwrap().len(), 2);
     // A graph change forgets them.
     g.compute_areas();

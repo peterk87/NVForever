@@ -992,6 +992,7 @@ impl NavGraph {
             Err(PathError::TooFar { expanded }) => expanded,
             found => return found,
         };
+        crate::astar::cap_second_try(self.search_tuning.expand_cap);
         match self.search(start, s_at, goal, g_at, space, p, door_endpoints, GREED) {
             Ok((chain, n)) => Ok((chain, spent + n)),
             Err(PathError::TooFar { expanded }) => Err(PathError::TooFar { expanded: spent + expanded }),

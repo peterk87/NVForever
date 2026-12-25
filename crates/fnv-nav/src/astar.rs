@@ -35,7 +35,8 @@ pub struct SearchTuning {
     pub fast: bool,
     /// `NVF_NAV_EXPAND_CAP` (default [`DEFAULT_EXPAND_CAP`], `0` = none): the most
     /// triangles one [`crate::NavGraph::find_path`] expands over all its legs, on top of
-    /// [`PathParams::max_expanded`].
+    /// [`PathParams::max_expanded`]; a leg searched a second time may spend half of it again
+    /// ([`cap_second_try`]).
     pub expand_cap: usize,
     /// `NVF_NAV_FAIL_CACHE` (default on, [`DEFAULT_FAIL_TTL`]; `0` = off; a number above 1
     /// is the lifetime in ms): how long a search that ran into a limit is remembered.
@@ -107,6 +108,16 @@ pub(crate) fn cap_spend(n: usize, hit: bool) {
     CAP.with(|c| {
         let (left, was) = c.get();
         c.set((left.saturating_sub(n), was || hit));
+    });
+}
+
+/// A leg's second search, straight for its end (`NavGraph::search_leg`), may spend half of
+/// `cap` again: it finds its way in far fewer expansions than the first one ran out in, and
+/// with nothing left it would end before it began [engine choice].
+pub(crate) fn cap_second_try(cap: usize) {
+    CAP.with(|c| {
+        let (left, hit) = c.get();
+        c.set((left.max(cap / 2), hit));
     });
 }
 
