@@ -16,7 +16,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
 use bevy::asset::AssetHandleProvider;
 use fnv_dds::{block_alpha, to_rgba8, Dds, DdsHeader, DdsLevels, Format};
-use std::collections::HashMap;
+use bevy::platform::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -127,13 +128,45 @@ pub struct Residency {
 type CachedTexture = (Handle<Image>, TextureFormat, bool);
 type CachedTextures = HashMap<(String, TextureUsage), Option<CachedTexture>>;
 
+/// A value that counts how often it was opened for changing, by whomever: what was read of it
+/// is still so while the count stands.
+#[derive(Default)]
+struct Counted<T> {
+    value: T,
+    opened: u64,
+}
+
+impl<T> Deref for Counted<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for Counted<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.opened += 1;
+        &mut self.value
+    }
+}
+
+/// The state of all that a census of the streamed textures is made from: whether streaming is
+/// on, the times the cache's three maps were opened for changing, and the keys pinned (which
+/// are only ever added).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CensusOf {
+    on: bool,
+    opened: [u64; 3],
+    pinned: usize,
+}
+
 /// Loaded textures by (VFS path, usage); `None` remembers a failure.
 /// Each loaded handle retains its source's alpha classification.
 #[derive(Resource, Default)]
 pub struct TextureCache {
-    map: CachedTextures,
+    map: Counted<CachedTextures>,
     /// Copies sampled with clamped edges ([`Self::get_clamped`]), by the same key.
-    clamped: CachedTextures,
+    clamped: Counted<CachedTextures>,
     /// Files read ahead on a worker thread ([`Self::offer`]), by resolved path, with when
     /// they came in.
     ahead: HashMap<String, (Vec<u8>, f64)>,
@@ -155,7 +188,7 @@ pub struct TextureCache {
     pub failures: Vec<String>,
     /// The residency record of each flat texture held, by the same key as `map` and
     /// `clamped` ([`Self::residency`]); dropped with the last of its entries.
-    residency: HashMap<(String, TextureUsage), Residency>,
+    residency: Counted<HashMap<(String, TextureUsage), Residency>>,
     /// Reloads at another level asked for and not applied yet ([`Self::reload_at`]).
     reloads: Vec<PendingReload>,
     /// Reloads applied or given up, for whoever asked ([`Self::take_reloaded`]).
@@ -169,7 +202,9 @@ pub struct TextureCache {
     /// Textures streaming loaded low that something other than a world model asked for since
     /// (pinned: [`WorkerTextures::stream_request`]), to be put back at their floor once
     /// ([`Self::stream_census`]).
-    restores: std::collections::HashSet<(String, TextureUsage)>,
+    restores: HashSet<(String, TextureUsage)>,
+    /// What the last whole census was made from ([`Self::stream_census_if_changed`]).
+    census_of: Option<CensusOf>,
 }
 
 /// What [`TextureCache::snapshot_shared`] keeps between its calls.
@@ -252,7 +287,7 @@ pub struct WorkerTextures {
     /// Texture streaming only: the cache keys asked for outside a world model's preparation
     /// ([`stream_scope`]), which therefore load at their floor and are never streamed
     /// ([`Self::stream_request`]). Empty while streaming is off.
-    pinned: Mutex<std::collections::HashSet<(String, TextureUsage)>>,
+    pinned: Mutex<HashSet<(String, TextureUsage)>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1596,7 +1631,7 @@ impl TextureCache {
         // still sampled by a material. Keep that handle discoverable only while
         // an external owner holds it; canonical copies retain their usual grace
         // (none at a travel trim: the place left is gone, #5439).
-        let mut canonical = bevy::platform::collections::HashSet::with_capacity(self.map.len() + self.clamped.len());
+        let mut canonical = HashSet::with_capacity(self.map.len() + self.clamped.len());
         canonical.extend(self.handles().map(Handle::id));
         let worker_keep = if keep == crate::release::TRIM { 0.0 } else { WORKER_KEEP_SECS };
         let copies = {
@@ -2215,24 +2250,31 @@ impl TextureCache {
     /// would leave the record wrong for the other].
     fn reload_range(&self, path: &str, usage: TextureUsage, images: &Assets<Image>) -> Result<(std::ops::RangeInclusive<u32>, &Handle<Image>), String> {
         let key = (path.to_string(), usage);
-        let Some(Some((handle, ..))) = self.map.get(&key) else { return Err("not held".into()) };
-        if self.clamped.get(&key).is_some_and(Option::is_some) {
+        let (range, handle, _) = self.reload_range_of(&key, self.residency.get(&key), images).map_err(String::from)?;
+        Ok((range, handle))
+    }
+
+    /// [`Self::reload_range`] of the texture at `key`, whose residency record is `r`; its image
+    /// too.
+    #[allow(clippy::type_complexity)]
+    fn reload_range_of<'a, 'i>(&'a self, key: &(String, TextureUsage), r: Option<&Residency>, images: &'i Assets<Image>) -> Result<(std::ops::RangeInclusive<u32>, &'a Handle<Image>, &'i Image), std::borrow::Cow<'static, str>> {
+        let Some(Some((handle, ..))) = self.map.get(key) else { return Err("not held".into()) };
+        if self.clamped.get(key).is_some_and(Option::is_some) {
             return Err("it has a clamped copy".into());
         }
-        let Some(r) = self.residency.get(&key) else { return Err("no residency record".into()) };
+        let Some(r) = r else { return Err("no residency record".into()) };
         if r.source.is_none() {
             return Err("its file is in no source".into());
         }
         let Some(image) = images.get(handle.id()) else { return Err("its image is not in the image store".into()) };
-        let d = &image.texture_descriptor;
-        if d.dimension != TextureDimension::D2 || d.size.depth_or_array_layers != 1 || image.texture_view_descriptor.is_some() {
+        if !plain_2d(image) {
             return Err("not a plain 2D image".into());
         }
         let highest = r.file_levels.saturating_sub(RELOAD_MIN_LEVELS);
         if r.floor > highest {
-            return Err(format!("{} levels in the file leave no level to change to", r.file_levels));
+            return Err(format!("{} levels in the file leave no level to change to", r.file_levels).into());
         }
-        Ok((r.floor..=highest, handle))
+        Ok((r.floor..=highest, handle, image))
     }
 
     /// The textures that may be reloaded at a level other than their own now, for a caller
@@ -2404,34 +2446,74 @@ impl TextureCache {
     /// [`WorkerTextures::stream_request`]) stops being streamed here, for good, and is listed
     /// to be put back while it is below its floor. Empty while streaming is off.
     pub fn stream_census(&mut self, images: &Assets<Image>) -> StreamCensus {
-        if !streaming() {
-            return StreamCensus::default();
+        self.take_census(images).0
+    }
+
+    /// [`Self::stream_census`], or `None` while it would be what this last gave: the cache and
+    /// the pinned keys are as they were then. An image that is not in the store yet, or is not
+    /// one that can be reloaded, can change without the cache, so while a texture has such an
+    /// image the census is made each time. One that is there stays while the cache has its
+    /// handle: nobody takes the image of a cached texture out by hand.
+    pub fn stream_census_if_changed(&mut self, images: &Assets<Image>) -> Option<StreamCensus> {
+        if self.census_of == Some(self.census_state()) {
+            return None;
         }
-        {
+        let (census, by_the_cache_alone) = self.take_census(images);
+        self.census_of = by_the_cache_alone.then(|| self.census_state());
+        Some(census)
+    }
+
+    fn census_state(&self) -> CensusOf {
+        CensusOf {
+            on: streaming(),
+            opened: [self.map.opened, self.clamped.opened, self.residency.opened],
+            pinned: self.workers.pinned.lock().expect("pinned textures").len(),
+        }
+    }
+
+    /// The census, and whether no texture was left out of it for its image's sake.
+    fn take_census(&mut self, images: &Assets<Image>) -> (StreamCensus, bool) {
+        if !streaming() {
+            return (StreamCensus::default(), true);
+        }
+        let pinned_since: Vec<(String, TextureUsage)> = {
             let pinned = self.workers.pinned.lock().expect("pinned textures");
-            for (key, r) in self.residency.iter_mut() {
-                if r.streamed && pinned.contains(key) {
-                    r.streamed = false;
-                    if r.top_level > r.floor {
-                        self.restores.insert(key.clone());
-                    }
-                }
+            self.residency.iter().filter(|(key, r)| r.streamed && pinned.contains(*key)).map(|(key, _)| key.clone()).collect()
+        };
+        for key in pinned_since {
+            let Some(r) = self.residency.get_mut(&key) else { continue };
+            r.streamed = false;
+            if r.top_level > r.floor {
+                self.restores.insert(key);
             }
         }
         let residency = &self.residency;
         self.restores.retain(|key| residency.get(key).is_some_and(|r| !r.streamed && r.top_level > r.floor));
-        let entry = |key: &(String, TextureUsage)| -> Option<StreamedTexture> {
-            let r = self.residency.get(key)?;
-            let (_, handle) = self.reload_range(&key.0, key.1, images).ok()?;
-            let size = images.get(handle.id())?.texture_descriptor.size;
+        let by_the_cache_alone = std::cell::Cell::new(true);
+        let entry = |key: &(String, TextureUsage), r: &Residency| -> Option<StreamedTexture> {
+            let Ok((_, handle, image)) = self.reload_range_of(key, Some(r), images) else {
+                if let Some(Some((handle, ..))) = self.map.get(key) {
+                    by_the_cache_alone.set(by_the_cache_alone.get() && images.get(handle.id()).is_some_and(plain_2d));
+                }
+                return None;
+            };
+            let size = image.texture_descriptor.size;
             let file_side = (u64::from(size.width.max(size.height)) << r.top_level).min(u64::from(u32::MAX)) as u32;
             Some(StreamedTexture { path: key.0.clone(), usage: key.1, id: handle.id(), top_level: r.top_level, floor: r.floor, file_levels: r.file_levels, file_side })
         };
-        StreamCensus {
-            streamed: self.residency.iter().filter(|(_, r)| r.streamed).filter_map(|(key, _)| entry(key)).collect(),
-            restore: self.restores.iter().filter_map(entry).collect(),
-        }
+        let census = StreamCensus {
+            streamed: self.residency.iter().filter(|(_, r)| r.streamed).filter_map(|(key, r)| entry(key, r)).collect(),
+            restore: self.restores.iter().filter_map(|key| entry(key, self.residency.get(key)?)).collect(),
+        };
+        (census, by_the_cache_alone.get())
     }
+}
+
+/// Whether `image` is one a reload can put another level in place of
+/// ([`TextureCache::reload_at`]): two dimensions, one layer, the usual view.
+fn plain_2d(image: &Image) -> bool {
+    let d = &image.texture_descriptor;
+    d.dimension == TextureDimension::D2 && d.size.depth_or_array_layers == 1 && image.texture_view_descriptor.is_none()
 }
 
 /// A texture texture streaming may reload ([`TextureCache::stream_census`]).
@@ -2794,7 +2876,7 @@ fn remembered<T: Copy>(known: &Mutex<HashMap<String, T>>, key: String, compute: 
 mod tests {
     use super::first_person_texture;
     use super::{alpha_shares, dds_image, remembered, AlphaShares, TextureFormat};
-    use std::collections::HashMap;
+    use bevy::platform::collections::HashMap;
     use std::sync::Mutex;
 
     fn owned_worker_image(srgb: bool) -> super::DecodedTexture {
@@ -4770,6 +4852,74 @@ mod kept_level_tests {
         let skip = mip_skip();
         assert_eq!((r.top_level, r.floor), (skip_levels(256, 256, 9, skip, true) as u32, u32::from(skip)));
         assert!(cache.residency("textures\\wall.dds", TextureUsage::Linear).is_none(), "not loaded in that role");
+    }
+
+    /// The census that is made only when something changed is always what a whole one would be:
+    /// through first loads in and out of a world model, clamped copies, reloads, textures let
+    /// go, and images that come into the store after their texture came into the cache.
+    #[test]
+    fn the_census_is_made_again_whenever_it_would_differ() {
+        let _streaming = streaming_for_test(true);
+        let dir = Folder::new("census");
+        let names: Vec<String> = (0..12).map(|i| format!("t{i}.dds")).collect();
+        for name in &names {
+            dir.write(name, &blocks(b"DXT1", 256, 256, 8));
+        }
+        let data = dir.data();
+        let (mut cache, mut images) = (TextureCache::default(), Assets::<Image>::default());
+        let mut seed = 11u32;
+        let mut roll = move |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        let by_path = |mut c: StreamCensus| {
+            c.streamed.sort_by(|a, b| a.path.cmp(&b.path));
+            c.restore.sort_by(|a, b| a.path.cmp(&b.path));
+            c
+        };
+        let (mut last, mut same, mut away) = (StreamCensus::default(), 0, None);
+        let mut most = (0, 0);
+        for turn in 0..600 {
+            let name = &names[roll(names.len())];
+            let key = (fnv_vfs::normalize(&format!("textures\\{name}")), TextureUsage::Color);
+            match roll(12) {
+                0..=3 => {
+                    let _world = stream_scope(roll(12) > 0);
+                    cache.get(name, true, &data, &mut images, None);
+                }
+                4 if roll(4) == 0 => drop(cache.get_clamped(name, true, &data, &mut images, None)),
+                5 | 6 => {
+                    let level = roll(4) as u32;
+                    if cache.reload_at(&key.0, key.1, level, &data, &images, None).is_ok() {
+                        reloaded(&mut cache, &mut images);
+                    }
+                }
+                7 if roll(3) == 0 => {
+                    cache.map.remove(&key);
+                    cache.clamped.remove(&key);
+                    cache.prune_residency();
+                }
+                8 => {
+                    if let Some((id, image)) = away.take() {
+                        images.insert(id, image).unwrap();
+                    } else if let Some(id) = cache.map.get(&key).and_then(Option::as_ref).map(|(h, ..)| h.id()) {
+                        // As one that a worker is still reading: in the cache since just now,
+                        // not in the store yet.
+                        away = images.remove(id).map(|image| (id, image));
+                        cache.map.get_mut(&key);
+                    }
+                }
+                _ => {}
+            }
+            match cache.stream_census_if_changed(&images) {
+                Some(census) => last = by_path(census),
+                None => same += 1,
+            }
+            assert_eq!(by_path(cache.stream_census(&images)), last, "turn {turn}");
+            most = (most.0.max(last.streamed.len()), most.1.max(last.restore.len()));
+        }
+        assert!(same > 100 && same < 500, "{same} of 600 had nothing new");
+        assert!(most.0 > 3 && most.1 > 0, "{most:?}");
     }
 
     /// Wait for the pending reloads to be read and put in; their outcomes.
