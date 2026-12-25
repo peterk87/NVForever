@@ -68,7 +68,7 @@ pub struct OtherState {
     /// base form (`Game::package_list`).
     pub package_lists: FormMap<Vec<FormId>>,
     /// SetFlagsLow/High's record flags.
-    flags: FormMap<u32>,
+    pub flags: FormMap<u32>,
     /// Explicit `SetPersistent` session overrides (separate from `flags` so unrelated
     /// `SetReferenceFlag` / `SetFlagsLow` writes do not clear persistent-group refs whose
     /// static record lacks bit `0x400`) [design]. Not saved, like `flags`: a load reads

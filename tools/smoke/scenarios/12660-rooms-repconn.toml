@@ -3,7 +3,7 @@ name = "rooms-repconn"
 source = "playtest list 7 item 47 (docs/design/frame-rate-audit.md §3; docs/spec-notes/level-design.md §3.1): the REPCONN test site's facility floor draws only the rooms seen through portals"
 note = "RocketLabMid has 17 room markers and 31 portals. From the start (room 0008D44A) 11 rooms and the unbounded space are in view and about 1,200 meshes are hidden; pictures with and without the culling were the same (frame-rate-audit.md §3). Unseen, so the ghouls stay where they are"
 areas = ["renderer", "performance"]
-paths = ["engine/nvforever/src/rooms.rs", "engine/nvforever/src/draw_distance.rs"]
+paths = ["engine/nvforever/src/rooms.rs", "engine/nvforever/src/draw_distance.rs", "engine/nvforever/src/rooms/lamps.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1" }
 args = ["--cell", "RocketLabMid", "--play", "--no-voice", "--no-messages"]
 run_seconds = 12

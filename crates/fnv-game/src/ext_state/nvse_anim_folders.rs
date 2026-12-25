@@ -20,7 +20,7 @@ pub struct AnimFolders {
     /// actor at the last full `REFRESH_FRAMES` (or `refresh_anim_folders_for`) evaluation,
     /// reused on intermediate frames so per-frame polling evaluates strictly
     /// `pollCondition: true` entries [design].
-    cached_non_polled: FormMap<Vec<usize>>,
+    pub cached_non_polled: FormMap<Vec<usize>>,
     /// The files each actor's entries give now, by (actor, first person), the lowest
     /// priority first (a later file of the same group wins, as with the engine's
     /// replacements).
@@ -32,7 +32,7 @@ pub struct AnimFolders {
     pub rng: ChaCha8Rng,
     /// Stable `chances.txt` picks per actor, retained until the actor's equipped weapon,
     /// weapon mods, or matching entry set changes [design]. Not saved.
-    picks: FormMap<CachedActorPicks>,
+    pub picks: FormMap<CachedActorPicks>,
     /// True strictly while evaluating a kNVSE `AnimGroupOverride` JSON condition so the
     /// `[design]` 1-arg `ref.HasKeyword "keyword"` compatibility form is scoped to kNVSE
     /// JSON conditions and never accepted in ordinary scripts (`nvse_jip2.rs`) [design].

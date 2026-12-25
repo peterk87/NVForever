@@ -337,8 +337,7 @@ impl Inner {
     fn new(socks: Sockets, me: Identity, host: bool, lobby: Option<u32>) -> (Self, Control) {
         let mut secure = Secure::new(me);
         secure.set_lobby(lobby);
-        let ports = (socks.local_addr().ok().filter(SocketAddr::is_ipv4).map(|a| a.port()), socks.local_addr_v6().map(|a| a.port()));
-        let shared = Arc::new(Mutex::new(Shared { ports, ..Shared::default() }));
+        let shared = Arc::new(Mutex::new(Shared::default()));
         let s = Self {
             socks,
             secure,
@@ -626,7 +625,6 @@ impl Inner {
                         lock(&self.shared).host_key = Some(key);
                     }
                     self.host_path = Some(at);
-                    lock(&self.shared).host_at = Some(at);
                     self.host_heard = Some(now);
                     self.host_lost = false;
                     for m in std::mem::take(&mut self.waiting) {

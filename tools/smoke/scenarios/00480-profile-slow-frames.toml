@@ -2,7 +2,7 @@
 name = "profile-slow-frames"
 source = "docs/design/frame-rate-audit.md §5 (#1421, 2026-11-03): NVF_PLAY_TEST_PROFILE_HITCH_MS sets the threshold of the profile's hitch lines, so the profiling campaign sees what its 20 ms frames hold; at 1 ms every frame is listed"
 areas = ["profiling"]
-paths = ["engine/nvforever/src/profile.rs", "tools/profile/campaign.py"]
+paths = ["engine/nvforever/src/profile.rs", "tools/profile/campaign.py", "crates/fnv-sim/src/detail_spans.rs", "engine/nvforever/src/extract_on_change.rs", "engine/nvforever/src/log_cost.rs", "engine/nvforever/src/sync_log.rs", "engine/nvforever/src/sync_log/parts.rs", "engine/nvforever/src/sync_log/parts/sweep.rs", "engine/nvforever/src/sync_log/run_queue.rs", "engine/nvforever/src/sync_log/sky_probe.rs", "engine/nvforever/src/sync_log/sky_probe/gate.rs", "engine/nvforever/src/visibility_cost.rs"]
 env = { NVF_PLAY_TEST_UNATTENDED = "1", NVF_PLAY_TEST_PROFILE = "2", NVF_PLAY_TEST_PROFILE_HITCH_MS = "1" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 15
