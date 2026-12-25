@@ -1,4 +1,5 @@
 use crate::asset_changed::AssetChanges;
+use crate::nvf_waiting::{events_queued, Queue};
 use crate::{Asset, AssetEvent, AssetHandleProvider, AssetId, AssetServer, Handle, UntypedHandle};
 use alloc::{sync::Arc, vec::Vec};
 use bevy_ecs::{
@@ -289,7 +290,7 @@ pub struct Assets<A: Asset> {
     dense_storage: DenseAssetStorage<A>,
     hash_map: HashMap<Uuid, A>,
     handle_provider: AssetHandleProvider,
-    queued_events: Vec<AssetEvent<A>>,
+    queued_events: Queue<A>,
     /// Assets managed by the `Assets` struct with live strong `Handle`s
     /// originating from `get_strong_handle`.
     duplicate_handles: HashMap<AssetIndex, u16>,
@@ -597,8 +598,12 @@ impl<A: Asset> Assets<A> {
     ) {
         use AssetEvent::{Added, LoadedWithDependencies, Modified, Removed};
 
+        // NVForever (nvf_waiting.rs): they may be another world's.
+        if assets.queued_events.is_empty() {
+            return;
+        }
         if let Some(mut asset_changes) = asset_changes {
-            for new_event in &assets.queued_events {
+            for new_event in assets.queued_events.iter() {
                 match new_event {
                     Removed { id } | AssetEvent::Unused { id } => asset_changes.remove(id),
                     Added { id } | Modified { id } | LoadedWithDependencies { id } => {
@@ -607,15 +612,15 @@ impl<A: Asset> Assets<A> {
                 };
             }
         }
-        messages.write_batch(assets.queued_events.drain(..));
+        messages.write_batch(assets.queued_events.drain());
     }
 
     /// A run condition for [`asset_events`]. The system will not run if there are no events to
-    /// flush.
+    /// flush. NVForever: without a look at the collection (nvf_waiting.rs).
     ///
     /// [`asset_events`]: Self::asset_events
-    pub(crate) fn asset_events_condition(assets: Res<Self>) -> bool {
-        !assets.queued_events.is_empty()
+    pub(crate) fn asset_events_condition() -> impl Fn() -> bool + Clone + Send + Sync + 'static {
+        events_queued(TypeId::of::<A>())
     }
 }
 
@@ -674,7 +679,7 @@ impl<'a, A: Asset> DerefMut for AssetMut<'a, A> {
 struct AssetMutChangeNotifier<'a, A: Asset> {
     changed: bool,
     asset_id: AssetId<A>,
-    queued_events: &'a mut Vec<AssetEvent<A>>,
+    queued_events: &'a mut Queue<A>,
 }
 
 impl<'a, A: Asset> Drop for AssetMutChangeNotifier<'a, A> {
@@ -688,7 +693,7 @@ impl<'a, A: Asset> Drop for AssetMutChangeNotifier<'a, A> {
 
 /// A mutable iterator over [`Assets`].
 pub struct AssetsMutIterator<'a, A: Asset> {
-    queued_events: &'a mut Vec<AssetEvent<A>>,
+    queued_events: &'a mut Queue<A>,
     dense_storage: Enumerate<core::slice::IterMut<'a, Entry<A>>>,
     hash_map: bevy_platform::collections::hash_map::IterMut<'a, Uuid, A>,
 }

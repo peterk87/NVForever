@@ -1888,6 +1888,11 @@ impl<'a> LoadBuilder<'a> {
 
 /// A system that manages internal [`AssetServer`] events, such as finalizing asset loads.
 pub fn handle_internal_asset_events(world: &mut World) {
+    // NVForever: most frames have none, and nothing to watch.
+    let server = world.resource::<AssetServer>();
+    if server.data.asset_event_receiver.is_empty() && !server.read_infos().watching_for_changes {
+        return;
+    }
     world.resource_scope(|world, server: Mut<AssetServer>| {
         let mut infos = server.write_infos();
         let var_name = vec![];

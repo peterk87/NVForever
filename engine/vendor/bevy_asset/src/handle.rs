@@ -1,4 +1,5 @@
 use crate::{
+    nvf_waiting::Counted,
     Asset, AssetId, AssetIndex, AssetIndexAllocator, AssetPath, AssetServer, Assets,
     ErasedAssetIndex, ReflectHandle, UntypedAssetId,
 };
@@ -30,6 +31,8 @@ pub struct AssetHandleProvider {
 pub(crate) struct DropEvent {
     pub(crate) index: ErasedAssetIndex,
     pub(crate) asset_server_managed: bool,
+    /// NVForever (nvf_waiting.rs).
+    _counted: Counted,
 }
 
 impl AssetHandleProvider {
@@ -91,6 +94,7 @@ impl Drop for StrongHandle {
         let _ = self.drop_sender.send(DropEvent {
             index: ErasedAssetIndex::new(self.index, self.type_id),
             asset_server_managed: self.asset_server_managed,
+            _counted: Counted::new(),
         });
     }
 }

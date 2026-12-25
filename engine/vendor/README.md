@@ -2386,6 +2386,17 @@ While no asset of the kind has changed, `AssetChanged` says so for a stretch of 
 (`rows_may_match`, see "Rows skipped together" under bevy_ecs).
 Drop this patch if Bevy implements an indexed change lookup upstream.
 
+**Nothing waiting** (2026-12-24, `src/nvf_waiting.rs`): every kind of asset has two systems and
+one condition of its own that look in each frame whether handles were dropped or events queued,
+and the game has some fifty kinds. Now two counts say it for all of them. `DROPPED` counts the
+dropped handles that nobody has taken note of yet (raised before the news is sent, lowered when it
+is received), and is the one condition of a set with every `track_assets`. `Queue<A>`, in place of
+the `Vec` of queued events, keeps a count for each kind of the worlds that have any, and
+the condition that asks it is the same code for all kinds. Both only ever err on the side of looking.
+`handle_internal_asset_events` returns at once with an empty channel and nothing watched. [observed:
+the game's start in a town, a test machine, profile of the main thread: these systems
+took 35 of 3,680 µs a frame before]. Tests: in the file.
+
 ## bevy_camera 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 In `src/visibility/range.rs`, the CPU visibility range pass stores per-entity

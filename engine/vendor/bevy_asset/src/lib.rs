@@ -179,6 +179,7 @@ mod handle;
 mod id;
 mod loader;
 mod loader_builders;
+mod nvf_waiting;
 mod path;
 mod reflect;
 mod render_asset;
@@ -203,6 +204,7 @@ pub use server::*;
 pub use uuid;
 
 use crate::{
+    nvf_waiting::{handles_dropped, NvfTracking},
     io::{embedded::EmbeddedAssetRegistry, AssetSourceBuilder, AssetSourceBuilders, AssetSourceId},
     processor::{AssetProcessor, Process},
 };
@@ -419,7 +421,10 @@ impl Plugin for AssetPlugin {
             .add_message::<UntypedAssetLoadFailedEvent>()
             .configure_sets(
                 PreUpdate,
-                AssetTrackingSystems.after(handle_internal_asset_events),
+                (
+                    AssetTrackingSystems.after(handle_internal_asset_events),
+                    NvfTracking.run_if(handles_dropped),
+                ),
             )
             // `handle_internal_asset_events` requires the use of `&mut World`,
             // and as a result has ambiguous system ordering with all other systems in `PreUpdate`.
@@ -678,12 +683,14 @@ impl AssetApp for App {
             .add_systems(
                 PostUpdate,
                 Assets::<A>::asset_events
-                    .run_if(Assets::<A>::asset_events_condition)
+                    .run_if(Assets::<A>::asset_events_condition())
                     .in_set(AssetEventSystems),
             )
             .add_systems(
                 PreUpdate,
-                Assets::<A>::track_assets.in_set(AssetTrackingSystems),
+                Assets::<A>::track_assets
+                    .in_set(NvfTracking)
+                    .in_set(AssetTrackingSystems),
             )
     }
 
