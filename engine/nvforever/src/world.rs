@@ -526,7 +526,7 @@ pub fn wide_prefetch_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("NVF_WIDE_PREFETCH").ok().as_deref().map(str::trim) != Some("0"))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn stream(
     mut commands: Commands,
     world: Res<WorldData>,
@@ -1978,6 +1978,7 @@ fn upload_bytes_per_frame() -> usize {
 /// Take in what worker threads prepared for the cells read ahead
 /// (`ModelCtx::take_fetched`), and set the GPU upload limit: both without limit behind a
 /// loading screen and before the start square is in.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn take_cell_work(
     mut models: ModelCtx,
     time: Res<Time<Real>>,

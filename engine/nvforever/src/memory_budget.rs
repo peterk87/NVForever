@@ -1365,6 +1365,7 @@ fn block_usage(d: &wgpu::Device) -> Option<(u64, u64)> {
 /// Every 2 s (every [`TRAVEL_CHECK_SECS`] while a travel's load is watched, and at once on
 /// the frame after a travel): this process's use of the GPU budget (both read again: other
 /// programs change the budget) and the machine's free RAM; press the caches near either.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn watch_use(
     real: Res<Time<Real>>,
     device: Option<Res<RenderDevice>>,

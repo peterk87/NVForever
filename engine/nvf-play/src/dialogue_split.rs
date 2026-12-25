@@ -147,6 +147,7 @@ struct SplitDialoguePreSet;
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SplitDialoguePostSet;
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn split_dialogue_active(
     state: Option<Res<State<crate::PlayState>>>,
     menu: Option<Res<crate::dialogue_menu::DialogueMenu>>,

@@ -31,6 +31,7 @@ pub struct Imposters {
     /// prepared yet (each spawns once its model is in the cache, prepared on a worker,
     /// instead of every model being prepared on the main thread in one frame: 10-27 ms
     /// each for the Strip's glows), and the counts for the log line.
+    #[allow(clippy::type_complexity)]
     pending: Option<((u32, Vec<usize>), Vec<(u32, fnv_world::Placement)>, usize, usize)>,
 }
 

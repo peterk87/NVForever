@@ -3592,6 +3592,7 @@ mod tests {
         // under `Panned`): a constant 1, so each frame plays its gains as they are.
         let pcm_pan = Pan::new([1.0, 0.3]);
         let other_pan = Pan::new([1.0, 0.3]);
+        #[allow(clippy::type_complexity)]
         let decoders: Vec<(&str, Pan, Box<dyn Iterator<Item = Sample>>)> = vec![
             ("pcm", pcm_pan.clone(), Box::new(ones(Some(pcm_pan)).decoder())),
             ("panned", other_pan.clone(), Box::new(Panned::new(ones(None), other_pan).decoder())),
@@ -3657,6 +3658,7 @@ mod tests {
         let pcm_pan = Pan::new([1.0, 1.0]);
         let other_pan = Pan::new([1.0, 1.0]);
         let plain = PcmSound { samples: samples.clone().into(), channels: 1, rate: RATE, pan: None, reverb: None, loop_region: None, looped: false };
+        #[allow(clippy::type_complexity)]
         let decoders: Vec<(&str, Pan, Box<dyn Iterator<Item = Sample>>)> = vec![
             ("pcm", pcm_pan.clone(), Box::new(PcmSound { pan: Some(pcm_pan.clone()), ..plain.clone() }.decoder())),
             ("panned", other_pan.clone(), Box::new(Panned::new(plain.clone(), other_pan).decoder())),

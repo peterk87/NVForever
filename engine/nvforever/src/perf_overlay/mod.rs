@@ -498,7 +498,7 @@ struct Drawn {
 
 /// Set the panel again when the readings, switches, HUD colour, or touch HUD layout changed
 /// (the settings page's colour rows: `nvf_play::ui_colour`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw(
     mut commands: Commands,
     counter: Res<FpsCounter>,

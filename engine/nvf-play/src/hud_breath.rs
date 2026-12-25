@@ -333,6 +333,7 @@ fn draw(
             height: u(BOX),
             ..default()
         };
+        #[allow(clippy::type_complexity)]
         let mut textures: Vec<(String, Option<(Handle<Image>, Vec2)>)> = Vec::new();
         let mut read_texture = |path: &str| match textures.iter().find(|(n, _)| n == path) {
             Some((_, t)) => t.clone(),

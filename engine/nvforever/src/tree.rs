@@ -448,6 +448,7 @@ pub fn leaf_heading(local: &GlobalTransform, eye: Vec3) -> usize {
 }
 
 /// Each leaf mesh drawn in the order for the camera's heading.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn order_leaves(
     camera: Query<&GlobalTransform, With<nvf_play::PlayerCamera>>,
     // Added<LeafOrder> reads the same component that the second query writes.

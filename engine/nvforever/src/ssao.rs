@@ -993,7 +993,7 @@ pub(crate) struct LightingLog {
 /// (mesh_view_bindings.rs): the pipelines' layout key and the view's bind group are read from
 /// it in the same frame. The texture starts as the zero fallback (distance 0: open, see
 /// ssao_lighting.wesl) until [`prepare`] points it at this frame's denoised texture.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn extract_lighting(
     mut commands: Commands,
     cams: Extract<Query<(RenderEntity, &AmbientOcclusion), With<FlyCam>>>,

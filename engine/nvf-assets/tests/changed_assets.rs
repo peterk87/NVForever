@@ -31,6 +31,7 @@ struct Found {
     or_other: Vec<Entity>,
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn look(
     asset: Query<Entity, AssetChanged<Holds>>,
     either: Query<Entity, Or<(Changed<Holds>, AssetChanged<Holds>)>>,

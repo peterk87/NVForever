@@ -3990,7 +3990,7 @@ impl UiLayoutRemovals<'_, '_> {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn ui_layout_dirty(
     mut warm: Local<u8>,
     mut last_img: Local<bevy::ecs::entity::EntityHashMap<Option<(UVec2, u32, bevy::ui::VisualBox)>>>,
@@ -5164,10 +5164,10 @@ fn write_frame_json(out: &std::path::Path, image: &std::path::Path, args: &Args,
 /// With --time-scale: the clock starts once the cells around the start are loaded; then
 /// one log line per whole game hour, and with --timelapse a screenshot every
 /// --timelapse-step game minutes.
-#[allow(clippy::too_many_arguments)]
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 struct TimelapseSet;
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn timelapse(
     mut last: Local<Option<i32>>,
     mut seen: Local<u32>,

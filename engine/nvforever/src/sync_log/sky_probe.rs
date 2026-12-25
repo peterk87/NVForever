@@ -49,6 +49,7 @@ pub(super) fn install(app: &mut App) {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn extract(
     mut input: ResMut<Input>,
     stamp: Extract<Res<Stamp>>,

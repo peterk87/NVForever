@@ -315,7 +315,7 @@ fn same_worn(actors: &fnv_actor::ActorForms, worn: &[FormId], weapon: Option<For
     worn.len() == dressed_worn.len() && worn.iter().all(|w| dressed_worn.contains(w)) && body(weapon) == body(dressed_weapon)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn follow_inventory(
     mut commands: Commands,
     world: Option<Res<ActorWorld>>,

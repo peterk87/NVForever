@@ -71,6 +71,7 @@ type Lamp = (Entity, &'static GlobalTransform, Option<&'static PointLight>, Opti
 pub struct HiddenActors<'w, 's> {
     meshes: Option<Res<'w, NvfHiddenMeshes>>,
     suns: Query<'w, 's, (&'static DirectionalLight, &'static CascadeShadowConfig)>,
+    #[allow(clippy::type_complexity)]
     lamps: Query<'w, 's, Lamp, Or<(With<PointLight>, With<SpotLight>)>>,
     /// The lamps whose shadows are ray traced: no maps, but shadows.
     traced: Option<Res<'w, RtSlottedLamps>>,

@@ -734,6 +734,7 @@ struct Changes<'w, 's> {
     transforms: Query<'w, 's, (Entity, Ref<'static, GlobalTransform>), With<InRooms>>,
     /// Those not hidden here whose layers changed: they may be free to hide now. (A hidden one
     /// is shown for its rooms alone, whatever its layers.)
+    #[allow(clippy::type_complexity)]
     layered: Query<'w, 's, Entity, (With<InRooms>, Without<RoomHidden>, Or<(Changed<RenderLayers>, Changed<PlaceLayered>)>)>,
     stripped: RemovedComponents<'w, 's, RenderLayers>,
     /// The hidden ones among the entities that are gone.

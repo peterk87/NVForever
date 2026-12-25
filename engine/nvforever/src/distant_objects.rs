@@ -1131,7 +1131,7 @@ fn predecessor_goes(level: f32, covered: bool, leaving: bool, crossfade: bool) -
 /// The distant cells' streaming each frame (module notes); after the ring, before
 /// [`fade_distant`]. A settled frame (nothing under way, the inputs unchanged) returns
 /// after comparing them.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn stream(
     mut commands: Commands,
     world: Res<WorldData>,

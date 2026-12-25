@@ -588,7 +588,7 @@ pub fn ring_casts_shadows(shadows: bool, reach: f32, loaded: i32) -> bool {
 /// The ring's streaming each frame (module notes); after `world::stream`, before
 /// [`fade_ring`]. Its whole main-thread time once the ring has been on is added to the
 /// summary's milliseconds (the commands it queues are applied later, outside it).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn stream(
     mut commands: Commands,
     world: Res<WorldData>,

@@ -755,6 +755,7 @@ fn placed_gains(sim: &SimState, player: Option<&Player>, second: Option<&SecondL
 
 /// Where a line is heard from, whether it is out of hearing, and its initial stereo pan
 /// (for lines heard in the world; `None` for the player's conversation or 2D lines).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn line_hearing(g: &Game, sim: &SimState, player: Option<&Player>, second: Option<&SecondListener>, s: &Said) -> (Option<Option<([f32; 3], f32)>>, Option<String>, Option<Pan>) {
     let heard = if s.conversation || s.two_d {
         None

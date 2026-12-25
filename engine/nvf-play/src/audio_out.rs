@@ -450,7 +450,7 @@ impl Gain {
         // Silence stays silence at any steady gain.
         if played > 0 || !steady {
             let (mut heard, mut audible) = (0, 0);
-            for (o, s) in out.chunks_exact_mut(CHANNELS as usize).zip(block.chunks_exact(CHANNELS as usize)) {
+            for (o, s) in out.as_chunks_mut::<{ CHANNELS as usize }>().0.iter_mut().zip(block.as_chunks::<{ CHANNELS as usize }>().0) {
                 let (mut loud_before, mut loud_after) = (false, false);
                 for (o, s) in o.iter_mut().zip(s) {
                     if !steady {

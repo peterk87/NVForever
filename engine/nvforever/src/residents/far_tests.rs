@@ -64,6 +64,7 @@ fn placed(sig: &[u8; 4], id: u32, base: u32, pos: [f32; 3]) -> Vec<u8> {
 }
 
 /// The packages of the `n`th resident of `room`, chosen among by the hour.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn packages(room: u32, n: u32) -> Vec<(u8, (i32, u32, i32), Option<u32>, (u8, u32))> {
     let mark = |k: u32| (0, MARK + (room + k) % ROOMS, 0);
     let here = |radius| (3, 0, radius);

@@ -129,7 +129,7 @@ type Lamp = (Entity, Ref<'static, GlobalTransform>, Option<&'static PointLight>,
 
 /// Mark the lamps that light nothing in view (module notes). Runs after [`super::cull`], on the
 /// rooms it found in view for this frame.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn leave_out(
     mut commands: Commands,
     mut rooms: ResMut<Rooms>,
