@@ -2993,3 +2993,13 @@ Both licenses are included. With NVF_UI_PASSES set to 1, skip focus scans
 when no legacy Interaction or visible relative cursor can receive a write.
 Use 2 for single-pointer early exit below a blocking UI hit, 3 for both.
 With no setting the original focus and picking rules apply.
+
+## bevy_mikktspace 1.0.0 (Zlib AND (MIT OR Apache-2.0), Bevy, after Morten S. Mikkelsen)
+
+The crate is from Cargo.lock (SHA-256 bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f),
+without its examples, benches, tests and development dependencies. This is an altered version:
+`generate_tangent_spaces_for_degenerate_triangles` in `src/mikktspace.rs` looks up the first
+good corner with a vertex in a table, where upstream searches all good triangles for every
+corner of every degenerate one [observed: 7.5 G comparisons in 14 training runs]. The tangents
+are the same. Test: `the_table_finds_what_the_search_finds`
+(`cargo test -p bevy_mikktspace`). Drop it when upstream does the same.

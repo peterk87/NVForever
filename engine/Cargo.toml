@@ -108,6 +108,8 @@ bevy_ui_render = { path = "vendor/bevy_ui_render" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
 wgpu-core = { path = "vendor/wgpu-core" }
 naga = { path = "vendor/naga" }
+rodio = { path = "vendor/rodio" }
+bevy_mikktspace = { path = "vendor/bevy_mikktspace" }
 
 # Developer APKs use a small, independent profile; release builds stay unchanged.
 [profile.android-dev]
