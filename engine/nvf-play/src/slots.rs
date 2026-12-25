@@ -394,7 +394,7 @@ impl Plugin for SlotsPlugin {
             .add_systems(
                 PreUpdate,
                 (
-                    run_aid.in_set(SlotsAidSet),
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_SLOTS"]).in_set(SlotsAidSet),
                     (keys, buttons, apply).chain().run_if(in_state(PlayState::Menu)).in_set(SlotsInputSet),
                 )
                     .chain()

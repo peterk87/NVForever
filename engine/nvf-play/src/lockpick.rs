@@ -382,7 +382,7 @@ impl Plugin for LockpickPlugin {
         app.add_systems(
             Update,
             (
-                run_aid.in_set(LockpickAidSet),
+                crate::aid_systems(run_aid, &["NVF_PLAY_TEST_LOCKPICK"]).in_set(LockpickAidSet),
                 open.in_set(LockpickOpenSet),
                 ((touch::input, keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
                     .chain()
@@ -397,7 +397,7 @@ impl Plugin for LockpickPlugin {
         app.add_systems(
             Update,
             (
-                run_aid.in_set(LockpickAidSet),
+                crate::aid_systems(run_aid, &["NVF_PLAY_TEST_LOCKPICK"]).in_set(LockpickAidSet),
                 open.in_set(LockpickOpenSet),
                 ((keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
                     .chain()

@@ -3,7 +3,7 @@
 //! your voice is being sent [design]. Drawn as plain interface boxes, so it needs no font
 //! and no picture.
 
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -33,7 +33,7 @@ const HEAD_TOP_ABOVE_FEET: f32 = 140.0;
 pub struct SpeakingIcon(pub Option<u8>);
 
 #[derive(Component)]
-struct Bar(usize);
+pub(super) struct Bar(usize);
 
 /// The heights of the three bars at time `t` (seconds) and strength `level` (0 to 1): each
 /// moves on its own beat, none below the rest height [design].
@@ -67,7 +67,7 @@ fn spawn(commands: &mut Commands, who: Option<u8>) -> Entity {
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn draw(
+pub(super) fn draw(
     mut commands: Commands,
     time: Res<Time<Real>>,
     chat: Res<VoiceChat>,
@@ -130,10 +130,6 @@ fn draw(
             node.height = Val::Px(bar_heights(t, *level)[bar.0]);
         }
     }
-}
-
-pub fn build(app: &mut App) {
-    app.add_systems(Update, draw.in_set(crate::PlaySet::Ui).after(super::hear));
 }
 
 #[cfg(test)]

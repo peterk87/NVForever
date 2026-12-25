@@ -372,7 +372,7 @@ impl Plugin for WeaponWheelPlugin {
             .init_resource::<hotkeys::GoneHotkeys>()
             .init_resource::<WheelStats>()
             .insert_resource(WheelAid { steps, ..default() })
-            .add_systems(Update, (run_aid.in_set(WheelAidSet), read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
+            .add_systems(Update, (crate::aid_systems(run_aid, &["NVF_PLAY_TEST_HOTKEYS"]).in_set(WheelAidSet), read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
             .add_systems(Last, report.in_set(nvf_assets::ExitReportSet))
             .add_systems(Last, hotkeys::clear_gone_items.in_set(hotkeys::ClearGone));
         nvf_assets::gate_set(app, Update, WheelAidSet, |a: Res<WheelAid>| {

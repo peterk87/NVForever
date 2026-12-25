@@ -53,7 +53,7 @@ use fnv_game::drink_contest::{Drinker, Who, Why};
 use fnv_game::drink_table as dt;
 use fnv_sim::FormId;
 use fnv_util::words::{tr, trf};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// How near the bottle a player must stand to be invited in, game units [design: the bar's
 /// own room].
@@ -614,10 +614,33 @@ impl Plugin for DrinkCoopPlugin {
         app.init_resource::<StakePage>().init_resource::<DrinkCoop>().add_message::<DrinkActivate>().add_systems(
             Update,
             // Before the scripts, as the contest's `open` it starts (#7899).
-            (reset_when_off, open_page, page_keys, page_apply, hear, lobby_tick, invite_keys, during, settle, test_aid).chain().after(PlaySet::Activation).before(PlaySet::Scripts),
+            (
+                nvf_assets::gated((reset_when_off, open_page, page_keys, page_apply, hear, lobby_tick, invite_keys, during, settle).chain(), under_way),
+                crate::aid_systems(test_aid, &["NVF_PLAY_TEST_DRINK_STAKE"]),
+            )
+                .chain()
+                .after(PlaySet::Activation)
+                .before(PlaySet::Scripts),
         );
-        app.add_systems(Update, (draw_page, draw_banner).after(PlaySet::Ui));
+        app.add_systems(Update, nvf_assets::gated((draw_page, draw_banner), shows).after(PlaySet::Ui));
     }
+}
+
+/// Whether there is anything for the contest's side here: a page, an invitation, a contest or
+/// what starts and ends one, or a session, in which the others may invite.
+fn under_way(page: Res<StakePage>, coop: Res<DrinkCoop>, tables: Option<Res<Tables>>, activated: Res<Messages<DrinkActivate>>, ended: Res<Messages<DrinkEnded>>) -> bool {
+    page.0.is_some()
+        || coop.busy()
+        || coop.invited.is_some()
+        || coop.in_menu
+        || !activated.is_empty()
+        || !ended.is_empty()
+        || tables.is_some_and(|t| t.on || t.actions_in.iter().any(|a| a.2 == game::DRINK))
+}
+
+/// Whether the page or the banner is up, or was at the last frame.
+fn shows(page: Res<StakePage>, coop: Res<DrinkCoop>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(page.0.is_some() || coop.invited.is_some() || coop.lobby.is_some(), &mut was)
 }
 
 fn now_seed() -> u64 {
@@ -940,7 +963,7 @@ fn lobby_tick(
     let Some(me) = tables.me else { return };
     let answered = l.yes.len() + l.no.len();
     // Players who left the session no longer count.
-    let gone = l.expect.iter().filter(|id| !tables.names.contains_key(id)).count();
+    let gone = l.expect.iter().filter(|id| !tables.names.contains_key(*id)).count();
     if answered + gone < l.expect.len() && now - l.opened < JOIN_SECONDS {
         return;
     }

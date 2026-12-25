@@ -140,6 +140,7 @@
 //! the lobby's secret` (the host, at most once a second), `co-op check: <reason>` (a
 //! guest's message the host refused).
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::actors::ActorWorld;
 use crate::attack_anims::{Move, PlayAttack, Power, SwingPick};
 use crate::locomotion::{Dying, Locomotion};
@@ -167,7 +168,8 @@ use nvf_play::lockpick::{LockOpened, OpenedBy};
 use nvf_play::player::Player;
 use nvf_play::sfx::{Ear, PlaySound, SecondListener, Sfx};
 use nvf_play::{Location, PlayState, RefVisual, Travel};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 mod browse;
@@ -492,14 +494,14 @@ pub(crate) struct Coop {
     /// A guest's: its own actors near the host that the host's world does not have, since
     /// when each has not been heard of, and those it disabled ([`not_in_hosts_world`]).
     unheard: HashMap<u32, f32>,
-    hidden: HashSet<FormId>,
+    hidden: FormSet,
     /// A guest's: references the host's scripts disabled (and have not enabled since)
     /// ([`place_like_host`]).
     host_disabled: HashSet<u32>,
     /// A guest's: the host's world's presence as heard ([`follow_presence`]), and the
     /// enabled flags it changed in this world, as they were (put back on leaving).
     presence: HostPresence,
-    presence_was: HashMap<FormId, bool>,
+    presence_was: FormMap<bool>,
     /// A host's: its world's presence serial when the list was last made, and when.
     presence_made: Option<(u64, f32)>,
     /// Doors ([`share_doors`]): each door's open flag as last seen here, the doors this
@@ -510,7 +512,7 @@ pub(crate) struct Coop {
     door_used: HashMap<u32, f32>,
     doors_in: Vec<(u8, u32, bool)>,
     doors_heard: HostPresence,
-    doors_was: HashMap<FormId, bool>,
+    doors_was: FormMap<bool>,
     doors_made: Option<f32>,
     /// A guest's: the host's level, all-levels flag and rolls taken for each NPC
     /// ([`follow_looks`]), and whether its own created references are numbered from
@@ -629,16 +631,16 @@ impl Coop {
             unknock: Vec::new(),
             swept_at: 0.0,
             unheard: HashMap::new(),
-            hidden: HashSet::new(),
+            hidden: Default::default(),
             host_disabled: HashSet::new(),
             presence: HostPresence::default(),
-            presence_was: HashMap::new(),
+            presence_was: Default::default(),
             presence_made: None,
             doors_seen: HashMap::new(),
             door_used: HashMap::new(),
             doors_in: Vec::new(),
             doors_heard: HostPresence::default(),
-            doors_was: HashMap::new(),
+            doors_was: Default::default(),
             doors_made: None,
             looks_taken: HashMap::new(),
             numbered: false,
@@ -789,7 +791,7 @@ impl Plugin for CoopPlugin {
                     .after(nvf_play::PlaySet::Physics),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
-            .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
+            .add_systems(Update, bevy::ecs::schedule::nvf_only_if(test_service::pickup_wanted(), test_service::test_pickup))
             // Always: this player's own menus pause the world in single player too
             // (`nvf_play::coop_hold`).
             .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
@@ -3405,7 +3407,7 @@ fn stand_ins(
     if let Some(h) = hit_poses.as_deref_mut().filter(|h| !h.0.is_empty()) {
         h.0.clear();
     }
-    let kept: HashSet<FormId> = if host { coop.peers.values().filter_map(|p| p.actor).collect() } else { HashSet::new() };
+    let kept: FormSet = if host { coop.peers.values().filter_map(|p| p.actor).collect() } else { Default::default() };
     for r in rt.game.coop_actors.keys().copied().collect::<Vec<_>>() {
         if !kept.contains(&r) {
             let _ = sim.world.set_deleted(r, true);
@@ -3435,7 +3437,7 @@ fn stand_ins(
     // The guests holding a block, for the host's NPCs' blows (`Combat::coop_guards`), and the
     // players whose blocks stopped a blow since, for the other players' copies of them.
     if let Some(c) = combat.as_deref_mut() {
-        let want = if host { guest_guards(actor_world.as_deref(), coop.peers.values().map(|p| (p.actor, p.samples.back().map(|(_, s)| *s)))) } else { HashMap::new() };
+        let want = if host { guest_guards(actor_world.as_deref(), coop.peers.values().map(|p| (p.actor, p.samples.back().map(|(_, s)| *s)))) } else { Default::default() };
         if c.coop_guards.guests != want {
             c.coop_guards.guests = want;
         }
@@ -3470,7 +3472,7 @@ fn stand_ins(
         if let Ok(c) = sim.world.calendar() {
             link.set_clock(net::ClockView { year: c.year, month: c.month, day: c.day, hour: c.hour, days_passed: c.days_passed });
         }
-        let players: HashMap<FormId, u8> = coop.peers.iter().filter_map(|(&id, p)| Some((p.actor?, id))).collect();
+        let players: FormMap<u8> = coop.peers.iter().filter_map(|(&id, p)| Some((p.actor?, id))).collect();
         let said: Vec<fnv_game::game::Speech> = rt.game.speech.iter().cloned().chain(conversation_line(&rt.game)).collect();
         link.set_lines(lines_out(&said, |r| players.get(&r).copied()));
         // The host's world's presence, made again when it changed (or now and then: a
@@ -3568,7 +3570,7 @@ fn block_pulse(seen: &mut Option<u8>, count: u8, mask: u8) -> bool {
 /// The guests blocking now, by their stand-in actors, each with the way it faces (horizontal,
 /// game space, as the host's own player's guard has it): a guest holds a block while its state
 /// says so and it is not down.
-fn guest_guards(world: Option<&ActorWorld>, peers: impl Iterator<Item = (Option<FormId>, Option<PlayerState>)>) -> HashMap<FormId, [f32; 2]> {
+fn guest_guards(world: Option<&ActorWorld>, peers: impl Iterator<Item = (Option<FormId>, Option<PlayerState>)>) -> FormMap<[f32; 2]> {
     peers
         .filter_map(|(actor, state)| Some((actor?, state?)))
         // As the host's own player (`Combat::player_blocks`): a block only with a melee weapon or
@@ -3820,7 +3822,7 @@ fn share_npcs(
         now_secs - *since.get_or_insert(now_secs) < NPC_LINGER
     });
     if let Some(res) = residents.as_deref() {
-        for (&r, _) in coop.sent_npcs.iter().filter(|(r, _)| !sending.contains(r)) {
+        for (&r, _) in coop.sent_npcs.iter().filter(|(r, _)| !sending.contains(*r)) {
             let Some((space, feet, heading)) = res.walker_of(r) else { continue };
             let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId(r)));
             let level = actor_world.as_deref().map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(r));
@@ -4221,7 +4223,7 @@ fn follow_npcs(
     }
     coop.npcs.retain(|_, t| t.samples.back().is_some_and(|(at, _)| now - at < NPC_FORGET));
     let dt = time.delta_secs();
-    let poses: HashMap<u32, RemotePose> = coop
+    let poses: bevy::platform::collections::HashMap<u32, RemotePose> = coop
         .npcs
         .iter_mut()
         .filter_map(|(&r, t)| {
@@ -4578,9 +4580,9 @@ fn presence_of(world: &fnv_sim::World, flag: Flag) -> Vec<(u32, bool)> {
 /// Each reference that is some placed reference's enable parent, with the references that
 /// follow it. Read once from the game's table (it is the same all run); a test's own table
 /// is read each time.
-fn enable_children(placed: &fnv_sim::refs::RefTable) -> std::borrow::Cow<'static, HashMap<FormId, Vec<FormId>>> {
-    fn children_of(placed: &fnv_sim::refs::RefTable) -> HashMap<FormId, Vec<FormId>> {
-        let mut children: HashMap<FormId, Vec<FormId>> = HashMap::new();
+fn enable_children(placed: &fnv_sim::refs::RefTable) -> std::borrow::Cow<'static, FormMap<Vec<FormId>>> {
+    fn children_of(placed: &fnv_sim::refs::RefTable) -> FormMap<Vec<FormId>> {
+        let mut children: FormMap<Vec<FormId>> = Default::default();
         for (id, p) in &placed.refs {
             if let Some(ep) = p.enable_parent {
                 children.entry(ep.reference).or_default().push(*id);
@@ -4588,7 +4590,7 @@ fn enable_children(placed: &fnv_sim::refs::RefTable) -> std::borrow::Cow<'static
         }
         children
     }
-    static GAME: std::sync::OnceLock<(usize, HashMap<FormId, Vec<FormId>>)> = std::sync::OnceLock::new();
+    static GAME: std::sync::OnceLock<(usize, FormMap<Vec<FormId>>)> = std::sync::OnceLock::new();
     let key = placed as *const _ as usize;
     match GAME.get_or_init(|| (key, children_of(placed))) {
         (k, c) if *k == key => std::borrow::Cow::Borrowed(c),
@@ -4600,7 +4602,7 @@ fn enable_children(placed: &fnv_sim::refs::RefTable) -> std::borrow::Cow<'static
 /// one of those in turn: what an Enable or Disable of `refs` changes.
 fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> Vec<FormId> {
     let children = enable_children(placed);
-    let mut seen: HashSet<FormId> = refs.iter().copied().collect();
+    let mut seen: FormSet = refs.iter().copied().collect();
     let mut out = refs.clone();
     let mut todo = refs;
     while let Some(p) = todo.pop() {
@@ -4617,9 +4619,9 @@ fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> 
 /// Whether a reference that follows `parent` as its enable parent, or follows one of
 /// those in turn, is `near` (`children`: [`enable_children`]). A parent placed far from
 /// what it enables decides whether that is there (Wild Wasteland's enabler, issue #7743).
-fn enables_near(children: &HashMap<FormId, Vec<FormId>>, parent: FormId, near: impl Fn(FormId) -> bool) -> bool {
+fn enables_near(children: &FormMap<Vec<FormId>>, parent: FormId, near: impl Fn(FormId) -> bool) -> bool {
     let Some(first) = children.get(&parent) else { return false };
-    let mut seen: HashSet<FormId> = HashSet::from([parent]);
+    let mut seen: FormSet = [parent].into_iter().collect();
     let mut todo: Vec<FormId> = first.clone();
     while let Some(c) = todo.pop() {
         if !seen.insert(c) {
@@ -4637,7 +4639,7 @@ fn enables_near(children: &HashMap<FormId, Vec<FormId>>, parent: FormId, near: i
 
 /// A guest takes the host's flags (`refs`), except for what `skip` holds; what it changes
 /// is kept in `was` as it was first. Returns what it changed.
-fn follow_presence(world: &mut fnv_sim::World, flag: Flag, refs: &[(u32, bool)], skip: &dyn Fn(FormId) -> bool, was: &mut HashMap<FormId, bool>) -> Vec<FormId> {
+fn follow_presence(world: &mut fnv_sim::World, flag: Flag, refs: &[(u32, bool)], skip: &dyn Fn(FormId) -> bool, was: &mut FormMap<bool>) -> Vec<FormId> {
     let mut changed = Vec::new();
     for &(r, on) in refs {
         let r = FormId(r);
@@ -4658,7 +4660,7 @@ fn follow_presence(world: &mut fnv_sim::World, flag: Flag, refs: &[(u32, bool)],
 /// A guest with the host's whole list (`host`): what its own game alone changed (not on
 /// the list, not in `skip`) takes its plugin's flag again, kept in `was` as it was first.
 /// Returns what it changed.
-fn undo_own_presence(world: &mut fnv_sim::World, flag: Flag, host: &HashSet<u32>, skip: &dyn Fn(FormId) -> bool, was: &mut HashMap<FormId, bool>) -> Vec<FormId> {
+fn undo_own_presence(world: &mut fnv_sim::World, flag: Flag, host: &HashSet<u32>, skip: &dyn Fn(FormId) -> bool, was: &mut FormMap<bool>) -> Vec<FormId> {
     let own: Vec<(FormId, bool)> = world
         .changed()
         .filter(|(r, _)| !host.contains(&r.0) && !skip(*r))
@@ -5011,7 +5013,7 @@ fn lines_in(lines: &[net::LineView], ago: f32, me: Option<u8>) -> Vec<fnv_game::
 /// The puppets' references (`Peer::references`) whose players have their flashlight on
 /// here, for detection to light them as it lights the player (`detection.rs`).
 #[derive(Resource, Default, Debug, PartialEq)]
-pub struct LitPuppets(pub std::collections::HashSet<u32>);
+pub struct LitPuppets(pub bevy::platform::collections::HashSet<u32>);
 
 /// [`PlayerState::pipboy`] of a Pip-Boy that is up (the full one).
 const PIPBOY_UP: u8 = 2;
@@ -5098,7 +5100,7 @@ fn peer_lights(
     let here = loc.as_deref().map(place_of);
     let now = time.elapsed_secs();
     let mut want = HashMap::new();
-    let mut refs = std::collections::HashSet::new();
+    let mut refs = bevy::platform::collections::HashSet::new();
     for (&id, p) in &coop.peers {
         let (Some((place, feet, yaw, _)), Some(&(_, s))) = (p.pose(now - DELAY), p.samples.back()) else { continue };
         if Some(place) != here || p.lost || s.loading() || !s.has(flag::LIGHT) || s.has(flag::DOWN) {
@@ -5140,7 +5142,7 @@ fn peer_lights(
 /// The other players swimming in their own games: their bodies here swim too
 /// (`swimming.rs`).
 fn swimmers(coop: Res<Coop>, mut swim: ResMut<crate::swimming::Swimmers>, mut was: Local<HashMap<u8, bool>>) {
-    let mut now = std::collections::HashSet::new();
+    let mut now = bevy::platform::collections::HashSet::new();
     for (&id, p) in coop.peers.iter() {
         let swims = !p.lost && p.samples.back().is_some_and(|(_, s)| s.more & nvf_coop::net::more_flag::SWIMMING != 0);
         if swims {
@@ -7049,7 +7051,7 @@ mod tests {
         let mut heard = HostPresence::default();
         heard.hear(1, 0, 1, list);
         let skip = |r: FormId| r == FormId(GECKO);
-        let mut was = HashMap::new();
+        let mut was = FormMap::default();
         let flipped = follow_presence(&mut guest, Flag::Enabled, &std::mem::take(&mut heard.fresh), &skip, &mut was);
         assert_eq!(flipped.len(), 2);
         assert!(guest.is_enabled(FormId(BOTTLE)).unwrap(), "the bottles come with their parent");
@@ -7289,7 +7291,7 @@ mod tests {
         let mut heard = HostPresence::default();
         heard.hear(1, 0, 1, list);
         let skip = |r: FormId| r == FormId(USED);
-        let mut was = HashMap::new();
+        let mut was = FormMap::default();
         assert_eq!(follow_presence(&mut guest, Flag::Open, &std::mem::take(&mut heard.fresh), &skip, &mut was).len(), 1);
         assert_eq!(undo_own_presence(&mut guest, Flag::Open, &heard.whole.take().unwrap(), &skip, &mut was).len(), 1);
         let open = |r: u32| door_open(&guest, FormId(r)).unwrap();

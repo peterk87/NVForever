@@ -215,6 +215,8 @@ use crate::phys::PhysState;
 use crate::player::{MoveIntent, Player};
 use crate::sim::SimState;
 use crate::PlaySet;
+use bevy::ecs::schedule::{nvf_only_if, ScheduleConfigs};
+use bevy::ecs::system::ScheduleSystem;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
 use fnv_sim::FormId;
@@ -560,6 +562,15 @@ fn take_due<T: Clone>(due: &mut Vec<(f32, T)>, now: f32) -> Vec<T> {
     fired.sort_by(|a, b| a.0.total_cmp(&b.0));
     due.retain(|(t, _)| *t > now);
     fired.into_iter().map(|(_, v)| v).collect()
+}
+
+/// `systems`, which only have something to do for a test aid that one of the environment's
+/// `variables` switches on. Without any of them set when the game starts they never run
+/// ([`nvf_only_if`]): no player's game calls them every frame to
+/// find that out. They stay in the order, so what is before or after them stays so. Tests hand
+/// an aid its plan themselves, so in a build for tests all of them run.
+pub fn aid_systems<M>(systems: impl IntoScheduleConfigs<ScheduleSystem, M>, variables: &[&str]) -> ScheduleConfigs<ScheduleSystem> {
+    nvf_only_if(cfg!(any(test, feature = "test-support")) || variables.iter().any(|v| std::env::var_os(v).is_some()), systems)
 }
 
 /// The test aids that only log what the run costs or does (nvforever stress_sample.rs and
@@ -1276,7 +1287,7 @@ fn band_levels(pixels: &[u8], width: usize, height: usize, from: f64, to: f64, b
 }
 
 fn one_colour(pixels: &[u8], width: usize, height: usize) -> (u32, u8) {
-    let mut counts = std::collections::HashMap::<[u8; 3], u32>::new();
+    let mut counts = bevy::platform::collections::HashMap::<[u8; 3], u32>::new();
     let mut seen = 0u32;
     for y in (0..height * 4 / 5).step_by(4) {
         for x in (0..width).step_by(4) {

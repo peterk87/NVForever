@@ -448,11 +448,22 @@ impl Plugin for MinigamesPlugin {
             .init_resource::<DartsOpponent>()
             .add_message::<PlayFile>()
             .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Scripts))
-            .add_systems(Update, ((darts_keys, darts_step, fillet_keys, fillet_step).chain().run_if(in_state(PlayState::Menu)), draw, play_files).chain().in_set(PlaySet::Ui))
-            .add_systems(Update, (darts_stand, darts_opponent_walk, darts_pointer).after(PlaySet::Ui))
+            .add_systems(Update, ((darts_keys, darts_step, fillet_keys, fillet_step).chain().run_if(in_state(PlayState::Menu)), nvf_assets::gated(draw, shows), play_files).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, nvf_assets::gated((darts_stand, darts_opponent_walk, darts_pointer), at_the_board).after(PlaySet::Ui))
             .add_systems(PostUpdate, darts_camera.before(bevy::transform::TransformSystems::Propagate))
             .add_systems(OnExit(PlayState::Menu), close);
     }
+}
+
+/// Darts or the fillet is open, or was at the last frame: its screen is still to be taken away.
+fn shows(darts: Res<DartsScreen>, fillet: Res<FilletScreen>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(darts.0.is_some() || fillet.0.is_some(), &mut was)
+}
+
+/// Darts are open or an opponent is out (it walks home after they close), or was so at the
+/// last frame: the pointer darts hid is still to be shown again.
+fn at_the_board(darts: Res<DartsScreen>, opponent: Res<DartsOpponent>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(darts.0.is_some() || opponent.0.is_some(), &mut was)
 }
 
 pub(crate) fn seed(r: u32, now: f32) -> u64 {

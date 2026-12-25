@@ -234,7 +234,7 @@ impl Plugin for WindowModePlugin {
         }
         // UIKit owns the iPad window's size and scale: the display settings never apply there.
         #[cfg(uikit)]
-        app.add_systems(Update, (watch_monitor, apply_display.run_if(|| false), log_mode).chain().in_set(ApplyWindowMode));
+        app.add_systems(Update, (watch_monitor, apply_display.run_if(bevy::ecs::schedule::nvf_never), log_mode).chain().in_set(ApplyWindowMode));
     }
 }
 

@@ -280,7 +280,7 @@ impl Plugin for CompanionWheelPlugin {
             .add_systems(
                 Update,
                 (
-                    run_aid.in_set(WheelAidSet),
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_WHEEL"]).in_set(WheelAidSet),
                     open,
                     (follow_game, touch::input, (keys, apply).chain().run_if(in_state(PlayState::Menu)), draw)
                         .chain()

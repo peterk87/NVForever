@@ -26,6 +26,7 @@
 //!   flying off as small physics bodies (`fnv_phys::gore`) owned by the corpse, so
 //!   activating one searches it.
 
+use fnv_sim::form::{FormMap, FormSet};
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
@@ -42,7 +43,8 @@ use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
 use nvf_play::sfx::{PlaySound, Sfx};
 use nvf_play::{space, RefVisual};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::limbs::{ActorRig, LimbRig};
@@ -158,11 +160,13 @@ impl Plugin for DismemberPlugin {
             .init_resource::<GoreAhead>()
             .add_systems(
                 Update,
-                (note_gore_near.run_if(bevy::time::common_conditions::on_real_timer(NOTE_GORE_EVERY)), prepare_gore.run_if(|a: Res<GoreAhead>| !a.wanted.is_empty()))
-                    .chain()
-                    .after(throw_gore)
-                    .run_if(resource_exists::<Combat>)
-                    .run_if(gore_ahead_on),
+                bevy::ecs::schedule::nvf_only_if(
+                    gore_ahead_on(),
+                    (note_gore_near.run_if(bevy::time::common_conditions::on_real_timer(NOTE_GORE_EVERY)), prepare_gore.run_if(|a: Res<GoreAhead>| !a.wanted.is_empty()))
+                        .chain()
+                        .after(throw_gore)
+                        .run_if(resource_exists::<Combat>),
+                ),
             )
             .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
@@ -185,7 +189,7 @@ struct GoreAhead {
     /// Paths still to prepare, asked for one at a time: a fight's other reads go between.
     wanted: Vec<(FormId, String)>,
     /// The models held, by body part data.
-    held: HashMap<FormId, Vec<Arc<PreparedModel>>>,
+    held: FormMap<Vec<Arc<PreparedModel>>>,
 }
 
 /// The model paths [`throw_gore`] may ask for of an actor with this body part data.
@@ -201,7 +205,7 @@ fn gore_models(forms: &fnv_combat::data::CombatForms, data: &BodyPartData) -> BT
 }
 
 fn note_gore_near(actors: Option<Res<nvf_play::hitvol::ActorParts>>, combat: Res<Combat>, mut ahead: ResMut<GoreAhead>) {
-    let near: HashSet<FormId> = actors.iter().flat_map(|a| a.by_ref.values()).map(|p| p.data).collect();
+    let near: FormSet = actors.iter().flat_map(|a| a.by_ref.values()).map(|p| p.data).collect();
     let ahead = &mut *ahead;
     ahead.held.retain(|data, _| near.contains(data));
     ahead.wanted.retain(|(data, _)| near.contains(data));

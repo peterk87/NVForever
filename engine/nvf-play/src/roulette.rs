@@ -273,7 +273,7 @@ impl Plugin for RoulettePlugin {
             .add_systems(
                 Update,
                 (
-                    run_aid.in_set(RouletteAidSet),
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_ROULETTE"]).in_set(RouletteAidSet),
                     open,
                     ((keys, buttons, pointer, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw)
                         .chain()

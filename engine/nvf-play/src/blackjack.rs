@@ -484,7 +484,7 @@ impl Plugin for BlackjackPlugin {
                 Update,
                 (
                     crate::coop_tables::blackjack::pump.in_set(BlackjackPumpSet),
-                    run_aid.in_set(BlackjackAidSet),
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_BLACKJACK"]).in_set(BlackjackAidSet),
                     scripts_open,
                     open.in_set(BlackjackOpenSet),
                     ((keys, buttons, auto_play, follow, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade)

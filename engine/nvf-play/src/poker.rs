@@ -331,7 +331,7 @@ impl Plugin for PokerPlugin {
             .add_systems(
                 Update,
                 (
-                    run_aid.in_set(PokerAidSet),
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_POKER"]).in_set(PokerAidSet),
                     open.in_set(PokerOpenSet),
                     ((keys, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade, sound::sound)
                         .chain()

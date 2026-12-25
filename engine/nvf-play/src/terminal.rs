@@ -529,7 +529,7 @@ impl Plugin for TerminalPlugin {
             .add_systems(
                 Update,
                 (
-                    run_aid.in_set(TerminalAidSet),
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_TERMINAL"]).in_set(TerminalAidSet),
                     follow_open.in_set(TerminalFollowOpenSet),
                     open.in_set(TerminalOpenSet),
                     (backdrop, touch::input, (keys, mouse, apply, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))

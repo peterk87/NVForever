@@ -234,9 +234,9 @@ impl Plugin for MenuPlugin {
                 Update,
                 (
                     f9_opens_nearest_container.run_if(in_state(PlayState::Playing)),
-                    test_aid::run,
-                    test_aid::run_drops,
-                    test_aid::run_barter,
+                    crate::aid_systems(test_aid::run, &["NVF_PLAY_TEST_MENU"]),
+                    crate::aid_systems(test_aid::run_drops, &["NVF_PLAY_TEST_DROP"]),
+                    crate::aid_systems(test_aid::run_barter, &["NVF_PLAY_TEST_BARTER"]),
                     scripts_open_barter,
                     scripts_open_teammate_containers,
                     open_menus,

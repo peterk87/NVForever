@@ -148,7 +148,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::tasks::{futures::check_ready, AsyncComputeTaskPool, Task};
 use fnv_world::sky::Weather;
 use nvf_assets::GameData;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 /// Side of the transmittance image in texels [engineering choice, astra-plan §4: 256 KB,
@@ -815,10 +815,7 @@ impl Plugin for CloudShadowsPlugin {
             )
             .add_systems(
                 Update,
-                (override_archetype_cloud_shadows, publish_cloud_shadows)
-                    .chain()
-                    .after(publish_cloud_cover)
-                    .run_if(test_producer_absent),
+                bevy::ecs::schedule::nvf_only_if(test_producer_absent(), (override_archetype_cloud_shadows, publish_cloud_shadows).chain().after(publish_cloud_cover)),
             )
             .init_resource::<crate::cloud_ground_carve::GroundComposeStats>()
             .add_systems(Last, crate::cloud_ground_carve::report_ground_compose);

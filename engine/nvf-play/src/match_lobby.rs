@@ -537,11 +537,21 @@ pub struct MatchLobbyPlugin;
 
 impl Plugin for MatchLobbyPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Invitation>().init_resource::<WaitingScreen>().add_systems(Update, (prompt, draw_invitation).chain().in_set(PlaySet::Ui)).add_systems(Update, release_table_hold.after(PlaySet::Ui));
+        app.init_resource::<Invitation>().init_resource::<WaitingScreen>().add_systems(Update, nvf_assets::gated((prompt, draw_invitation).chain(), may_be_invited).in_set(PlaySet::Ui)).add_systems(Update, release_table_hold.after(PlaySet::Ui));
         if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
-            app.add_systems(Update, draw_waiting.in_set(PlaySet::Ui));
+            app.add_systems(Update, nvf_assets::gated(draw_waiting, waits_for_players).in_set(PlaySet::Ui));
         }
     }
+}
+
+/// Whether there is a session or an invitation, or was at the last frame (its box goes then).
+fn may_be_invited(tables: Option<Res<Tables>>, inv: Res<Invitation>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(tables.is_some_and(|t| t.on) || inv.shown.is_some(), &mut was)
+}
+
+/// Whether a game waits for its players, or did at the last frame.
+fn waits_for_players(screen: Res<WaitingScreen>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(screen.0.is_some(), &mut was)
 }
 
 // ---- The minigames' menu card (restyled) ---------------------------------------

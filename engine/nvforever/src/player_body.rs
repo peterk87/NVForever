@@ -119,7 +119,7 @@ use nvf_play::player::{MoveIntent, Player, MAX_PITCH};
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::PlayWorld;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Layer roles ([`Animator`] tags).
@@ -2764,7 +2764,7 @@ impl Plugin for PlayerBodyPlugin {
             )
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
-            .add_systems(PostUpdate, sequence_pose_aid::observe.after(bevy::transform::TransformSystems::Propagate))
+            .add_systems(PostUpdate, nvf_play::aid_systems(sequence_pose_aid::observe, &["NVF_PLAY_TEST_SEQUENCE_POSE"]).after(bevy::transform::TransformSystems::Propagate))
             .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
@@ -6313,7 +6313,7 @@ fn drive_weapon_emitters(state: Res<PlayerBody>, mut emitters: Query<&mut crate:
                 on.insert(name.clone(), rate);
             }
         }
-        let was = em.driven.as_ref().map_or(0, HashMap::len);
+        let was = em.driven.as_ref().map_or(0, |driven| driven.len());
         if was != on.len() {
             // Smoke tests read it (`thrown-dynamite`): the fuse lit in the hand.
             info!("player {:?} rig weapon particles: {}", rig.view, if on.is_empty() { "off".to_string() } else { format!("{:?} on", on.keys().collect::<Vec<_>>()) });
@@ -9747,7 +9747,7 @@ mod tests {
             parents: vec![None, Some(0), Some(1), Some(2)],
             locals: vec![Transform::IDENTITY; 4],
             bind_world: vec![Affine3A::IDENTITY; 4],
-            by_name: HashMap::from([
+            by_name: bevy::platform::collections::HashMap::from([
                 ("Bip01 Spine2".into(), 1),
                 ("Bip01 L UpperArm".into(), 2),
                 ("Bip01 L Forearm".into(), 3),

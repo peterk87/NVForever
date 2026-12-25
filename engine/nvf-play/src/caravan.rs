@@ -48,6 +48,7 @@
 pub mod guide;
 pub mod screen;
 
+use fnv_sim::form::FormMap;
 use fnv_util::words::{tr, trf};
 use crate::lockpick::Help;
 use crate::pause::{AidTime, Paused};
@@ -62,7 +63,6 @@ use fnv_game::caravan::{self as rules, Bet, BetterCaravanConfig, Card, CaravanRe
 use fnv_sim::FormId;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
-use std::collections::HashMap;
 
 /// The menu's code to scripts (caravan.md §1).
 pub const MENU_CARAVAN: u16 = rules::MENU_CODE;
@@ -288,9 +288,9 @@ pub struct Session {
     settled: bool,
     pub auto: bool,
     /// A card form's face and back textures (under `textures\`).
-    pub textures: HashMap<FormId, (Option<String>, Option<String>)>,
+    pub textures: FormMap<(Option<String>, Option<String>)>,
     /// A card form's rank (for BetterCaravan face-card descriptions in Deck stage).
-    pub card_ranks: HashMap<FormId, Rank>,
+    pub card_ranks: FormMap<Rank>,
     /// Clean-room `BetterCaravan.ini` settings (all off when INI is absent).
     pub better: BetterCaravanConfig,
     /// Parsed additional directional keys from `BetterCaravan.ini`.
@@ -593,7 +593,7 @@ impl Plugin for CaravanPlugin {
             .add_systems(
                 Update,
                 (
-                    run_aid.in_set(CaravanAidSet),
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_CARAVAN"]).in_set(CaravanAidSet),
                     scripts_open,
                     open.in_set(CaravanOpenSet),
                     open_pvp.in_set(CaravanOpenPvpSet),
@@ -947,8 +947,8 @@ fn open(
     let funds = purse.worth();
     let (opponent_funds, _) = caps_of(&mut sim, r.opponent);
     let bet = Bet::new(funds, opponent_funds, r.max_bet_share);
-    let mut textures = HashMap::new();
-    let mut card_ranks = HashMap::new();
+    let mut textures = FormMap::default();
+    let mut card_ranks = FormMap::default();
     for f in owned.iter().chain(deck_def.cards.iter()) {
         if let Some(d) = rt.game.data.caravan_cards.get(f) {
             textures.insert(*f, (d.face.clone(), d.back.clone()));
@@ -1404,8 +1404,8 @@ fn open_pvp(
     }
     stats.opened += 1;
     let now = time.elapsed_secs();
-    let mut textures = HashMap::new();
-    let mut card_ranks = HashMap::new();
+    let mut textures = FormMap::default();
+    let mut card_ranks = FormMap::default();
     for f in &owned {
         if let Some(d) = rt.game.data.caravan_cards.get(f) {
             textures.insert(*f, (d.face.clone(), d.back.clone()));
@@ -2537,7 +2537,7 @@ mod tests {
         );
         let king_form = FormId(0x100);
         let num_form = FormId(0x101);
-        let mut card_ranks = HashMap::new();
+        let mut card_ranks = FormMap::default();
         card_ranks.insert(king_form, Rank::King);
         card_ranks.insert(num_form, Rank::Num(6));
 

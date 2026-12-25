@@ -7,7 +7,7 @@
 //! of CPU in ETW profiling. Mirroring `MaterialMeshIndex<M>` in vendored `bevy_pbr`, this
 //! plugin maintains an incremental `AssetId<Mesh> -> Vec<Entity>` reverse index and marks
 //! only the entities referencing modified mesh assets, while gating the upstream system
-//! with `run_if(|| false)` so every `.before`/`.after`/`.ambiguous_with` ordering edge stays
+//! with `run_if(nvf_never)` so every `.before`/`.after`/`.ambiguous_with` ordering edge stays
 //! intact.
 
 use bevy::asset::{AssetEvent, AssetEventSystems, AssetId};
@@ -25,7 +25,7 @@ use bevy::prelude::*;
 /// Registers the exact same mesh assets and 2D mesh sync, replaces the O(N) 3D mesh
 /// scan with [`mark_3d_meshes_as_changed_indexed`], and keeps
 /// `mark_3d_meshes_as_changed_if_their_assets_changed` in the schedule as a disabled
-/// (`run_if(|| false)`) ordering anchor so every external `.before`/`.after` edge
+/// (`run_if(nvf_never)`) ordering anchor so every external `.before`/`.after` edge
 /// (`mesh_terrain_blend`, `bevy_pbr::material`) remains valid.
 pub struct MeshAssetSyncPlugin;
 
@@ -44,7 +44,7 @@ impl Plugin for MeshAssetSyncPlugin {
                         .before(mark_3d_meshes_as_changed_if_their_assets_changed),
                     mark_3d_meshes_as_changed_if_their_assets_changed
                         .after(AssetEventSystems)
-                        .run_if(|| false),
+                        .run_if(bevy::ecs::schedule::nvf_never),
                 ),
             );
     }

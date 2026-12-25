@@ -78,6 +78,28 @@ pub fn gate_set<M>(
     }
 }
 
+/// `systems`, asked for only while `cond` holds, when [`gate_idle_systems`] is enabled: one
+/// question at the first of them in place of each finding out that it has nothing to do.
+pub fn gated<M, C>(
+    systems: impl bevy::prelude::IntoScheduleConfigs<bevy::ecs::system::ScheduleSystem, M>,
+    cond: impl bevy::ecs::schedule::SystemCondition<C>,
+) -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    use bevy::prelude::IntoScheduleConfigs;
+    let systems = systems.into_configs();
+    if gate_idle_systems() {
+        systems.run_if(cond)
+    } else {
+        systems
+    }
+}
+
+/// For the condition of systems that have to see the end of a thing too (a screen's last look
+/// is taken away, a session's leavings are cleared): whether it is `on`, or `was` when this was
+/// last asked.
+pub fn on_or_was(on: bool, was: &mut bool) -> bool {
+    std::mem::replace(was, on) || on
+}
+
 /// Systems in `Last` that only log or flush on `AppExit`.
 #[derive(bevy::prelude::SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExitReportSet;

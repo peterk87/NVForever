@@ -254,7 +254,7 @@ pub fn add(app: &mut App) {
             Update,
             (
                 open.in_set(ReportFormOpenSet),
-                (shoot, keys, clicks, test_aid, progress, draw).chain().in_set(ReportFormActiveSet),
+                (shoot, keys, clicks, nvf_play::aid_systems(test_aid, &["NVF_PLAY_TEST_REPORT_FORM"]), progress, draw).chain().in_set(ReportFormActiveSet),
             )
                 .chain()
                 .run_if(in_play),

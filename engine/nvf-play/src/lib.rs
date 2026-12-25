@@ -260,7 +260,7 @@ pub mod ui_pointer;
 pub mod credits;
 mod test_aid;
 pub use test_aid::melee_knockback::MeleeKnockbackAid;
-pub use test_aid::{drives_run, AidPad, MEASURING_AIDS};
+pub use test_aid::{aid_systems, drives_run, AidPad, MEASURING_AIDS};
 pub mod sfx;
 pub mod start_read;
 pub mod sneak_gauges;
@@ -470,7 +470,7 @@ mod draw_only_tests {
 #[component(immutable)]
 pub struct RefNodes {
     pub reference: u32,
-    pub nodes: std::collections::HashMap<String, Entity>,
+    pub nodes: bevy::platform::collections::HashMap<String, Entity>,
 }
 
 /// Put by nvforever on the entity of every render cell it streams in (its transform is
@@ -817,7 +817,7 @@ mod tests {
             .collect();
         assert!(plugins.len() > 30, "{plugins:?}");
         // A single walk over the same candidate lines answers all names.
-        let mut unseen: std::collections::HashSet<_> = plugins.iter().map(String::as_str).collect();
+        let mut unseen: bevy::platform::collections::HashSet<_> = plugins.iter().map(String::as_str).collect();
         for l in texts.iter().flat_map(|t| t.lines()).map(str::trim) {
             if l.starts_with("impl Plugin for") || l.starts_with("pub struct") || l.starts_with("struct") || l.starts_with("//") {
                 continue;

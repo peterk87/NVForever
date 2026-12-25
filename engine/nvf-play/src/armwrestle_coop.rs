@@ -25,7 +25,7 @@ use crate::coop_tables::{game, Tables, R, W};
 use crate::extra_games::{self, ExtraGames};
 use bevy::prelude::*;
 use fnv_game::armwrestle::{Bout, NpcTapper, Phase as BoutPhase, COUNTDOWN, TIME_LIMIT};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Who wrestles on a side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -655,8 +655,20 @@ impl Plugin for ArmCoopPlugin {
             .init_resource::<ArmFeed>()
             .init_resource::<Decider>()
             .init_resource::<ArmBodies>()
-            .add_systems(Update, (arm_aid, arm_coop, arm_npc, watch_meter).chain().in_set(crate::PlaySet::Ui));
+            .add_systems(Update, (crate::aid_systems(arm_aid, &["NVF_PLAY_TEST_ARMWRESTLE_COOP"]), nvf_assets::gated((arm_coop, arm_npc, watch_meter).chain(), in_company)).chain().in_set(crate::PlaySet::Ui));
     }
+}
+
+/// Whether there is a session, or something left of one that [`arm_coop`] has still to clear.
+fn in_company(tables: Option<Res<Tables>>, seat: Res<ArmSeat>, decider: Res<Decider>, feed: Res<ArmFeed>, watch: Res<ArmWatch>, bodies: Res<ArmBodies>) -> bool {
+    tables.is_some_and(|t| t.on)
+        || seat.coop
+        || (seat.bout.is_some() && seat.at.is_none())
+        || feed.0.is_some()
+        || watch.0.is_some()
+        || !decider.tables.is_empty()
+        || !bodies.players.is_empty()
+        || !bodies.npcs.is_empty()
 }
 
 /// What the match drawn here comes from this frame: the host's own, or the one it sent.

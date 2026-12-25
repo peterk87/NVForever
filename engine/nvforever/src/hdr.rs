@@ -396,7 +396,7 @@ impl Plugin for HdrPlugin {
         if std::env::var("NVF_HDR").is_ok_and(|v| v.trim() == "1") {
             bevy::render::view::window::NVF_HDR_SURFACE.store(true, Relaxed);
         }
-        app.add_systems(Update, (mark_started, follow_monitor, announce, log_window_system, sdr_surface_aid));
+        app.add_systems(Update, (mark_started, follow_monitor, announce, log_window_system, nvf_play::aid_systems(sdr_surface_aid, &["NVF_PLAY_TEST_SDR_SURFACE"])));
         crate::hdr_calibrate::add(app);
         bevy::asset::embedded_asset!(app, "hdr_expand.wesl");
         let Some(render) = app.get_sub_app_mut(RenderApp) else { return };

@@ -241,7 +241,7 @@ impl Plugin for WaitPlugin {
             .add_message::<HourPassed>()
             .add_message::<RestEnded>()
             .add_systems(Startup, read_words)
-            .add_systems(PreUpdate, aid_pointer.after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus).in_set(WaitAidPreSet))
+            .add_systems(PreUpdate, crate::aid_systems(aid_pointer, &["NVF_PLAY_TEST_WAIT"]).after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus).in_set(WaitAidPreSet))
             // Before the scripts, as the running clock is (`crate::sim`): a frame's
             // scripts all see the hour that passed in it.
             .add_systems(Update, pass_hours.run_if(in_state(PlayState::Menu)).after(PlaySet::Activation).before(PlaySet::Scripts).in_set(WaitPassHoursSet))
@@ -250,7 +250,7 @@ impl Plugin for WaitPlugin {
                 Update,
                 (
                     rest_opens.run_if(in_state(PlayState::Playing)),
-                    run_aid.in_set(WaitAidSet),
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_WAIT"]).in_set(WaitAidSet),
                     script_requests,
                     open.in_set(WaitOpenSet),
                     (keys, mouse, apply, draw, set_glyphs).chain().run_if(in_state(PlayState::Menu)).in_set(WaitActiveSet),
