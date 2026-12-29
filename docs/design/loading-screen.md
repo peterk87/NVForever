@@ -108,6 +108,10 @@ The player arrives standing: physics puts the character on the support the arriv
 found and counts it as on the ground until its first step, so the body does not play the
 jump loop behind the screen and a landing when it comes down (`PhysState::arrive_player`).
 
+[design] The compass builds its graph of placed doors once while the picture
+settles. The first poll still checks live locks, exits and targets.
+`NVF_LOAD_COMPASS_DOORS=0` builds the graph on first demand.
+
 ## 1a. The start (owner 2026-10-24)
 
 A `--play` run that starts in the world (not on the main menu, `--menu`) is held behind
