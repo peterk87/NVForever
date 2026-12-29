@@ -88,6 +88,50 @@ pub fn modified_by(level: u16, modifier: Option<i32>, setting: impl Fn(&str) -> 
     LevelAt { level: l, all_levels: modifier == Some(0) }
 }
 
+/// The levels fixed for references, in order for the save and to compare, and by hash for a
+/// question about one: a fight asks some thousand times a frame, and a tree of the thousands
+/// that a long game fixes is ten steps deep.
+#[derive(Debug, Default)]
+pub(crate) struct FixedLevels {
+    all: std::collections::BTreeMap<FormId, LevelAt>,
+    by_ref: std::collections::HashMap<FormId, LevelAt>,
+}
+
+impl FixedLevels {
+    pub(crate) fn all(&self) -> &std::collections::BTreeMap<FormId, LevelAt> {
+        &self.all
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, r: &FormId) -> Option<&LevelAt> {
+        self.by_ref.get(r)
+    }
+
+    pub(crate) fn contains_key(&self, r: &FormId) -> bool {
+        self.by_ref.contains_key(r)
+    }
+
+    pub(crate) fn insert(&mut self, r: FormId, at: LevelAt) -> Option<LevelAt> {
+        self.by_ref.insert(r, at);
+        self.all.insert(r, at)
+    }
+
+    pub(crate) fn remove(&mut self, r: &FormId) -> Option<LevelAt> {
+        self.by_ref.remove(r);
+        self.all.remove(r)
+    }
+
+    pub(crate) fn iter(&self) -> std::collections::btree_map::Iter<'_, FormId, LevelAt> {
+        self.all.iter()
+    }
+}
+
+impl From<std::collections::BTreeMap<FormId, LevelAt>> for FixedLevels {
+    fn from(all: std::collections::BTreeMap<FormId, LevelAt>) -> Self {
+        Self { by_ref: all.iter().map(|(&r, &at)| (r, at)).collect(), all }
+    }
+}
+
 impl World<'_> {
     /// The zone's level, once the player has entered it.
     pub fn zone_level(&self, zone: FormId) -> Option<u16> {
@@ -242,7 +286,7 @@ impl World<'_> {
 
     /// Every reference whose level is fixed.
     pub fn fixed_levels(&self) -> &std::collections::BTreeMap<FormId, LevelAt> {
-        &self.ref_levels
+        self.ref_levels.all()
     }
 
     /// Fix the level of `r` as [`World::level_at`] gives it now; `Some` when it was not

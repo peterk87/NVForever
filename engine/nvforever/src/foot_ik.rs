@@ -37,6 +37,7 @@ use crate::locomotion::Dying;
 use crate::player_body::PlayerBody;
 use crate::ragdoll::Corpse;
 use crate::world::WorldData;
+use bevy::tasks::{ComputeTaskPool, ParallelSlice};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_phys::{layers, Filter, Key};
@@ -327,6 +328,31 @@ type Actor = (Entity, &'static ActorRig, &'static ChildOf, &'static InheritedVis
 /// character's key).
 type Todo = (Entity, ActorRig, bool, Option<Key>);
 
+/// A body as [`place`] finds it this frame, before anything of it is written.
+struct Found {
+    legs: Legs,
+    active: bool,
+    /// May stand, but is too far from the camera.
+    far: bool,
+    /// The animated pose; `None` where a bone of it is missing.
+    pose: Option<FoundPose>,
+}
+
+struct FoundPose {
+    /// Actor space (the root's own frame, z up, skeleton units) to Bevy world.
+    to_world: Affine3A,
+    body_parent: Affine3A,
+    body_local: Transform,
+    /// Per side and bone: the actor-space transform and the local rotation, animated.
+    joints: [[Affine3A; 3]; 2],
+    animated: [[Quat; 3]; 2],
+    /// The ground under each ankle of an active body, from the physics world.
+    ground: [Ground; 2],
+}
+
+/// How many bodies a thread looks at in one go [design: some microseconds each].
+const BODIES_PER_PIECE: usize = 4;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place(
     time: Res<Time>,
@@ -375,28 +401,32 @@ pub(crate) fn place(
         todo.push((e, rig.clone(), stands, ch.map(|c| c.key())));
     }
 
-    for (root, rig, stands, key) in todo.drain(..) {
-        let Ok(mut st) = states.get_mut(root) else { continue };
-        let st = &mut *st;
-        let Some(legs) = st.legs else { continue };
-        let Ok(root_t) = transforms.get(root).copied() else { continue };
-        let parent = parents.get(root).ok().and_then(|p| globals.get(p.parent()).ok()).map_or(Affine3A::IDENTITY, |g| g.affine());
-        // Actor space (the root's own frame, z up, skeleton units) to Bevy world.
+    // What each body's pose is and what its feet stand on, on several threads: all of it reads,
+    // and a battle asks for two rays a body.
+    let ground_under = |g: [f32; 3], root_z: f32, key: Option<Key>| -> Ground {
+        let p = phys.as_deref()?;
+        let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() };
+        // On a model's drawn floor, not its collision when that lies lower
+        // (`PhysState::drawn_over`, floating-actors.md §7).
+        let q = p.world.queries_refreshed(false);
+        let hit = q.ray([g[0], g[1], root_z + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter)?;
+        Some((p.drawn_over(&hit), Vec3::from(hit.normal)))
+    };
+    let look = |(root, rig, stands, key): &Todo| -> Option<Found> {
+        let st = states.get(*root).ok()?;
+        let legs = st.legs?;
+        let root_t = *transforms.get(*root).ok()?;
+        let parent = parents.get(*root).ok().and_then(|p| globals.get(p.parent()).ok()).map_or(Affine3A::IDENTITY, |g| g.affine());
         let to_world = parent * root_t.compute_affine();
         let near = cam.is_none_or(|c| c.distance(to_world.translation.into()) <= ACTIVE_RADIUS);
-        let active = settings.enabled && stands && near && !modded.contains(&rig.reference);
-        if stands && !near {
-            stats.out[3] += 1;
-        }
-        if active {
-            stats.active += 1;
-        }
+        let active = settings.enabled && *stands && near && !modded.contains(&rig.reference);
+        let far = *stands && !near;
         if !active && st.at_rest() && st.written_body.is_none() && st.written.iter().flatten().all(Option::is_none) {
-            continue;
+            return Some(Found { legs, active, far, pose: None });
         }
 
         // The animated pose: local transforms with what was written last frame taken out.
-        let local = |i: usize, st: &FootIk| -> Option<Transform> {
+        let local = |i: usize| -> Option<Transform> {
             let mut t = *transforms.get(rig.nodes[i]).ok()?;
             if i == legs.body {
                 t.translation = animated_translation(t.translation, st.written_body);
@@ -408,51 +438,55 @@ pub(crate) fn place(
             }
             Some(t)
         };
-        let actor_space = |i: usize, st: &FootIk| -> Option<Affine3A> {
+        let actor_space = |i: usize| -> Option<Affine3A> {
             let mut m = Affine3A::IDENTITY;
             let mut n = i;
             while n != 0 {
-                m = local(n, st)?.compute_affine() * m;
+                m = local(n)?.compute_affine() * m;
                 n = rig.skel.parents[n]?;
             }
             Some(m)
         };
-        let Some(body_parent) = rig.skel.parents[legs.body].and_then(|p| actor_space(p, st)) else { continue };
-        let Some(body_local) = local(legs.body, st) else { continue };
-        // Per side and bone: the actor-space transform and the local rotation, animated.
-        let mut joints = [[Affine3A::IDENTITY; 3]; 2];
-        let mut animated = [[Quat::IDENTITY; 3]; 2];
-        let mut ok = true;
-        for s in 0..2 {
-            for b in 0..3 {
-                match (actor_space(legs.legs[s][b], st), local(legs.legs[s][b], st)) {
-                    (Some(m), Some(l)) => (joints[s][b], animated[s][b]) = (m, l.rotation),
-                    _ => ok = false,
+        let pose = || -> Option<FoundPose> {
+            let body_parent = rig.skel.parents[legs.body].and_then(actor_space)?;
+            let body_local = local(legs.body)?;
+            let mut joints = [[Affine3A::IDENTITY; 3]; 2];
+            let mut animated = [[Quat::IDENTITY; 3]; 2];
+            for s in 0..2 {
+                for b in 0..3 {
+                    (joints[s][b], animated[s][b]) = (actor_space(legs.legs[s][b])?, local(legs.legs[s][b])?.rotation);
                 }
             }
-        }
-        if !ok {
-            continue;
-        }
+            let mut ground = [None; 2];
+            if active {
+                let root_z = space::to_game(to_world.translation.into())[2];
+                for s in 0..2 {
+                    ground[s] = ground_under(space::to_game(to_world.transform_point3(joints[s][2].translation.into())), root_z, *key);
+                }
+            }
+            Some(FoundPose { to_world, body_parent, body_local, joints, animated, ground })
+        };
+        Some(Found { legs, active, far, pose: pose() })
+    };
+    let found = todo.par_chunk_map(ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default), BODIES_PER_PIECE, |_, some| some.iter().map(look).collect::<Vec<_>>());
+
+    for ((root, rig, ..), found) in todo.drain(..).zip(found.into_iter().flatten()) {
+        let Some(Found { legs, active, far, pose }) = found else { continue };
+        stats.out[3] += u64::from(far);
+        stats.active += u64::from(active);
+        let (Some(pose), Ok(mut st)) = (pose, states.get_mut(root)) else { continue };
+        let FoundPose { to_world, body_parent, body_local, joints, animated, ground } = pose;
+        let st = &mut *st;
 
         // The ground under each ankle, against the root.
         let mut want_h = [0.0; 2];
         let mut want_tilt = [Quat::IDENTITY; 2];
         if active {
             let from_world = to_world.inverse();
-            let root_game = space::to_game(to_world.translation.into());
             for s in 0..2 {
                 let ankle = Vec3::from(joints[s][2].translation);
                 let g = space::to_game(to_world.transform_point3(ankle));
-                let ground: Ground = if let Some(p) = phys.as_deref_mut() {
-                    let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() };
-                    // On a model's drawn floor, not its collision when that lies lower
-                    // (`PhysState::drawn_over`, floating-actors.md §7).
-                    let hit = p.world.queries().ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);
-                    hit.map(|hit| (p.drawn_over(&hit), Vec3::from(hit.normal)))
-                } else {
-                    world.as_deref().and_then(|w| land.ground(w, Vec3::from(g)))
-                };
+                let ground = if phys.is_some() { ground[s] } else { world.as_deref().and_then(|w| land.ground(w, Vec3::from(g))) };
                 stats.probes += 1;
                 let Some((z, n)) = ground else { continue };
                 stats.found += 1;

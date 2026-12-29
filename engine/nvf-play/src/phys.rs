@@ -1250,15 +1250,28 @@ impl PhysState {
             }
             self.player_sink = sink;
         }
-        let chars: Vec<(u32, Character)> = self.npcs.iter().map(|(id, b)| (*id, b.ch.clone())).collect();
-        for (id, ch) in chars {
-            let sink = drawn_sink(&ch, self.drawn_ground(&ch));
-            if let Some(b) = self.npcs.get_mut(&id) {
-                if !ch.swimming {
-                    b.lift.ground_moved(b.sink - sink);
-                }
-                b.sink = sink;
+        if self.npcs.is_empty() {
+            return;
+        }
+        // Everybody at once, on several threads: a ray each, past every character.
+        let mut filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+        filter.exclude.extend(self.npcs.values().map(|b| b.ch.key()).chain(self.player.as_ref().map(|c| c.key())));
+        self.world.queries_no_hitvol();
+        use bevy::tasks::{ComputeTaskPool, ParallelSlice};
+        let chars: Vec<&Character> = self.npcs.values().map(|b| &b.ch).collect();
+        let sinks = chars.par_chunk_map(ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default), 8, |_, some| {
+            let q = self.world.queries_refreshed(true);
+            let sink = |c: &&Character| {
+                let hit = q.ray([c.feet[0], c.feet[1], c.feet[2] + 1.0], [0.0, 0.0, -1.0], 1.0 + c.gap + DRAWN_FLOOR_WINDOW, &filter);
+                drawn_sink(c, hit.map(|hit| self.drawn_over(&hit)))
+            };
+            some.iter().map(sink).collect::<Vec<_>>()
+        });
+        for (b, sink) in self.npcs.values_mut().zip(sinks.into_iter().flatten()) {
+            if !b.ch.swimming {
+                b.lift.ground_moved(b.sink - sink);
             }
+            b.sink = sink;
         }
     }
 

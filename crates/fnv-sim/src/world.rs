@@ -776,7 +776,7 @@ pub struct World<'a> {
     /// SetZoneRespawns: zone → whether it respawns, over its "Never Resets" flag.
     pub(crate) zone_respawns: BTreeMap<FormId, bool>,
     /// The leveled-list level fixed per reference (`crate::zones`).
-    pub(crate) ref_levels: BTreeMap<FormId, crate::zones::LevelAt>,
+    pub(crate) ref_levels: crate::zones::FixedLevels,
     /// Death items owed to dead actors not read yet, rolled into the inventory when it is
     /// first made ([`World::add_death_item`]).
     death_items: BTreeMap<FormId, FormId>,
@@ -897,7 +897,7 @@ impl<'a> World<'a> {
             no_lock_encounter_zone_levels: false,
             zone_levels: BTreeMap::new(),
             zone_respawns: BTreeMap::new(),
-            ref_levels: BTreeMap::new(),
+            ref_levels: Default::default(),
             death_items: BTreeMap::new(),
             deleted_created: BTreeMap::new(),
             transient_refs: BTreeSet::new(),
@@ -3780,7 +3780,7 @@ impl<'a> World<'a> {
         w.leveled_added = s.leveled_added.clone();
         w.zone_levels = s.zone_levels.clone();
         w.zone_respawns = s.zone_respawns.clone();
-        w.ref_levels = s.ref_levels.clone();
+        w.ref_levels = s.ref_levels.clone().into();
         w.death_items = s.death_items.clone();
         w.deleted_created = s.deleted_created.clone();
         w.created_inventory_sources = s.created_inventory_sources.clone();

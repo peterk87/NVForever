@@ -2040,6 +2040,12 @@ impl PhysWorld {
         Queries { world: self, skip_hit_volumes: true }
     }
 
+    /// What the last refresh published, for callers that ask from several threads: right after
+    /// one of the methods above, the same answers as from what it returned.
+    pub fn queries_refreshed(&self, skip_hit_volumes: bool) -> Queries<'_> {
+        Queries { world: self, skip_hit_volumes }
+    }
+
     /// Scene queries for a ray that needs actor capsules only when they could be hit [design].
     /// Ragdolls and character controllers remain visible in either case.
     pub fn queries_for_ray(&mut self, origin: [f32; 3], direction: [f32; 3], reach: f32, filter: &Filter) -> Queries<'_> {
