@@ -3038,6 +3038,12 @@ Screenshots kept privately (`C:\fnv-private\references\partg\weapons\`), Goodspr
 
 ### 9.7 Performance
 
+[design] In parallel actor posing, a track of weight at least one consumes any
+weight left at its priority. Lower priorities on the same bone keep their slots
+but need no interpolation. Ties still blend. Loop counts advance, and when the
+upper layer fades the lower one samples at the current time. The track counter
+counts actual samples. `NVF_SKIP_COVERED_TRACKS=0` samples them all.
+
 Owner's machine, 2026-10-09, release build [observed].
 
 - Per pose (`blend_bench`, which binds every track name, weapon parts included, so it
