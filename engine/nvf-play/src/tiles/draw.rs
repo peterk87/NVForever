@@ -2148,7 +2148,9 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
         let mut pieces = pieces;
         if vector {
             // The prompt's pieces in the sharp design (`super::menus::sharp_prompt`).
-            drawn.prompt = ui.map_or_else(HashMap::new, |ui| super::menus::sharp_prompt(ui, &mut pieces));
+            // Closed, it has no pieces to look for by their names.
+            let open = !pieces.is_empty() || !passes_over_closed();
+            drawn.prompt = ui.filter(|_| open).map_or_else(HashMap::new, |ui| super::menus::sharp_prompt(ui, &mut pieces));
         }
         paint(&mut commands, drawn, pieces, target, Brightness::File, heading, ui, &mut kit, &mut nodes, &glyphs);
     }
@@ -2163,12 +2165,33 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
         && paused_now
         && view.page.as_deref() == Some(&crate::pause::Page::Main)
         && script.rt.as_ref().is_some_and(|rt| super::mods::pause_overlay_active(&rt.game.ui_tree));
-    let start_z = super::mods::pause_overlay_z(script.rt.as_ref().map(|rt| &rt.game.ui_tree), mods_on);
+    let start_shows = mods_on || pause_overlay_on || others.start.root.is_some();
+    let start_z = start_layer(start_shows || !passes_over_closed(), || super::mods::pause_overlay_z(script.rt.as_ref().map(|rt| &rt.game.ui_tree), mods_on));
     mods_page(&mut commands, &script, mods_on || pause_overlay_on, start_z, &mut kit, &mut others.start, &mut nodes, scale * interface::menu_scale(), heading, &glyphs);
     // The HUD at the UI scale (#1631): its places are written for a view 960 / scale units
     // high (`fnv_game::ui_hud::write`), a unit `scale` times the size it is in the menus.
     let _hud = crate::interface::hud_units();
     hud(&mut commands, &script, &view, &mut kit, &mut drawn, &mut nodes, scale * interface::ui_scale(), heading, &glyphs);
+}
+
+/// Whether what only an open menu needs is left out while it is closed ([`start_layer`], the
+/// prompt's sharp pieces). `NVF_CLOSED_MENUS=0` asks in every frame as before, to time one
+/// build both ways.
+fn passes_over_closed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_CLOSED_MENUS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The start menu's stacking level, asked for (`ask`, `super::mods::pause_overlay_z`) only
+/// while the menu `shows`: its page or its overlay is on, or the node of an earlier one still
+/// stands. With none of them [`paint`] makes nothing that could have a level, and asking reads
+/// up to three paths among the start menu's tiles.
+fn start_layer(shows: bool, ask: impl FnOnce() -> i32) -> i32 {
+    if shows {
+        ask()
+    } else {
+        super::mods::PAUSE_OVERLAY_Z
+    }
 }
 
 /// How bright the Pip-Boy's pages drawn from their files are painted: the hand-built pages'
@@ -3030,6 +3053,14 @@ mod tests {
         assert!(image.same_root(&sharper));
         assert_ne!(image, sharper);
         assert_eq!(sharper.scale, 1.0, "layout is not scaled twice: the camera's target does it");
+    }
+
+    /// [design] The start menu's level is worked out while something of it shows, by the
+    /// answer given then, and not asked for in the frames of play.
+    #[test]
+    fn a_closed_start_menu_is_not_asked_for_its_level() {
+        assert_eq!(start_layer(false, || panic!("asked while closed")), super::super::mods::PAUSE_OVERLAY_Z);
+        assert_eq!(start_layer(true, || super::super::mods::MODS_Z), super::super::mods::MODS_Z);
     }
 
     /// [design] The real drawing system over a runtime with the menu files read, the tutorial

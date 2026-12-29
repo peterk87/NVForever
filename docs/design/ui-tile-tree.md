@@ -171,6 +171,12 @@ or holds no `<menu>` is an error for that menu only.
    (`Ui::trait_write_serial`) and has the trait's expression worked out anew, and scripts and
    mods see both. `NVF_HUD_KEPT=0` finds everything anew in every frame, to time one build
    both ways.
+
+   A menu that is not open costs the drawing its own rule for "open" and little more
+   [design]: the start menu's stacking level is worked out only while its page or overlay
+   shows or its node stands (`draw::start_layer`), the prompt's sharp pieces are looked for
+   only when it has pieces, and `Ui::menu` compares a root's name before its kind, since many
+   looks are for menus that are not there. `NVF_CLOSED_MENUS=0` does all of it as before.
 2. **Scripts run**, and their Set/Mod/Inject calls land in the tree at once (the
    functions read what they set in the same frame).
 3. **`Ui::update()`** works out every trait whose sources changed, until nothing
