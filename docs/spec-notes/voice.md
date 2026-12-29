@@ -389,6 +389,15 @@ the conversation itself goes on in real time and is held only by a message box o
 of it; the pause menu holds every line. Before, the sound played on while the timer
 stood still, ran ahead of it, and the subtitle outlasted the sound after the menu.
 
+**Read and unpacked off the main thread** [design]. A response's file is read, checked and,
+when it is up to 20 s long, unpacked to samples on the pool for file work
+(`voice::load_voice_file`, `voice::decoded_ahead`); the line's sound, its length and its lip
+sync start in the frame that finds the work done. The decoder is the
+same one that plays the file. The speaker's place, filters and reverb are worked out as
+the sound plays. A longer file, and one that does not unpack as one
+plain run of samples, plays from its encoded bytes as before. `NVF_VOICE_DECODE=0` keeps
+every file encoded, for comparison.
+
 **Heard where it is said** (2026-10-11, owner request after a playtest: greetings
 between NPCs and alerted enemies were heard "like they are stood right next to me"; "if
 the NPC is out of hearing range we shouldn't show the subtitle"). A line said outside

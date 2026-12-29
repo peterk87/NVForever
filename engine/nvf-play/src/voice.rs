@@ -88,8 +88,16 @@
 //!   (`Game::cut_line_after`) and lip sync follows the cry's place in the file
 //!   (`voice: one cry of <path>: cry <k> of <n>, …`).
 //!
+//! - **Off the main thread.** A voice file is read and checked on `IoTaskPool`, and one of
+//!   up to [`DECODE_AHEAD_SECONDS`] is unpacked to samples there too ([`decoded_ahead`]):
+//!   the decoder of a file still encoded is opened by the system that starts its sound
+//!   (`audio_out::play_queued`), and held up the frame a line began in. A longer file plays
+//!   from its encoded bytes, unpacked as it goes.
+//!
 //! Switches: [`VoiceSettings`] (`nvforever --no-voice`, `--voice-volume`);
-//! `NVF_PLAY_VOICE_LENGTHS=0` keeps the fitted line lengths (sounds still play).
+//! `NVF_PLAY_VOICE_LENGTHS=0` keeps the fitted line lengths (sounds still play);
+//! `NVF_VOICE_WORKER=0` reads the files on the main thread and `NVF_VOICE_DECODE=0` leaves
+//! them all encoded, each as before.
 
 use crate::player::Player;
 use crate::script::ScriptState;
@@ -291,11 +299,25 @@ fn voice_worker_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("NVF_VOICE_WORKER").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `NVF_VOICE_DECODE=0` leaves the voice files a worker reads encoded: the frame that starts
+/// a line opens its decoder on the main thread, as before.
+fn voice_decode_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_VOICE_DECODE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A voice file up to this many seconds long is unpacked whole before it plays
+/// ([`decoded_ahead`]); a longer one plays from its encoded bytes [design: bound the samples
+/// held while the sound plays].
+const DECODE_AHEAD_SECONDS: f64 = 20.0;
+
 /// Voice file work finished on a worker thread (`IoTaskPool`): header duration, optional
-/// single cry cut from a long generic death file, and checked encoded audio bytes.
+/// single cry cut from a long generic death file, and the checked audio, either unpacked
+/// whole (`pcm`, [`decoded_ahead`]) or its encoded bytes.
 struct VoiceLoad {
     seconds: f64,
     cry: Option<(PcmSound, Cut, f64)>,
+    pcm: Option<PcmSound>,
     bytes: Option<Vec<u8>>,
 }
 
@@ -334,7 +356,57 @@ fn load_voice_file(bank: &VoiceBank, path: &str, fitted: f64, responses: usize, 
     } else {
         (None, checked.filter(|_| play_audio))
     };
-    VoiceLoad { seconds, cry, bytes }
+    VoiceLoad { seconds, cry, pcm: None, bytes }
+}
+
+/// `loaded` with its file unpacked to samples when it is no longer than `longest` seconds.
+/// Runs on `IoTaskPool`, after [`load_voice_file`].
+///
+/// A sound's decoder is opened by the system that starts it (`audio_out::play_queued`), and
+/// opening a voice file reads its headers, builds the codec's tables and unpacks its first
+/// packet. Samples already unpacked are only handed over.
+///
+/// A file that does not unpack as one plain run of samples keeps its bytes, and plays (or
+/// is skipped) as it did before.
+fn decoded_ahead(mut loaded: VoiceLoad, longest: f64) -> VoiceLoad {
+    if loaded.cry.is_some() || loaded.seconds > longest {
+        return loaded;
+    }
+    let Some(bytes) = loaded.bytes.take() else { return loaded };
+    let source = AudioSource { bytes: bytes.into() };
+    match unpacked(&source, loaded.seconds, longest) {
+        Ok(pcm) => loaded.pcm = Some(pcm),
+        Err(e) => {
+            debug!("voice: a file is unpacked as it plays: {e}");
+            loaded.bytes = Some(source.bytes.to_vec());
+        }
+    }
+    loaded
+}
+
+/// Every sample of `source`, of about `seconds`, from the decoder that would play it, so
+/// the samples are the ones a listener would have heard. `Err` when it goes on for more than
+/// `longest` seconds (a broken length in its headers), changes its channels or its rate on
+/// the way, or cannot be opened.
+fn unpacked(source: &AudioSource, seconds: f64, longest: f64) -> Result<PcmSound, String> {
+    use bevy::audio::{Decodable as _, Source as _};
+    nvf_assets::guard::guarded(|| {
+        let mut decoder = source.decoder();
+        let (channels, rate) = (decoder.channels().get(), decoder.sample_rate().get());
+        crate::sfx::format_ok(channels, rate)?;
+        let per_second = f64::from(channels) * f64::from(rate);
+        // A second more than the length: headers round, and a codec may run on a little.
+        let most = ((longest + 1.0) * per_second) as usize;
+        let mut samples: Vec<f32> = Vec::with_capacity(((seconds.max(0.0) * per_second) as usize).min(most) + 1);
+        samples.extend(Iterator::by_ref(&mut decoder).take(most + 1));
+        if samples.len() > most {
+            return Err(format!("it goes on for more than the {seconds:.2} s its headers say"));
+        }
+        if (decoder.channels().get(), decoder.sample_rate().get()) != (channels, rate) {
+            return Err("its channels or its sample rate change on the way".into());
+        }
+        Ok(PcmSound::from_samples(samples, channels, rate))
+    })
 }
 
 /// A sound being played for a line.
@@ -807,6 +879,7 @@ fn start_loaded_voice(
     sounds: Option<&mut Assets<AudioSource>>,
     panned: Option<&mut Assets<Panned<AudioSource>>>,
     cut_sounds: Option<&mut Assets<Panned<PcmSound>>>,
+    unplaced: Option<&mut Assets<PcmSound>>,
     occlusion: Option<&mut crate::occlusion::Occlusion>,
     pipeline: Option<&mut crate::audio_decide::AudioPipeline>,
     cuts: &mut Vec<(FormId, FormId, f64)>,
@@ -818,7 +891,7 @@ fn start_loaded_voice(
 ) {
     let who = g.data.name(s.speaker);
     let (heard, out_of_hearing, pan) = line_hearing(g, sim, player, second, s);
-    let VoiceLoad { mut seconds, cry, bytes } = loaded;
+    let VoiceLoad { mut seconds, cry, pcm, bytes } = loaded;
     let mut offset = 0.0;
     if let Some((_, cut, total)) = &cry {
         seconds = cut.span.seconds();
@@ -879,13 +952,31 @@ fn start_loaded_voice(
         || params.level_db != 0.0
         || params.muffle > 0.0
         || params.lowpass_hz.is_some();
-    let (entity, tracked_pan) = match (settings.play, cry.as_ref(), cut_sounds) {
+    let (entity, tracked_pan) = match (settings.play, cry.as_ref(), pcm, cut_sounds) {
         // One cry: its samples, at the speaker's place (or whole at both ears).
-        (true, Some((pcm, ..)), Some(cut_sounds)) => {
+        (true, Some((pcm, ..)), _, Some(cut_sounds)) => {
             let playback = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(settings.volume.max(0.0)));
             let pan = pan.clone().unwrap_or_else(|| Pan::new([1.0, 1.0]));
             let handle = cut_sounds.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb: reverb.clone(), ..Panned::new(pcm.clone(), pan.clone()) });
             (Some(commands.spawn((AudioPlayer::<Panned<PcmSound>>(handle), playback, VoiceSound, SoundCategory::Voice, crate::audio_decide::SoundEntityId(sound_id))).id()), Some(pan))
+        }
+        // The whole file, unpacked where it was read ([`decoded_ahead`]): placed and filtered
+        // as the file's own bytes are below.
+        (true, None, Some(pcm), Some(cut_sounds)) => {
+            let playback = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(settings.volume.max(0.0)));
+            let pan = pan.clone().or_else(|| (filtered || intercom || needs_voice_ctrl).then(|| Pan::new([1.0, 1.0])));
+            match (pan, unplaced) {
+                // The conversation's line as it is, a stereo file in stereo.
+                (None, Some(unplaced)) => {
+                    let handle = unplaced.add(pcm);
+                    (Some(commands.spawn((AudioPlayer::<PcmSound>(handle), playback, VoiceSound, SoundCategory::Voice, crate::audio_decide::SoundEntityId(sound_id))).id()), None)
+                }
+                (pan, _) => {
+                    let pan = pan.unwrap_or_else(|| Pan::new([1.0, 1.0]));
+                    let handle = cut_sounds.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb: reverb.clone(), ..Panned::new(pcm, pan.clone()) });
+                    (Some(commands.spawn((AudioPlayer::<Panned<PcmSound>>(handle), playback, VoiceSound, SoundCategory::Voice, crate::audio_decide::SoundEntityId(sound_id))).id()), Some(pan))
+                }
+            }
         }
         _ => match (settings.play, sounds, bytes) {
             (true, Some(assets), Some(bytes)) => {
@@ -961,7 +1052,7 @@ fn play(
     sinks: Query<&AudioSink, (With<VoiceSound>, Without<Retiring>)>,
     (mut effects, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
     (sfx, sfx_settings): (Option<Res<crate::sfx::Sfx>>, Option<Res<crate::sfx::SfxSettings>>),
-    mut cut_sounds: Option<ResMut<Assets<Panned<PcmSound>>>>,
+    (mut cut_sounds, mut unplaced): (Option<ResMut<Assets<Panned<PcmSound>>>>, Option<ResMut<Assets<PcmSound>>>),
     (mut cover, second, mut occlusion, mut pipeline): (Option<ResMut<crate::sound_cover::SoundCover>>, Option<Res<SecondListener>>, Option<ResMut<crate::occlusion::Occlusion>>, Option<ResMut<crate::audio_decide::AudioPipeline>>),
 ) {
     let (player, second) = (player.as_deref(), second.as_deref());
@@ -1082,6 +1173,7 @@ fn play(
                 sounds.as_deref_mut(),
                 panned.as_deref_mut(),
                 cut_sounds.as_deref_mut(),
+                unplaced.as_deref_mut(),
                 occlusion.as_deref_mut(),
                 pipeline.as_deref_mut(),
                 &mut cuts,
@@ -1174,7 +1266,8 @@ fn play(
                     let conversation = s.conversation;
                     let play_audio = settings.play;
                     let task = IoTaskPool::get_or_init(TaskPool::default).spawn(async move {
-                        load_voice_file(&bank_clone, &task_path, fitted, responses, conversation, play_audio, cry_roll)
+                        let loaded = load_voice_file(&bank_clone, &task_path, fitted, responses, conversation, play_audio, cry_roll);
+                        if voice_decode_enabled() { decoded_ahead(loaded, DECODE_AHEAD_SECONDS) } else { loaded }
                     });
                     st.pending.insert(
                         s.speaker,
@@ -1200,6 +1293,7 @@ fn play(
                         sounds.as_deref_mut(),
                         panned.as_deref_mut(),
                         cut_sounds.as_deref_mut(),
+                        unplaced.as_deref_mut(),
                         occlusion.as_deref_mut(),
                         pipeline.as_deref_mut(),
                         &mut cuts,
@@ -1662,6 +1756,146 @@ mod tests {
         assert!(missing.bytes.is_none());
     }
 
+    /// [`test_wav`] with a wave in it: `frames` frames of `channels` channels.
+    fn wave_wav(frames: usize, channels: u16) -> Vec<u8> {
+        let mut wav = test_wav(frames * 2 * usize::from(channels));
+        wav[22..24].copy_from_slice(&channels.to_le_bytes());
+        wav[28..32].copy_from_slice(&(44_100 * u32::from(channels)).to_le_bytes());
+        wav[32..34].copy_from_slice(&(2 * channels).to_le_bytes());
+        for (i, sample) in wav[44..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *sample = (((i as f32 * 0.07).sin() * 20_000.0) as i16).to_le_bytes();
+        }
+        wav
+    }
+
+    /// What the worker hands over for a file of `bytes` said to last `seconds`, files of up
+    /// to `longest` seconds unpacked.
+    fn handed_over(bytes: &[u8], seconds: f64, longest: f64) -> VoiceLoad {
+        decoded_ahead(VoiceLoad { seconds, cry: None, pcm: None, bytes: Some(bytes.to_vec()) }, longest)
+    }
+
+    /// A line unpacked ahead is heard as the file is when it is opened as it starts: the
+    /// same samples to the last bit, as they are and placed, filtered and through an
+    /// intercom.
+    #[test]
+    fn a_voice_file_unpacked_ahead_sounds_as_the_file_does() {
+        use bevy::audio::{Decodable as _, Source as _};
+        let bits = |samples: Vec<f32>| samples.into_iter().map(f32::to_bits).collect::<Vec<u32>>();
+        for channels in [1, 2] {
+            let wav = wave_wav(5_000, channels);
+            let file = AudioSource { bytes: wav.clone().into() };
+            let loaded = handed_over(&wav, 5_000.0 / 22_050.0, DECODE_AHEAD_SECONDS);
+            assert!(loaded.bytes.is_none(), "one of the two is kept, not both");
+            let pcm = loaded.pcm.expect("a short file is unpacked");
+            assert_eq!(pcm.samples().len(), 5_000 * usize::from(channels));
+            assert!(pcm.samples().iter().any(|s| *s != 0.0));
+            assert_eq!((pcm.decoder().channels(), pcm.decoder().sample_rate()), (file.decoder().channels(), file.decoder().sample_rate()));
+            assert_eq!(bits(pcm.decoder().collect()), bits(file.decoder().collect()));
+            for (voice_filter, intercom_eq) in [(false, false), (true, false), (false, true)] {
+                let pan = Pan::new([0.25, 0.75]);
+                let ahead = Panned { voice_filter, intercom_eq, ..Panned::new(pcm.clone(), pan.clone()) };
+                let as_it_plays = Panned { voice_filter, intercom_eq, ..Panned::new(file.clone(), pan) };
+                assert_eq!(bits(ahead.decoder().collect()), bits(as_it_plays.decoder().collect()), "{channels} {voice_filter} {intercom_eq}");
+            }
+        }
+    }
+
+    /// A long file, one that goes on past the length its headers say, one that cannot be
+    /// opened: each keeps the bytes it was read with and plays as before.
+    #[test]
+    fn a_long_or_a_broken_voice_file_keeps_its_bytes() {
+        let wav = wave_wav(4 * 22_050, 1);
+        let kept = |loaded: VoiceLoad, what: &str| {
+            assert!(loaded.pcm.is_none(), "{what}");
+            loaded.bytes.expect(what)
+        };
+        assert_eq!(kept(handed_over(&wav, 4.0, 3.9), "a long file"), wav);
+        assert_eq!(kept(handed_over(&wav, 0.5, 1.0), "a file longer than it says"), wav);
+        assert_eq!(kept(handed_over(b"no sound at all", 0.5, 1.0), "a broken file"), b"no sound at all");
+        assert!(handed_over(&wav, 4.0, 4.0).pcm.is_some());
+        // Nothing read (playback off): nothing to unpack.
+        let silent = decoded_ahead(VoiceLoad { seconds: 1.0, cry: None, pcm: None, bytes: None }, 4.0);
+        assert!(silent.pcm.is_none() && silent.bytes.is_none());
+    }
+
+    /// The app once a line whose file is `wav` has started, said in no place (`two_d`) or
+    /// where its speaker stands.
+    fn app_saying(wav: Vec<u8>, two_d: bool) -> App {
+        use fnv_game::game::{LineLook, Speech};
+
+        const SPEAKER_BASE: u32 = 0x300;
+        const INFO: u32 = 0x0001_0002;
+        const TOPIC: FormId = FormId(0x400);
+        const QUEST: u32 = 0x401;
+        const VTYP: u32 = 0x402;
+
+        let temp = tempfile::tempdir().unwrap();
+        let voice_dir = temp.path().join("sound").join("voice").join("falloutnv.esm").join("maleadult01default");
+        std::fs::create_dir_all(&voice_dir).unwrap();
+        std::fs::write(voice_dir.join("testq_testt_00010002_1.wav"), wav).unwrap();
+        let vfs = Arc::new(fnv_vfs::Vfs::open(temp.path(), &[]).unwrap());
+        let mut ix = fnv_voice::VoiceIndex { plugins: vec!["FalloutNV.esm".into()], ..Default::default() };
+        ix.lines.insert(
+            INFO,
+            fnv_voice::Line {
+                quest: Some(QUEST),
+                topic: Some(TOPIC.0),
+                speaker: None,
+                responses: vec![fnv_voice::Response { number: 1, ..Default::default() }],
+            },
+        );
+        ix.edids.insert(QUEST, "TestQ".into());
+        ix.edids.insert(TOPIC.0, "TestT".into());
+        ix.voice_types.insert(VTYP, "MaleAdult01Default".into());
+        ix.speakers.insert(SPEAKER_BASE, VTYP);
+        let mut app = minimal_voice_app(Arc::new(VoiceBank::new(ix, vfs)));
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.speech.push(Speech {
+            speaker: FormId(0x200),
+            target: None,
+            topic: TOPIC,
+            info: FormId(INFO),
+            remaining: 1.0,
+            say_to: false,
+            greeting: false,
+            farewell: false,
+            conversation: None,
+            earlier_topics: Vec::new(),
+            hello: false,
+            look: LineLook::Both,
+            response: 0,
+            force_subtitles: false,
+            two_d,
+            end_ran: false,
+            remote: false,
+            leads_on: false,
+            through: None,
+            speaks_as: None,
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.world().resource::<VoiceState>().started == 0 {
+            assert!(Instant::now() < deadline, "timed out waiting for the voice file");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            app.update();
+        }
+        app
+    }
+
+    /// The frame that starts a line gets its samples, not a file to open.
+    #[test]
+    fn a_line_starts_with_its_samples_unpacked() {
+        // Where its speaker stands: panned.
+        let app = app_saying(wave_wav(2_205, 1), false);
+        let placed = app.world().resource::<Assets<Panned<PcmSound>>>();
+        assert_eq!(placed.iter().map(|(_, s)| s.inner.samples().len()).collect::<Vec<_>>(), [2_205]);
+        assert_eq!(app.world().resource::<Assets<Panned<AudioSource>>>().len(), 0, "no file is left to open");
+        // In no place, as the conversation's lines are: as recorded, a stereo file in stereo.
+        let app = app_saying(wave_wav(2_205, 2), true);
+        let flat = app.world().resource::<Assets<PcmSound>>();
+        assert_eq!(flat.iter().map(|(_, s)| (s.channels(), s.samples().len())).collect::<Vec<_>>(), [(2, 4_410)]);
+        assert_eq!(app.world().resource::<Assets<AudioSource>>().len(), 0, "no file is left to open");
+        assert_eq!(app.world().resource::<Assets<Panned<PcmSound>>>().len(), 0);
+    }
+
     #[test]
     fn cancelled_pending_voice_is_dropped_and_never_starts() {
         let temp = tempfile::tempdir().unwrap();
@@ -1674,7 +1908,7 @@ mod tests {
         let wav = test_wav(4410);
         // A pending task that has already completed, but whose line is no longer in `g.speech`.
         let task = IoTaskPool::get_or_init(TaskPool::default).spawn(async move {
-            VoiceLoad { seconds: 1.0, cry: None, bytes: Some(wav) }
+            VoiceLoad { seconds: 1.0, cry: None, pcm: None, bytes: Some(wav) }
         });
         // Give the trivial task a moment to complete so we prove cancellation drops ready results too.
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1724,7 +1958,7 @@ mod tests {
 
         let speaker = FormId(0x200);
         let task = IoTaskPool::get_or_init(TaskPool::default).spawn(async {
-            VoiceLoad { seconds: 1.0, cry: None, bytes: None }
+            VoiceLoad { seconds: 1.0, cry: None, pcm: None, bytes: None }
         });
         app.world_mut().resource_mut::<VoiceState>().pending.insert(
             speaker,
@@ -1783,7 +2017,7 @@ mod tests {
         let speaker = FormId(SPEAKER_REF);
         let stale_wav = test_wav(4410);
         let stale_task = IoTaskPool::get_or_init(TaskPool::default).spawn(async move {
-            VoiceLoad { seconds: 9.0, cry: None, bytes: Some(stale_wav) }
+            VoiceLoad { seconds: 9.0, cry: None, pcm: None, bytes: Some(stale_wav) }
         });
         std::thread::sleep(std::time::Duration::from_millis(5));
         app.world_mut().resource_mut::<VoiceState>().pending.insert(
