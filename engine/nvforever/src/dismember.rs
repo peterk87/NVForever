@@ -24,6 +24,7 @@
 //!   A severed part of a corpse with no ragdoll to fall away with ([`stays_put`]) is not
 //!   drawn on the body, where it stayed in its place (#10048): it falls as a body of its own.
 //! - **Ragdolls** ([`cut_ragdolls`]): a severed part's ragdoll bodies are cut from the rest.
+//!   An exploded part's stay, but nothing loose comes to rest on them.
 //! - **Severed without a ragdoll** ([`drop_part`]): the part's shapes, on copies of its
 //!   bones as they stand, are one of the gore's pieces: a box that falls and comes to rest.
 //! - **Gore** ([`throw_gore`], [`move_pieces`]): at an exploded part's gore bone, its
@@ -1081,6 +1082,12 @@ fn drop_part(
     );
 }
 
+/// The ragdoll bodies of the part at `location`.
+fn bodies_of_part(rig: &ActorRig, data: &BodyPartData, corpse: &Corpse, location: i32) -> Vec<usize> {
+    let nodes = part_nodes(rig, data, location);
+    corpse.body_bones().iter().enumerate().filter(|(_, b)| nodes.contains(b)).map(|(i, _)| i).collect()
+}
+
 /// The ragdoll bodies of each part the game's record has severed (not exploded) from the
 /// actor, by location: part by part, as one can lie within another (a forearm of its arm).
 pub(crate) fn severed_bodies(game: &fnv_game::Game, combat: &Combat, rig: &ActorRig, corpse: &Corpse, limb: Option<&LimbRig>) -> Vec<(i32, Vec<usize>)> {
@@ -1089,20 +1096,31 @@ pub(crate) fn severed_bodies(game: &fnv_game::Game, combat: &Combat, rig: &Actor
         return Vec::new();
     }
     let Some(data) = body_parts(combat, rig, limb) else { return Vec::new() };
-    let bodies = |location| {
-        let nodes = part_nodes(rig, data, location);
-        corpse.body_bones().iter().enumerate().filter(|(_, b)| nodes.contains(b)).map(|(i, _)| i).collect::<Vec<_>>()
-    };
-    gone.iter().filter(|g| !g.1).map(|&(l, _)| (l, bodies(l))).filter(|(_, b)| !b.is_empty()).collect()
+    gone.iter().filter(|g| !g.1).map(|&(l, _)| (l, bodies_of_part(rig, data, corpse, l))).filter(|(_, b)| !b.is_empty()).collect()
 }
 
-/// Cut each severed part's ragdoll bodies from the rest (idempotent; again after the
+/// Cut each severed part's ragdoll bodies from the rest, and let what is loose pass those of
+/// an exploded one, of which nothing is drawn (when another part goes, and again after the
 /// ragdoll is built anew).
 fn cut_ragdolls(script: Option<Res<ScriptState>>, combat: Res<Combat>, corpses: Query<(&ActorRig, &Corpse, Option<&LimbRig>)>, mut phys: ResMut<PhysState>, mut gore: ResMut<Gore>) {
     let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
     for (rig, corpse, limb) in &corpses {
         if !corpse.live {
             continue;
+        }
+        let gone = game.limbs_gone(FormId(rig.reference));
+        if gone.is_empty() {
+            continue;
+        }
+        let Some(data) = body_parts(&combat, rig, limb) else { continue };
+        let blown = gone.iter().filter(|g| g.1).count();
+        if !phys.world.ragdoll_parts_changed(rig.reference, [gone.len() - blown, blown]) {
+            continue;
+        }
+        for &(location, _) in gone.iter().filter(|g| g.1) {
+            // An exploded torso takes everything ([`partition_drawn`]).
+            let bodies: Vec<usize> = if location == 0 { (0..corpse.body_bones().len()).collect() } else { bodies_of_part(rig, data, corpse, location) };
+            phys.world.set_ragdoll_undrawn(rig.reference, &bodies);
         }
         for (location, bodies) in severed_bodies(game, &combat, rig, corpse, limb) {
             let n = phys.world.cut_ragdoll(rig.reference, &bodies);

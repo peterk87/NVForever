@@ -387,6 +387,74 @@ fn a_pile_set_to_pass_its_corpse_drops_straight_to_the_ground() {
     assert!(end[2] > ground_z + 1.0 || slid > 1.0, "the corpse meets the pile: {start:?} to {end:?}");
 }
 
+/// A plate that came to rest on a corpse drops to the ground once the corpse has blown apart
+/// and nothing of it is drawn. The corpse stays where it lies, moving and at rest.
+#[test]
+fn what_lies_on_a_corpse_blown_apart_falls_to_the_ground() {
+    let plate = || CollisionObject {
+        node: None,
+        node_block: 0,
+        node_transform: Iso::IDENTITY,
+        body_transform: Iso::IDENTITY,
+        motion: Motion::Dynamic,
+        layer: layers::WEAPON,
+        mass: 5.0,
+        friction: 0.5,
+        restitution: 0.1,
+        shape: Shape::Box { half_extents: [40.0, 40.0, 2.0] }.into(),
+        shell: 0.0,
+        material: None,
+        wind: false,
+    };
+    for held in [false, true] {
+        let mut w = ground();
+        let (rag, _, slept) = drop_figure(&mut w, 0x10, [100.0, 100.0, 6.0], 20.0);
+        assert!(slept);
+        if held {
+            assert!(w.set_ragdoll_at_rest(0x10));
+        }
+        let lay = nodes(&w, 0x10);
+        let [x, y, z] = lay[0].translation;
+        for (form_id, away) in [(1, 0.0), (2, 300.0)] {
+            w.add_ref(&RefPose { form_id, position: [x + away, y, z + 20.0], rotation: ID, scale: 1.0 }, &[plate()]);
+        }
+        let height = |w: &PhysWorld, id: u32| w.ref_bodies(id)[0].translation[2];
+        let asleep = (0..3000).any(|_| {
+            w.step();
+            [1, 2].iter().all(|&id| w.ref_bodies(id)[0].sleeping)
+        });
+        assert!(asleep, "both plates came to rest");
+        assert!(height(&w, 1) > height(&w, 2) + 2.0, "it lies on the corpse: {} over {}", height(&w, 1), height(&w, 2));
+        let all: Vec<usize> = (0..rag.bodies.len()).collect();
+        assert!(w.set_ragdoll_undrawn(0x10, &all) && !w.set_ragdoll_undrawn(0x10, &all));
+        (0..300).for_each(|_| w.step());
+        assert!((height(&w, 1) - height(&w, 2)).abs() < 0.5, "it lies on the ground: {} and {}", height(&w, 1), height(&w, 2));
+        let moved = nodes(&w, 0x10).iter().zip(&lay).map(|(n, l)| (n.translation[2] - l.translation[2]).abs()).fold(0.0, f32::max);
+        assert!(moved < 6.0, "the corpse still lies on the ground: {moved}");
+    }
+    assert!(!ground().set_ragdoll_undrawn(0x10, &[0]), "no ragdoll");
+}
+
+/// A corpse set aside and built again is still one that nothing comes to rest on, from the
+/// first step; and the caller is asked to tell it of the parts gone once more.
+#[test]
+fn a_corpse_built_again_is_still_blown_apart() {
+    let mut w = ground();
+    let (rag, _, _) = drop_figure(&mut w, 0x10, [100.0, 100.0, 6.0], 20.0);
+    let all: Vec<usize> = (0..rag.bodies.len()).collect();
+    assert!(w.ragdoll_parts_changed(0x10, [0, 1]) && !w.ragdoll_parts_changed(0x10, [0, 1]));
+    assert!(w.ragdoll_parts_changed(0x10, [1, 1]), "another part");
+    assert!(w.set_ragdoll_undrawn(0x10, &all));
+    let lay = nodes(&w, 0x10);
+    assert!(w.set_ragdoll_aside(0x10));
+    assert!(!w.ragdoll_parts_changed(0x10, [1, 1]), "no ragdoll");
+    w.keep_ragdoll_cuts(0x10, &[2]);
+    w.add_ragdoll(&RagdollStart { form_id: 0x10, scale: 1.0, ragdoll: &rag, nodes: &lay, velocity: [0.0; 3], parts: &[], asleep: false });
+    assert!(!w.set_ragdoll_undrawn(0x10, &all), "nothing new");
+    assert_eq!(w.ragdoll_cut(0x10), vec![2], "nor are the cuts lost");
+    assert!(w.ragdoll_parts_changed(0x10, [1, 1]));
+}
+
 #[test]
 fn removing_a_reference_forgets_its_pass() {
     let mut w = ground();
