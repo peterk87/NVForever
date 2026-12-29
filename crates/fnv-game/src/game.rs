@@ -11217,6 +11217,10 @@ impl<'a> Game<'a> {
     /// Scripted references now in `cells` and not deleted, disabled ones included, in
     /// FormID order: those placed there that stayed, and those moved or created there.
     pub(crate) fn scripted_refs_in(&self, cells: &BTreeSet<FormId>) -> Vec<FormId> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| !std::env::var("NVF_SCRIPT_REF_SORT").is_ok_and(|v| v.trim() == "0")) {
+            return self.sorted_script_refs(cells);
+        }
         let mut out: BTreeSet<FormId> = BTreeSet::new();
         for c in cells {
             if let Some(v) = self.data.scripted_by_cell.get(c) {
@@ -11227,6 +11231,23 @@ impl<'a> Game<'a> {
         out.into_iter()
             .filter(|&r| self.cell_of(r).is_some_and(|c| cells.contains(&c)) && self.world.peek(r).is_none_or(|s| !s.deleted()))
             .collect()
+    }
+
+    // A birth or removal in a fight can invalidate the active list every
+    // frame. Put the cell lists and moved references straight into the
+    // result and sort once. A moved reference can be on both lists.
+    fn sorted_script_refs(&self, cells: &BTreeSet<FormId>) -> Vec<FormId> {
+        let mut out = Vec::new();
+        for c in cells {
+            if let Some(v) = self.data.scripted_by_cell.get(c) {
+                out.extend_from_slice(v);
+            }
+        }
+        out.extend(self.moved_in(cells));
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|&r| self.cell_of(r).is_some_and(|c| cells.contains(&c)) && self.world.peek(r).is_none_or(|s| !s.deleted()));
+        out
     }
 
     /// Actors placed in `cell` that are scripted only through their template

@@ -89,6 +89,23 @@ fn active_refs_follow_every_change_to_their_inputs_in_form_id_order() {
 }
 
 #[test]
+fn sorted_references_merge_a_move_into_another_loaded_cell_only_once() {
+    let (mut data, mut forms, refs) = empty_game();
+    forms.sigs.insert(BASE, *b"MISC");
+    data.scripted_by_cell.insert(CELL_A, vec![A2, A1]);
+    data.scripted_by_cell.insert(CELL_B, vec![B1]);
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    for r in [A1, A2, B1, NEW] {
+        g.world.place_as(r, BASE, Some(CELL_B), [0.0; 3], [0.0; 3]).unwrap();
+    }
+    g.moved.insert(A1);
+    g.moved.insert(NEW);
+    g.world.set_deleted(A2, true).unwrap();
+    g.world.set_enabled(B1, false).unwrap();
+    assert_eq!(g.sorted_script_refs(&BTreeSet::from([CELL_A, CELL_B])), [A1, B1, NEW]);
+}
+
+#[test]
 fn active_refs_include_live_scripted_imposters_once_in_form_id_order() {
     use crate::data::Compiled;
     use fnv_script::{Program, ScriptKind, ScriptUnit, UnitOwner};
