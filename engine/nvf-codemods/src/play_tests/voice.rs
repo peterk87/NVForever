@@ -256,7 +256,18 @@ end
         .game
         .speech
         .push(speech);
-    app.update();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        app.update();
+        if app.world().resource::<VoiceState>().started >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for async voice load"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     let snap = app
         .world()
