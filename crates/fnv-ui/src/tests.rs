@@ -3141,3 +3141,21 @@ fn alpha_and_brightness_operators_without_a_copy_start_from_the_default() {
     assert_eq!(f("Box/alpha"), 40.0);
     assert_eq!((f("Placed/x"), f("Placed/_brightness")), (15.0, 0.0));
 }
+
+/// [design] A menu is found by its name in any case, and a root that is no menu is never the
+/// answer, though it bears the name asked for.
+#[test]
+fn a_menu_is_found_by_name_and_only_a_menu() {
+    let src = MemSource::default()
+        .with("one.xml", r#"<menu name="FirstMenu"><rect name="Box"/></menu>"#)
+        .with("two.xml", r#"<menu name="OtherMenu"><rect name="Box"/></menu>"#);
+    let mut ui = Ui::new();
+    let one = ui.load_menu(&src, "one.xml").unwrap();
+    let two = ui.load_menu(&src, "two.xml").unwrap();
+    assert_eq!(ui.menu("FIRSTMENU"), Some(one));
+    assert_eq!(ui.menu("othermenu"), Some(two));
+    assert_eq!(ui.menu("Box"), None, "a tile inside a menu");
+    assert_eq!(ui.menu("ThirdMenu"), None);
+    let screen = ui.tile(ui.screen()).name.clone();
+    assert!(!screen.is_empty() && ui.menu(&screen).is_none(), "{screen} is a root and no menu");
+}
