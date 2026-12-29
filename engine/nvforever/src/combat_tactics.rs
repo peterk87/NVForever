@@ -504,13 +504,16 @@ pub struct Room {
 pub fn room(phys: &mut PhysState, at: [f32; 3]) -> Room {
     let mut filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
     filter.exclude.extend(phys.npcs.values().map(|n| n.ch.key()));
+    filter.exclude.extend(phys.player.as_ref().map(|c| c.key()));
+    let world = phys.world.queries_no_hitvol();
     let mut nearest = ROOM_REACH;
     let mut way = [0.0f32; 2];
     for h in ROOM_HEIGHTS {
         for i in 0..ROOM_RAYS {
             let a = i as f32 * std::f32::consts::TAU / ROOM_RAYS as f32;
             let dir = [a.cos(), a.sin(), 0.0];
-            let Some(hit) = phys.ray([at[0], at[1], at[2] + h], dir, ROOM_REACH, filter.clone()) else { continue };
+            // A hair farther than the nearest found: what is behind that changes nothing.
+            let Some(hit) = world.ray([at[0], at[1], at[2] + h], dir, nearest * 1.0001, &filter) else { continue };
             if matches!(hit.owner, fnv_phys::Owner::Terrain { .. } | fnv_phys::Owner::Character { .. } | fnv_phys::Owner::Actor { .. }) {
                 continue;
             }
