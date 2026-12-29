@@ -332,6 +332,11 @@ uniform-buffer lookups without panicking.
 
 ## bevy_pbr 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
+Unseen decal pixels, marked `NVForever unseen decal pixels` in `src/render/pbr.wesl`: a
+forward decal that blends by alpha discards the pixels its fade or its texture leaves clear
+before they are lit. A forward decal is drawn with the depth test `Always`, so every pixel
+of its square was lit, those behind walls too.
+
 Unlit for good ([design], 2026-12-25): with the shader def `NVF_UNLIT`, which nvf-assets
 nif_material.rs (`UNLIT_DEF`) gives the main pass of a material that is never lit (dust,
 smoke, glows, beams, particles), `src/render/pbr_fragment.wesl` leaves out the block that

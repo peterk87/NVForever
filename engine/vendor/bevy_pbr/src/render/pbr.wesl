@@ -72,6 +72,16 @@ fn fragment(
         pbr_input.material.base_color
     );
 
+    // NVForever unseen decal pixels: a decal is drawn over whatever the screen shows inside
+    // its square, seen or not, and its blend leaves the picture alone where the surface is
+    // out of its reach or its texture is clear. Those pixels are not lit. After the textures
+    // are read, so their neighbours still have their slopes.
+@if(FORWARD_DECAL)
+    if (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS) == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND
+        && min(forward_decal_info.alpha, pbr_input.material.base_color.a) <= 0.0 {
+        discard;
+    }
+
     // clustered decals
     apply_decals(&pbr_input);
 
