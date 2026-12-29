@@ -266,6 +266,10 @@ cancellation and a cold New Game gift at 16:9 and 4:3 after this review revision
 
 ## 2. What is on hold
 
+[design] While a screen settles, scripts refresh the transient reference index.
+The first combat frame still applies burning damage and consumes requests.
+`NVF_LOAD_EXTRA_INDEX=0` leaves the index to its usual readers.
+
 - Everything that runs only in `PlayState::Playing`: the player's input, movement and
   physics steps, activation, combat, the game clock, opening menus and the pause menu.
 - Scripts: `run_scripts` returns while a loading screen is up, as it does under the
