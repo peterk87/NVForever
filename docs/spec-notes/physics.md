@@ -4078,7 +4078,7 @@ deck.rs`]:
   the collision and stand on nothing under a deck is drawn on the deck's drawn surface (a
   negative drawn sink); its feet, and with them the reference's position and every query, are
   not changed. Feet resting on the collision, feet under a deck more than 40 units over them
-  (a bridge) and feet with footing keep the rules before.
+  (a bridge) and feet with footing are drawn on the ground under them (floating-actors.md §9).
 - **A ragdoll about to start** whose pose is not under the terrain (that lift comes first) and
   whose lowest body has a deck over it, seen from over the pose's highest body (a pose wholly
   under a table top sees none), and stands on nothing, is lifted whole until each body with a

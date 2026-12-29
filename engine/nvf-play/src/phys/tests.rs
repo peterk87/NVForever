@@ -1727,28 +1727,31 @@ fn an_actor_standing_on_the_landscape_follows(make: fn(&Job) -> Prepared) {
     assert!((smooth - stored).abs() > 5.0);
     assert_eq!(p.terrain_z(x, y), Some(smooth), "the collision is the smoothed surface");
     // On the stored ground (an authored height): drawn on the smoothed ground.
-    let drawn = p.standing_drawn_feet(1, [x, y, stored], true);
+    let drawn = p.standing_drawn_feet(1, [x, y, stored], Stands::Free);
     assert!((drawn[2] - smooth).abs() < 1e-3, "{drawn:?}, ground {smooth}");
     assert!((p.drawn_sink_of(1) - (stored - smooth)).abs() < 1e-3);
-    // A navmesh height 6 units over the stored ground: 6 over the smoothed.
-    let drawn = p.standing_drawn_feet(1, [x, y, stored + 6.0], true);
+    // A navmesh or placed height 6 units over the stored ground: on the smoothed ground too
+    // (floating-actors.md §9); 6 over it when it cannot walk.
+    let drawn = p.standing_drawn_feet(1, [x, y, stored + 6.0], Stands::Free);
+    assert!((drawn[2] - smooth).abs() < 1e-3, "{drawn:?}, ground {smooth}");
+    let drawn = p.standing_drawn_feet(1, [x, y, stored + 6.0], Stands::Rooted);
     assert!((drawn[2] - (smooth + 6.0)).abs() < 1e-3, "{drawn:?}");
     // A navmesh height 27 units under the stored ground (a coarse triangle across a
     // slope, #8354): on the smoothed ground, not in it.
-    let drawn = p.standing_drawn_feet(1, [x, y, stored - 27.0], true);
+    let drawn = p.standing_drawn_feet(1, [x, y, stored - 27.0], Stands::Free);
     assert!((drawn[2] - smooth).abs() < 1e-3, "{drawn:?}, ground {smooth}");
     // At furniture: where its feet are.
-    assert_eq!(p.standing_drawn_feet(1, [x, y, stored], false), [x, y, stored]);
+    assert_eq!(p.standing_drawn_feet(1, [x, y, stored], Stands::Seated), [x, y, stored]);
     // Far above the ground (on something the collision does not know): where its feet are.
-    assert_eq!(p.standing_drawn_feet(2, [x, y, stored + 200.0], true), [x, y, stored + 200.0]);
+    assert_eq!(p.standing_drawn_feet(2, [x, y, stored + 200.0], Stands::Free), [x, y, stored + 200.0]);
     // Resting on the collision as a character would: on the drawn ground, as before.
-    let rest = p.standing_drawn_feet(3, [x, y, smooth + fnv_phys::TERRAIN_SHELL], true);
+    let rest = p.standing_drawn_feet(3, [x, y, smooth + fnv_phys::TERRAIN_SHELL], Stands::Free);
     assert!((rest[2] - smooth).abs() < 0.1, "{rest:?}");
     // On the static box standing on the ground: where its feet are.
     let (bx, by) = spots[1];
     let top = box_top(&s, bx, by);
     // (On the box's top as the ray finds it: within a float's rounding of `top`.)
-    let on_box = p.standing_drawn_feet(4, [bx, by, top], true);
+    let on_box = p.standing_drawn_feet(4, [bx, by, top], Stands::Free);
     assert!(on_box[..2] == [bx, by] && (on_box[2] - top).abs() < 1e-3, "{on_box:?}, box top {top}");
     assert_eq!(p.landscape_lift([bx, by, top]), None);
     // At a LAND vertex the fit moved: the collision and the lift are the moved height's.
@@ -1759,7 +1762,7 @@ fn an_actor_standing_on_the_landscape_follows(make: fn(&Job) -> Prepared) {
         let knot = s.heights()[s.land_vertex(r, c)];
         assert_eq!(p.terrain_z(kx, ky), Some(knot));
         assert!((s.lift_at(kx, ky).unwrap() - (knot - s.land_height(r, c))).abs() < 1e-3);
-        let drawn = p.standing_drawn_feet(6, [kx, ky, s.land_height(r, c)], true);
+        let drawn = p.standing_drawn_feet(6, [kx, ky, s.land_height(r, c)], Stands::Free);
         assert!((drawn[2] - knot).abs() < 1e-3, "{drawn:?}, moved knot {knot}");
     }
     // Indoors nothing follows the landscape.
@@ -1787,17 +1790,17 @@ fn a_standing_actor_is_looked_at_again_when_its_collision_loads_on(make: fn(&Job
     let (x, y) = lifted_spots(&s)[0];
     let (stored, smooth) = (s.stored_height_at(x, y).unwrap(), s.height_at(x, y).unwrap());
     let feet = [CELL_SIZE + x, y, stored];
-    assert_eq!(p.standing_drawn_feet(5, feet, true), feet, "no collision there yet: where its feet are");
+    assert_eq!(p.standing_drawn_feet(5, feet, Stands::Free), feet, "no collision there yet: where its feet are");
     p.loader.run_manual(false);
     for _ in 0..8 {
         p.stream(&ctx, centre(0, 0), CELLS_PER_FRAME);
     }
     assert!(p.cells.contains_key(&PhysCell::Exterior(1, 0)));
-    let drawn = p.standing_drawn_feet(5, feet, true);
+    let drawn = p.standing_drawn_feet(5, feet, Stands::Free);
     assert!((drawn[2] - smooth).abs() < 1e-3, "the same feet, now on the smoothed ground: {drawn:?}, ground {smooth}");
     // And back when the collision goes again.
     p.unload(PhysCell::Exterior(1, 0));
-    assert_eq!(p.standing_drawn_feet(5, feet, true), feet);
+    assert_eq!(p.standing_drawn_feet(5, feet, Stands::Free), feet);
 }
 
 /// A character that walks and stops on a sloping, smoothed landscape and is then taken
@@ -1831,11 +1834,11 @@ fn feet_a_character_left_are_drawn_as_the_character_was_on(make: fn(&Job) -> Pre
     assert!(b.ch.grounded, "it came to rest on the landscape: {feet:?}");
     assert!((feet[0] - x).hypot(feet[1] - y) > 1.0, "it walked: {feet:?} from ({x}, {y})");
     p.remove_npc(7);
-    let drawn = p.standing_drawn_feet(7, feet, true);
+    let drawn = p.standing_drawn_feet(7, feet, Stands::Free);
     assert_eq!(drawn, [feet[0], feet[1], feet[2] - sink], "drawn where its character was drawn");
     // Feet moved since (a walk on the navmesh): no longer the character's.
     let moved = [feet[0] + 50.0, feet[1], feet[2]];
-    let _ = p.standing_drawn_feet(7, moved, true);
+    let _ = p.standing_drawn_feet(7, moved, Stands::Free);
     assert!(!p.left.contains_key(&7));
 }
 
@@ -2267,8 +2270,8 @@ fn under_a_deck() -> PhysState {
 }
 
 /// An actor standing without a character at the navmesh's height under a road deck is
-/// drawn on the deck (#6651); at furniture, under a table, under a high bridge or off the
-/// deck it stays where its feet are.
+/// drawn on the deck (#6651); under a table, under a high bridge or off the deck on the
+/// ground under it (floating-actors.md §9), and at furniture where its feet are.
 #[test]
 fn an_actor_standing_at_the_navmesh_under_a_road_deck_is_drawn_on_it() {
     use super::deck::{DECK_FOOT_GAP, DECK_REACH};
@@ -2276,26 +2279,86 @@ fn an_actor_standing_at_the_navmesh_under_a_road_deck_is_drawn_on_it() {
     for (id, (x, y)) in [(1, (1500.0, 1500.0)), (2, (2500.0, 2500.0))] {
         // Both triangles: the one facing up and the one facing down.
         let feet = [x, y, GNG_NAVMESH];
-        let drawn = p.standing_drawn_feet(id, feet, true);
+        let drawn = p.standing_drawn_feet(id, feet, Stands::Free);
         assert!((drawn[2] - GNG_DECK).abs() < 0.01, "drawn on the deck: {drawn:?}");
         assert!((p.drawn_sink_of(id) - (GNG_NAVMESH - GNG_DECK)).abs() < 0.01, "raised: a negative sink");
         // At furniture: where its feet are.
-        assert_eq!(p.standing_drawn_feet(10 + id, feet, false), feet);
+        assert_eq!(p.standing_drawn_feet(10 + id, feet, Stands::Seated), feet);
     }
-    // Off the deck: where its feet are.
+    let on_ground = |drawn: [f32; 3], feet: [f32; 3]| assert!(drawn[..2] == feet[..2] && (drawn[2] - GNG_TERRAIN).abs() < 0.01, "{drawn:?}, ground {GNG_TERRAIN}");
+    // Off the deck: on the terrain; one that cannot walk, where its feet are.
     let off = [500.0, 500.0, GNG_NAVMESH];
-    assert_eq!(p.standing_drawn_feet(3, off, true), off);
+    on_ground(p.standing_drawn_feet(3, off, Stands::Free), off);
+    assert_eq!(p.standing_drawn_feet(3, off, Stands::Rooted), off);
     // Feet more than the reach under the deck: under a bridge, not in it.
     let deep = [1500.0, 1500.0, GNG_DECK - DECK_REACH - 1.0];
     assert!(deep[2] - GNG_TERRAIN > DECK_FOOT_GAP);
-    assert_eq!(p.standing_drawn_feet(4, deep, true), deep);
+    on_ground(p.standing_drawn_feet(4, deep, Stands::Free), deep);
     // A table: its top 30 over the terrain, feet 2 over the terrain under it (on the floor).
     box_at(&mut p, 0x0900_0021, [3500.0, 3500.0, GNG_TERRAIN + 25.0], LEVEL, object(5.0, Motion::Static));
     let under_table = [3500.0, 3500.0, GNG_TERRAIN + 2.0];
-    assert_eq!(p.standing_drawn_feet(5, under_table, true), under_table);
+    on_ground(p.standing_drawn_feet(5, under_table, Stands::Free), under_table);
     // On the deck already: drawn on it, as a character's resting feet are.
     let on = [1500.0, 1500.0, GNG_DECK];
-    assert_eq!(p.standing_drawn_feet(6, on, true), on);
+    assert_eq!(p.standing_drawn_feet(6, on, Stands::Free), on);
+}
+
+/// An actor that has not walked is drawn on the ground under the height the data places it
+/// at, where its character is put when it walks (floating-actors.md §9).
+#[test]
+fn an_actor_placed_over_the_ground_is_drawn_on_it() {
+    let mut p = PhysState { fake: Some(level_cell), loader: loader::Loader::manual(), ..Default::default() };
+    let (d, sim) = (play_data(), sim());
+    p.load(&LoadCtx { d: &d, sim: &sim, data: None }, PhysCell::Exterior(0, 0));
+    let (x, y) = (2000.0, 2000.0);
+    for (id, over) in [(1, 7.25), (2, 27.7), (3, 90.0)] {
+        let feet = [x, y, GNG_TERRAIN + over];
+        let drawn = p.standing_drawn_feet(id, feet, Stands::Free);
+        assert!((drawn[2] - GNG_TERRAIN).abs() < 0.01, "placed {over} over the ground: {drawn:?}");
+        // A ragdoll of it starts there, out of the ground's shell, not back up in the air.
+        assert!((p.ragdoll_raise_of(id) - fnv_phys::TERRAIN_SHELL).abs() < 0.01, "{}", p.ragdoll_raise_of(id));
+        // It sets off from where it stands.
+        assert!(p.add_npc(id, feet));
+        assert!((p.npc_drawn_feet(id).unwrap()[2] - drawn[2]).abs() < 0.01, "{:?} as it sets off, {drawn:?} before", p.npc_drawn_feet(id));
+        p.remove_npc(id);
+        p.left.clear();
+        // A turret or a perched bird stays up, and what the furniture has.
+        assert_eq!(p.standing_drawn_feet(id, feet, Stands::Rooted), feet);
+        assert_eq!(p.standing_drawn_feet(id, feet, Stands::Seated), feet);
+    }
+    // Further up than a character is put down from: what it stands on is not in the world.
+    let high = [x, y, GNG_TERRAIN + NPC_SNAP_DOWN + 1.0];
+    assert_eq!(p.standing_drawn_feet(4, high, Stands::Free), high);
+    // Placed a little into a floor that lies on the ground: on the floor.
+    box_at(&mut p, 0x0900_0023, [x, y, GNG_TERRAIN + 5.0], LEVEL, object(5.0, Motion::Static));
+    let top = p.ground_drawn([x, y, GNG_TERRAIN + 50.0], 60.0, None).unwrap().0;
+    let drawn = p.standing_drawn_feet(5, [x, y, top - 2.7], Stands::Free);
+    assert!((drawn[2] - top).abs() < 0.01, "{drawn:?}, floor {top}");
+    // At rest on the ground under a thin floor just over it (the Strip's Securitron
+    // 0x0013BB26): on the floor.
+    let sheet = Shape::TriMesh { vertices: vec![[-100.0, -100.0, 0.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]], triangles: vec![[0, 1, 2], [0, 2, 3]], materials: Vec::new() };
+    let over = GNG_TERRAIN + fnv_phys::TERRAIN_SHELL + 4.25;
+    box_at(&mut p, 0x0900_0024, [3000.0, 3000.0, over], LEVEL, CollisionObject { shape: sheet.into(), ..object(0.0, Motion::Static) });
+    let rests = [3000.0, 3000.0, GNG_TERRAIN + fnv_phys::TERRAIN_SHELL];
+    let drawn = p.standing_drawn_feet(6, rests, Stands::Free);
+    assert!((drawn[2] - over).abs() < 0.01, "{drawn:?}, floor {over}");
+    let drawn = p.standing_drawn_feet(6, rests, Stands::Seated);
+    assert!((drawn[2] - GNG_TERRAIN).abs() < 0.01, "seated, as it rests: {drawn:?}");
+}
+
+/// What the data places in deep water swims there: it is not drawn on the bed.
+#[test]
+fn an_actor_placed_in_deep_water_is_not_drawn_on_the_bed() {
+    let mut p = PhysState { fake: Some(level_cell), loader: loader::Loader::manual(), ..Default::default() };
+    let (d, sim) = (play_data(), sim());
+    p.load(&LoadCtx { d: &d, sim: &sim, data: None }, PhysCell::Exterior(0, 0));
+    let feet = [2000.0, 2000.0, GNG_TERRAIN + 60.0];
+    p.world.set_water(fnv_phys::WaterArea::Exterior(0, 0), Some(GNG_TERRAIN + 160.0));
+    assert_eq!(p.standing_drawn_feet(1, feet, Stands::Free), feet);
+    // Waded through: on the ground.
+    p.world.set_water(fnv_phys::WaterArea::Exterior(0, 0), Some(GNG_TERRAIN + 70.0));
+    let drawn = p.standing_drawn_feet(2, feet, Stands::Free);
+    assert!((drawn[2] - GNG_TERRAIN).abs() < 0.01, "{drawn:?}");
 }
 
 /// Feet inside a closed slab (a box whose top is the deck) stand on its top (#6651).
@@ -2306,7 +2369,7 @@ fn an_actor_standing_inside_a_closed_slab_is_drawn_on_its_top() {
     let slab = CollisionObject { shape: Shape::Box { half_extents: [200.0, 200.0, 15.0] }.into(), ..object(0.0, Motion::Static) };
     box_at(&mut p, 0x0900_0022, [2000.0, 2000.0, t + 40.0], LEVEL, slab);
     let feet = [2000.0, 2000.0, t + 30.0];
-    let drawn = p.standing_drawn_feet(1, feet, true);
+    let drawn = p.standing_drawn_feet(1, feet, Stands::Free);
     assert!((drawn[2] - (t + 55.0)).abs() < 0.01, "{drawn:?} against the top {}", t + 55.0);
 }
 
@@ -2352,9 +2415,9 @@ fn standing_drawn_yields_only_actors_drawn_this_frame() {
     let here = [100.0, 200.0, 30.0];
     let away = [400.0, 500.0, 60.0];
     p.begin_standing_drawn();
-    let drawn = p.standing_drawn_feet(1, here, true);
+    let drawn = p.standing_drawn_feet(1, here, Stands::Free);
     p.mark_standing_drawn(1);
-    let _ = p.standing_drawn_feet(2, away, true);
+    let _ = p.standing_drawn_feet(2, away, Stands::Free);
     let shown: Vec<_> = p.standing_drawn().collect();
     assert_eq!(shown, vec![(1, drawn)]);
     // Next frame: an actor not marked again drops out of `standing_drawn`.

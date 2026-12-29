@@ -821,7 +821,7 @@ fn start(
         // A body is drawn its rest gap below its character's feet (`drawn_sink`), in the
         // ground's contact shell: its ragdoll starts at the character's height, clear of
         // that shell, or it never settles.
-        let lift = if stored.is_some() { 0.0 } else { phys.drawn_sink_of(rig.reference) };
+        let lift = if stored.is_some() { 0.0 } else { phys.ragdoll_raise_of(rig.reference) };
         let nodes = nodes.map(|n| n.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect::<Vec<_>>());
         let Some(mut nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
         // The joints dismemberment cut: those this physics world knows of, and for a pose
