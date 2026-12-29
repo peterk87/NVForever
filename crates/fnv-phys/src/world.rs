@@ -2375,7 +2375,8 @@ pub struct Exclusions(Storage);
 #[derive(Debug, Clone)]
 enum Storage {
     Short { keys: [Key; 3], len: u8 },
-    Many(Vec<Key>),
+    // Keys in submission order and the length of a known sorted prefix.
+    Many(Vec<Key>, usize),
 }
 
 impl Default for Exclusions {
@@ -2390,8 +2391,19 @@ impl Exclusions {
         Self(if inline {
             Storage::Short { keys: [Key::Ref(0); 3], len: 0 }
         } else {
-            Storage::Many(Vec::new())
+            Storage::Many(Vec::new(), 0)
         })
+    }
+
+    fn excludes(&self, key: Key) -> bool {
+        if let Storage::Many(keys, n) = &self.0 {
+            if *n != 0 {
+                let (prefix, tail) = keys.split_at(*n);
+                return tail.contains(&key)
+                    || (prefix[0] <= key && key <= prefix[prefix.len() - 1] && prefix.binary_search(&key).is_ok());
+            }
+        }
+        self.contains(&key)
     }
 
     pub fn push(&mut self, key: Key) {
@@ -2400,8 +2412,8 @@ impl Exclusions {
                 keys[usize::from(*len)] = key;
                 *len += 1;
             }
-            Storage::Short { keys, .. } => self.0 = Storage::Many(vec![keys[0], keys[1], keys[2], key]),
-            Storage::Many(v) => v.push(key),
+            Storage::Short { keys, .. } => self.0 = Storage::Many(vec![keys[0], keys[1], keys[2], key], 0),
+            Storage::Many(v, _) => v.push(key),
         }
     }
 }
@@ -2412,7 +2424,7 @@ impl std::ops::Deref for Exclusions {
     fn deref(&self) -> &[Key] {
         match &self.0 {
             Storage::Short { keys, len } => &keys[..usize::from(*len)],
-            Storage::Many(v) => v,
+            Storage::Many(v, _) => v,
         }
     }
 }
@@ -2423,6 +2435,31 @@ impl PartialEq for Exclusions {
     }
 }
 
+/// Ground rays pass every walker in reference order and may add one
+/// more key (often the player). Verify that order once for the batch.
+/// Later additions stay in the linearly searched tail.
+fn ordered_prefix(keys: &[Key]) -> usize {
+    let n = keys.len().saturating_sub(1);
+    if keys[..n].is_sorted() { n } else { 0 }
+}
+
+#[test]
+fn walker_exclusions_keep_the_last_key_and_later_additions() {
+    let mut keys: Vec<_> = (20..120).map(Key::Character).collect();
+    keys.push(Key::Character(1));
+    let n = ordered_prefix(&keys);
+    assert_eq!(n, 100);
+    let mut list = Exclusions(Storage::Many(keys, n));
+    list.push(Key::Actor(50));
+    list.extend([Key::Ref(4), Key::Character(20)]);
+    for id in 0..125 {
+        for key in [Key::Character(id), Key::Actor(id), Key::Ref(id), Key::Terrain(0, 0)] {
+            assert_eq!(list.excludes(key), list.contains(&key));
+        }
+    }
+    assert_eq!(ordered_prefix(&list), 0);
+}
+
 impl Extend<Key> for Exclusions {
     fn extend<T: IntoIterator<Item = Key>>(&mut self, keys: T) {
         let keys = keys.into_iter();
@@ -2430,10 +2467,17 @@ impl Extend<Key> for Exclusions {
         if matches!(self.0, Storage::Short { .. }) && at_least > 3 - self.len() {
             let mut v = Vec::with_capacity(self.len() + at_least);
             v.extend_from_slice(self);
-            self.0 = Storage::Many(v);
+            self.0 = Storage::Many(v, 0);
         }
-        if let Storage::Many(v) = &mut self.0 {
+        if let Storage::Many(v, ordered) = &mut self.0 {
+            let first = v.is_empty();
             v.extend(keys);
+            if first && v.len() >= 16 {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *ON.get_or_init(|| std::env::var_os("NVF_WALK_FILTER").is_none_or(|v| v != "0")) {
+                    *ordered = ordered_prefix(v);
+                }
+            }
         } else {
             for key in keys {
                 self.push(key);
@@ -2519,7 +2563,7 @@ impl Filter {
                 return false;
             }
         }
-        !self.exclude.contains(&owner.key())
+        !self.exclude.excludes(owner.key())
     }
 }
 

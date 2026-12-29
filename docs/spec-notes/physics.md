@@ -970,6 +970,10 @@ decides what the next query refresh costs.
   refresh. A filter that keeps actor volumes asks the full `queries()`, as before: the
   may-hit test `queries_for_ray` also applies is a sweep of every actor's bounds per ray,
   and sending all rays through it measured slower in `battle-25`.
+  [design] Ground rays pass a list of walking characters in reference order,
+  sometimes followed by the player. A long exclusion list checks this order
+  once and searches the ordered part by bisection. Later additions still
+  count. `NVF_WALK_FILTER=0` restores the linear search.
   `PhysState::add_npc` reads the drawn ground with the same vertical ray as before, but
   before `add_character`: adding marks `DirtyBy::Bodies`, so the ray used to rebuild the
   whole broad and narrow phase inside the add for a ground that leaves characters out.
