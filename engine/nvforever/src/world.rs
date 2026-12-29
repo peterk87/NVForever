@@ -763,10 +763,15 @@ fn stream_cells(
         let done = pool_progress(models);
         let pool_wait = on_pool.map(|start| streamer.ahead.screen(start).pool_wait(frame_start, done, stream_pool_wait()));
         let forced = !ready
-            && if budgeted && !black && (staged || steps(&c) > 0) {
-                seen_wait_over(now - since, streamer.ahead.pool.idle(frame_start, done))
+            && if budgeted {
+                let idle = streamer.ahead.pool.idle(frame_start, done);
+                if !black && (staged || steps(&c) > 0) {
+                    seen_wait_over(now - since, idle)
+                } else {
+                    entered_wait_over(wait_for_pool(), now - since, idle)
+                }
             } else {
-                wait_over(budgeted, now - since, pool_wait)
+                wait_over(false, now - since, pool_wait)
             };
         if !ready && !forced {
             // Nearer cells first: a farther one does not jump the queue.
@@ -874,7 +879,8 @@ pub fn stream_staged(
 }
 
 /// [design, #5771] [`stream_staged`] for interior `id`: its references' models read ahead
-/// first ([`read_ahead_interior`], or waited for, [`seen_wait_over`]), then its one cell
+/// first ([`read_ahead_interior`], or waited for, [`seen_wait_over`], and [`entered_wait_over`]
+/// in the crossing's black), then its one cell
 /// begun hidden under [`INTERIOR_KEY`] and its references spawned until `deadline` each
 /// frame; shown and settled once all are in. Never [`load_cell`], whose whole cell in one
 /// frame would be a hitch in play. `now`: real seconds ([`stream_staged`]); `black`: the
@@ -905,7 +911,8 @@ fn stream_staged_interior(
             let ready = read_ahead_interior(world, &mut s.ahead, id, &s.hide, models);
             let since = *s.ahead.waiting.entry(INTERIOR_KEY).or_insert(now);
             let done = pool_progress(models);
-            let forced = !ready && if black { wait_over(true, now - since, None) } else { seen_wait_over(now - since, s.ahead.pool.idle(t0, done)) };
+            let idle = s.ahead.pool.idle(t0, done);
+            let forced = !ready && if black { entered_wait_over(wait_for_pool(), now - since, idle) } else { seen_wait_over(now - since, idle) };
             if !ready && !forced {
                 return;
             }
@@ -950,8 +957,8 @@ pub(crate) fn spawn_until(refs: &[u32], next: &mut usize, deadline: Option<std::
 const SPAWN_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
 
 /// Seconds a cell waits for its read-ahead before it is drawn anyway, preparing what is
-/// missing on the main thread [engineering choice]. Behind a loading screen: seconds the
-/// read pool may go without finishing any work ([`PoolWait::over`]).
+/// missing on the main thread [engineering choice]: seconds the read pool may go without
+/// finishing any work ([`PoolWait::over`], [`seen_wait_over`], [`entered_wait_over`]).
 const MAX_WAIT_SECS: f64 = 1.5;
 
 /// [design] Per-frame main-thread slice for covered exterior cell spawns while a loading
@@ -991,7 +998,8 @@ impl PoolWait {
 }
 
 /// Whether a cell whose models are not all prepared is drawn now, the rest prepared on the
-/// main thread: in play once it has waited [`MAX_WAIT_SECS`] (`waited`, game seconds);
+/// main thread: in play once it has waited [`MAX_WAIT_SECS`] (`waited`, game seconds), with
+/// the pool standing still for as long ([`seen_wait_over`], [`entered_wait_over`]);
 /// before the start square is in or behind a screen at once, except under the start's
 /// screen ([`start_pool_prep`]) or a travel's ([`travel_pool_cells`]) (`pool_wait`),
 /// where the cells wait for the read pool until [`PoolWait::over`]. The screen stays up
@@ -1018,6 +1026,49 @@ fn seen_wait_over(waited: f64, idle: f64) -> bool {
 /// The longest a cell waits by [`seen_wait_over`], seconds [design: at a run, less than the
 /// way to a cell just come into the loaded square].
 const SEEN_WAIT_SECS: f64 = 10.0;
+
+/// [`seen_wait_over`] for the cells the player is about to see from close by: their own cell in
+/// play, and the place behind a door while a crossing's black waits for it. They wait too while
+/// the pool finishes work (`idle`: seconds since it last did), whose first work they are
+/// (`ReadClass::Now`), but at most [`ENTERED_WAIT_SECS`]. What the player stands on does not
+/// wait with them: the ground's and the objects' collision comes in on its own (nvf-play
+/// `phys`), and the distant land is drawn in the cell's place meanwhile. `by_progress`
+/// ([`wait_for_pool`]) off: [`MAX_WAIT_SECS`] whatever the pool does, as before.
+fn entered_wait_over(by_progress: bool, waited: f64, idle: f64) -> bool {
+    if by_progress {
+        waited >= MAX_WAIT_SECS && idle >= MAX_WAIT_SECS || waited >= ENTERED_WAIT_SECS
+    } else {
+        wait_over(true, waited, None)
+    }
+}
+
+/// The longest a cell waits by [`entered_wait_over`], seconds [design: half of
+/// [`SEEN_WAIT_SECS`], as the player stands in the cell or before the black that waits for it].
+const ENTERED_WAIT_SECS: f64 = 5.0;
+
+/// Whether the player's own cell, a door's place in the black and an interior behind its
+/// loading screen wait for the read pool while it finishes work ([`entered_wait_over`],
+/// [`InteriorAhead::wait`]), and the pool gets more hands in such a black ([`black_waits`])
+/// [design]. Test aid `NVF_WAIT_FOR_POOL=0`: as before, what is missing after
+/// [`MAX_WAIT_SECS`] in all is prepared on the main thread, however busy the pool (to compare).
+fn wait_for_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NVF_WAIT_FOR_POOL").ok().as_deref().map(str::trim) != Some("0");
+        if !on {
+            info!("test aid NVF_WAIT_FOR_POOL=0: the player's own cell, a door's place in the black and an interior behind its screen wait for the read pool {MAX_WAIT_SECS} s at most, then their models are prepared on the main thread");
+        }
+        on
+    })
+}
+
+/// Whether a crossing's full black (`full`) waits for cells: before the swap those of the
+/// place `behind` the door, after it those of the place `here`, each given as still missing or
+/// not. Nothing moves in the black that more readers could make stutter, so the read pool gets
+/// the hands it has under a loading screen (`read_pool::under_cover`, [`loading_gate`]).
+fn black_waits(full: bool, crossing: Option<&nvf_play::seamless::Crossing>, here: bool, behind: bool) -> bool {
+    full && crossing.is_some_and(|c| if c.swapped.is_some() { here } else { behind })
+}
 
 /// Work the read pool has finished for the world so far: models prepared
 /// (`ModelCache::pool_completions`) and cell listings and texture warms
@@ -1298,6 +1349,16 @@ struct InteriorAhead {
     listing: Option<Task<Vec<ReadyKey>>>,
     pending: Vec<ReadyKey>,
     reserved: Vec<std::sync::Arc<PreparedModel>>,
+    pool: PoolWatch,
+}
+
+impl InteriorAhead {
+    /// How long the interior has waited for the read pool by `now` (`done`: [`pool_progress`]
+    /// now): over once the pool stalls, as for the cells behind a loading screen, or with
+    /// `by_progress` off after [`MAX_WAIT_SECS`] in all.
+    fn wait(&mut self, now: std::time::Instant, done: u64, by_progress: bool) -> PoolWait {
+        PoolWait { total: now.saturating_duration_since(self.started).as_secs_f64(), idle: self.pool.idle(now, done), by_progress }
+    }
 }
 
 /// How the start's cells came in ([`start_pool_prep`]), for the line logged when they are
@@ -1433,14 +1494,17 @@ fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[Str
         InteriorAhead {
             started: std::time::Instant::now(),
             listing: Some(nvf_assets::read_pool::spawn_at(ReadPriority::NOW, async move {
-                ahead_keys(cell_plan(lo, schema, index, &refs, &hide, None, loaded_models).0)
+                let keys = ahead_keys(cell_plan(lo, schema, index, &refs, &hide, None, loaded_models).0);
+                POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                keys
             }).0),
             pending: Vec::new(),
             reserved: Vec::new(),
+            pool: PoolWatch::default(),
         }
     });
-    // Use the exterior's existing fallback if the read pool cannot prepare a model in time.
-    if ahead.started.elapsed().as_secs_f64() >= MAX_WAIT_SECS {
+    // Use the exterior's existing fallback if the read pool stands still, not while it works.
+    if ahead.wait(std::time::Instant::now(), pool_progress(models), stream_pool_wait() && wait_for_pool()).over() {
         return true;
     }
     if let Some(task) = &mut ahead.listing {
@@ -2258,7 +2322,21 @@ pub fn loading_gate(
     drain: Option<ResMut<AndroidLoadDrain>>,
     fallback_drain: Local<AndroidLoadDrain>,
     last_busy: Local<Option<u32>>,
+    doors: Option<Res<nvf_play::seamless::Staged>>,
+    behind: Option<Res<StagedStreamer>>,
 ) {
+    let crossing = doors.as_deref().and_then(|d| d.crossing.as_ref());
+    let black = wait_for_pool()
+        && black_waits(
+            crossing.is_some_and(|c| c.black()),
+            crossing,
+            !streamer.settled,
+            behind.is_some_and(|b| !b.0.settled),
+        );
+    // Unit tests share one global pool and run several independent screens.
+    if !cfg!(test) {
+        nvf_assets::read_pool::under_cover(((loading.starting() || loading.travelling()) && !loading.settling()) || black);
+    }
     loading_gate_with(
         streamer,
         loading,
@@ -2291,9 +2369,6 @@ fn loading_gate_with(
     is_android: bool,
 ) {
     let screen_up = loading.starting() || loading.travelling();
-    // Unit tests share one global pool and run several independent screens.
-    #[cfg(not(test))]
-    nvf_assets::read_pool::under_cover(screen_up && !loading.settling());
     // macOS: the render thread spreads pipeline creates over a loading screen's frames
     // (vendored bevy_render `nvf_set_loading_screen`), so the screen keeps drawing.
     if cfg!(target_os = "macos") {
@@ -4413,6 +4488,64 @@ pub(crate) mod tests {
         assert_eq!(pool.idle(t0, 3), 0.0);
         assert!((pool.idle(at(900), 3) - 0.9).abs() < 1e-9);
         assert_eq!(pool.idle(at(1000), 4), 0.0);
+    }
+
+    /// The player's own cell, and a door's place in the black, wait while the pool finishes
+    /// work, for [`ENTERED_WAIT_SECS`] at most; a pool that stands still is not waited for longer
+    /// than before, nor any with `NVF_WAIT_FOR_POOL=0`.
+    #[test]
+    fn the_place_entered_waits_for_a_busy_pool_for_a_while() {
+        assert!(!entered_wait_over(true, MAX_WAIT_SECS, 0.1), "the pool works on");
+        assert!(!entered_wait_over(true, 0.5, 60.0), "a pool that had nothing to do before");
+        assert!(entered_wait_over(true, MAX_WAIT_SECS, MAX_WAIT_SECS), "the pool stands still");
+        assert!(entered_wait_over(true, ENTERED_WAIT_SECS, 0.0), "not for ever");
+        assert!(!entered_wait_over(false, MAX_WAIT_SECS - 0.01, 0.0));
+        assert!(entered_wait_over(false, MAX_WAIT_SECS, 0.0), "as before");
+    }
+
+    /// An interior behind its loading screen waits while the pool finishes work, as the cells
+    /// outdoors do, and not [`MAX_WAIT_SECS`] in all.
+    #[test]
+    fn an_interior_behind_its_screen_waits_for_a_busy_pool() {
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let interior = || InteriorAhead { started: t0, listing: None, pending: Vec::new(), reserved: Vec::new(), pool: PoolWatch::default() };
+        let mut works = interior();
+        for (i, ms) in (0..=6000).step_by(1000).enumerate() {
+            assert!(!works.wait(at(ms), i as u64, true).over(), "{ms} ms, the pool working");
+        }
+        assert!(!works.wait(at(7400), 6, true).over());
+        assert!(works.wait(at(7500), 6, true).over(), "the pool stood still for MAX_WAIT_SECS");
+        let mut before = interior();
+        assert!(!before.wait(at(1400), 1, false).over());
+        assert!(before.wait(at(1500), 2, false).over(), "with the aid off: in all");
+    }
+
+    /// The read pool gets more hands in a door's full black while it waits for cells: of the
+    /// place behind the door before the swap, of the place entered after it.
+    #[test]
+    fn a_black_that_waits_for_cells_gets_more_readers() {
+        let mut doors = nvf_play::seamless::Staged::default();
+        assert_eq!(doors.cross(door_link(0x10, OUTSIDE), 1.0), SwapMode::Held);
+        let mut c = doors.crossing.unwrap();
+        assert!(black_waits(true, Some(&c), false, true));
+        assert!(!black_waits(true, Some(&c), true, false), "the place left is not waited for");
+        c.swapped = Some(1.2);
+        assert!(black_waits(true, Some(&c), true, false));
+        assert!(!black_waits(true, Some(&c), false, true), "nor is it after the swap");
+        assert!(!black_waits(false, Some(&c), true, true), "not black yet");
+        assert!(!black_waits(true, None, true, true));
+    }
+
+    #[test]
+    fn the_players_own_cell_is_not_forced_while_the_read_pool_works() {
+        let mut pool = PoolWatch::default();
+        let t0 = std::time::Instant::now();
+        for second in 0..5 {
+            let now = t0 + std::time::Duration::from_secs(second);
+            assert!(!entered_wait_over(true, second as f64, pool.idle(now, second)));
+        }
+        assert!(entered_wait_over(true, ENTERED_WAIT_SECS, pool.idle(t0 + std::time::Duration::from_secs(5), 5)));
     }
 
     /// The pool's wait clock restarts each time it finishes work, and not otherwise;
