@@ -67,6 +67,12 @@ ESM gap audit row 14 (docs/handoff/esm-gap-audit-2026-10-21.md). Code:
 - **While it plays** it goes on with the Pip-Boy put away [owner 2026-10-27] and is
   held by the pause menu [hypothesis]. The Pip-Boy radio is left as it is [hypothesis:
   whether the original mutes the radio under a holotape is not known].
+- **Its files** [design]. A response's file is read, checked and, up to 20 s, unpacked to
+  samples on the pool for file work (`holotape::sound_of`): the first response's as the
+  note is picked, each later one's while the one before it plays, so it starts in the frame
+  the one before is over. Before, both the read and the opening of the decoder fell on the
+  main thread in that frame. A response whose file is still being read waits for it with the
+  clock standing. `NVF_HOLOTAPE_AHEAD=0` reads them on the main thread, for comparison.
 - **On the page.** A Sound or Voice note shows the audio meter at the right
   (`MM_DataAudioInfo`, map_menu.xml [documented]): the time remaining right-aligned at
   the top of the data box, the tick meter (`tickmark_horiz.dds`, 32 high) under it and
