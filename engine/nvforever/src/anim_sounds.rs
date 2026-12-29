@@ -715,6 +715,38 @@ fn actor_sound_sources<'a>(bp: &'a BlendPlayer, lo: Option<&'a crate::locomotion
     audible().map(|l| (&l.clip.clip, l.phase)).chain(idle)
 }
 
+// The only duplicate keys suppressed here are a left or right step
+// already heard for this actor. Never combine the two sides.
+enum Feet {
+    Sides([bool; 2]),
+    Set(HashSet<Side>),
+}
+
+impl Feet {
+    fn new(small: bool) -> Self {
+        if small { Self::Sides([false; 2]) } else { Self::Set(HashSet::new()) }
+    }
+
+    fn insert(&mut self, side: Side) -> bool {
+        match self {
+            Self::Sides(seen) => !std::mem::replace(&mut seen[usize::from(side == Side::Right)], true),
+            Self::Set(set) => set.insert(side),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn actors_keep_the_first_step_of_each_side_in_clip_order() {
+    let mut feet = Feet::new(true);
+    let mut old = Feet::new(false);
+    for side in [Side::Right, Side::Right, Side::Left, Side::Right, Side::Left] {
+        assert_eq!(feet.insert(side), old.insert(side));
+    }
+    let mut next = Feet::new(true);
+    assert!(next.insert(Side::Right) && next.insert(Side::Left));
+}
+
 /// What `actor_keys` reads per animated actor.
 type ActorKeysItem<'a> = (Entity, &'a BlendPlayer, &'a GlobalTransform, Option<&'a ActorRig>, Option<&'a crate::locomotion::Locomotion>);
 
@@ -754,6 +786,9 @@ fn actor_keys(
     let wants_footstep_hook = p2b_hooks
         .as_deref()
         .is_some_and(|q| q.wants(nvf_codemods::codemod_p2b::Phase2bHook::Footstep));
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let small = *SMALL.get_or_init(|| !std::env::var("NVF_ACTOR_FOOT_KEYS").is_ok_and(|v| v.trim() == "0"));
+    let mut heard: Vec<(&Clip, KeySound)> = Vec::new();
     for (e, bp, gt, rig, lo) in &actors {
         if crate::world::in_staged_place(&staged, e) {
             continue;
@@ -766,7 +801,7 @@ fn actor_keys(
         let who = Who::Actor(e);
         if !audible {
             // Deterministic gameplay footstep cue ahead of listener culling (Code Mods 0.2 Phase 2B).
-            let mut stepped = HashSet::new();
+            let mut stepped = Feet::new(small);
             for (clip, phase) in actor_sound_sources(bp, lo) {
                 let now = clip.start + phase.clamp(0.0, 1.0) * clip.length();
                 for k in keys_of(&s.last, &mut seen, (who, Arc::as_ptr(clip) as usize, 0), (clip, edits.keys(rig.map_or(0, |r| r.reference), clip)), now, false) {
@@ -819,7 +854,10 @@ fn actor_keys(
                 }
             }
         }
-        let mut heard: Vec<(&Clip, KeySound)> = Vec::new();
+        // The previous actor's keys were drained in clip order.
+        if !small {
+            heard = Vec::new();
+        }
         for (clip, phase) in actor_sound_sources(bp, lo) {
             let now = clip.start + phase.clamp(0.0, 1.0) * clip.length();
             for k in keys_of(&s.last, &mut seen, (who, Arc::as_ptr(clip) as usize, 0), (clip, edits.keys(rig.map_or(0, |r| r.reference), clip)), now, false) {
@@ -851,8 +889,8 @@ fn actor_keys(
         let exclude: Vec<Key> = reference.map(|r| vec![Key::Actor(r), Key::Character(r)]).unwrap_or_default();
         let swimming = reference.and_then(|r| phys.as_deref().and_then(|p| p.npcs.get(&r))).is_some_and(|n| n.ch.swimming);
         let quiet_team = reference.is_some_and(|r| script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quiet_teammate_steps && rt.game.is_teammate(fnv_sim::FormId(r))));
-        let mut stepped = HashSet::new();
-        for (clip, key) in heard {
+        let mut stepped = Feet::new(small);
+        for (clip, key) in heard.drain(..) {
             if let KeySound::Foot(side) = key {
                 if !stepped.insert(side) {
                     continue;
