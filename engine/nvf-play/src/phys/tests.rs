@@ -1202,6 +1202,13 @@ fn small_actors_get_characters_of_their_size() {
     let dog = super::npc_params(Some(80.0));
     assert!((dog.radius - 13.6).abs() < 1e-3 && dog.height == 80.0, "{dog:?}");
     assert_eq!(super::npc_params(Some(3.0)).height, super::NPC_MIN_HEIGHT);
+    // The bounds change with the pose: the same character for a breath in and out.
+    let (inward, outward) = (super::npc_params(Some(79.7)), super::npc_params(Some(80.4)));
+    if fnv_phys::character::shape_cache() {
+        assert_eq!((inward.radius, inward.height), (outward.radius, outward.height));
+    } else {
+        assert_eq!((inward.height, outward.height), (79.7, 80.4));
+    }
     for params in [person, super::npc_params(None), nymph, dog] {
         assert_eq!(params.max_slope_deg, fnv_phys::character::ACTOR_MAX_SLOPE_DEG);
         assert!(params.max_slope_deg < params.bottom_slope.atan().to_degrees());

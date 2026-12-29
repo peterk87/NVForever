@@ -585,7 +585,7 @@ impl Character {
     fn tuck(&mut self, k: f32) -> (f32, SharedShape) {
         let full = (self.params.height, self.shape.clone());
         self.params.height -= HEAD_GIVE;
-        self.shape = capsule(&self.params, k);
+        self.shape = shape_for(&self.params, k);
         full
     }
 
@@ -663,6 +663,48 @@ fn capsule(p: &CharacterParams, k: f32) -> SharedShape {
     SharedShape::capsule(Vector::Z * -half, Vector::Z * half, p.radius * k)
 }
 
+/// Whether characters share shapes and workers prepare them before use [design].
+/// `NVF_CHAR_SHAPE_CACHE=0` also keeps the original unrounded heights.
+pub fn shape_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_CHAR_SHAPE_CACHE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [`capsule`] shared across characters with identical dimensions and world scale.
+fn shape_for(p: &CharacterParams, k: f32) -> SharedShape {
+    type Made = std::collections::HashMap<[u32; 5], SharedShape>;
+    static MADE: std::sync::LazyLock<std::sync::Mutex<Made>> = std::sync::LazyLock::new(Default::default);
+    if !shape_cache() {
+        return capsule(p, k);
+    }
+    let key = [p.radius, p.bottom_flat, p.height, p.bottom_slope, k].map(f32::to_bits);
+    let made = || MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(s) = made().get(&key) {
+        return s.clone();
+    }
+    let s = capsule(p, k);
+    let mut made = made();
+    if made.len() >= 256 {
+        made.clear();
+    }
+    // Another thread may have made it meanwhile: the first one kept is everybody's.
+    made.entry(key).or_insert(s).clone()
+}
+
+impl PhysWorld {
+    /// Makes the shape a character of `params` gets, and the one with its head tucked, for a
+    /// worker thread to run before the character is added ([`shape_for`] keeps them).
+    pub fn shape_ahead(&self, params: CharacterParams) -> impl FnOnce() + Send + 'static {
+        let k = self.k;
+        move || {
+            shape_for(&params, k);
+            if params.height - HEAD_GIVE > 2.0 * params.radius {
+                shape_for(&CharacterParams { height: params.height - HEAD_GIVE, ..params }, k);
+            }
+        }
+    }
+}
+
 /// Points per ring of a cone-bottomed character shape [engineering choice: the polygon
 /// circumscribes the circle, so the radius is reached between points and exceeded by
 /// under 0.3% at them].
@@ -675,7 +717,7 @@ const BODY_CONES: f32 = 0.9;
 impl PhysWorld {
     /// Add a character standing with its feet at `feet`.
     pub fn add_character(&mut self, id: u32, params: CharacterParams, feet: [f32; 3]) -> Character {
-        let shape = capsule(&params, self.k);
+        let shape = shape_for(&params, self.k);
         let owner = Owner::Character { id };
         let mut c = Character {
             id,
@@ -807,7 +849,7 @@ impl PhysWorld {
         }
         let mut next_params = c.params;
         next_params.height = height;
-        let next_shape = capsule(&next_params, self.k);
+        let next_shape = shape_for(&next_params, self.k);
         if height > c.params.height {
             let mut probe = c.clone();
             probe.params = next_params;
@@ -3449,5 +3491,46 @@ mod tests {
         there.move_character(&mut ch, CharacterInput { velocity: [0.0, -150.0], ..Default::default() });
         there.step();
         assert!(ch.feet[1] < feet[1] - 1.0 && (ch.feet[2] - feet[2]).abs() < 5.0, "{:?}", ch.feet);
+    }
+}
+
+#[cfg(test)]
+mod shape_cache_tests {
+    use super::*;
+
+    #[test]
+    fn characters_of_one_size_share_their_shape() {
+        if !shape_cache() {
+            return;
+        }
+        let mut w = PhysWorld::new(crate::PhysParams::default());
+        let a = w.add_character(7, CharacterParams::default(), [0., 0., 0.]);
+        let b = w.add_character(8, CharacterParams::default(), [200., 0., 0.]);
+        assert!(std::sync::Arc::ptr_eq(&a.shape.0, &b.shape.0), "one shape for one set of parameters");
+        let tall = CharacterParams { height: CharacterParams::default().height + 20.0, ..CharacterParams::default() };
+        let c = w.add_character(9, tall, [400., 0., 0.]);
+        assert!(!std::sync::Arc::ptr_eq(&a.shape.0, &c.shape.0), "another height, another shape");
+    }
+
+    /// Several threads asking for a new size at once (a worker making it ahead, the frame
+    /// adding the character) end up with one shape.
+    #[test]
+    fn threads_that_make_a_shape_at_once_keep_one() {
+        if !shape_cache() {
+            return;
+        }
+        for n in 0..8 {
+            let p = CharacterParams { height: 61.25 + n as f32, ..CharacterParams::default() };
+            let start = std::sync::Barrier::new(4);
+            let shapes: Vec<SharedShape> = std::thread::scope(|s| {
+                let ask = || {
+                    start.wait();
+                    shape_for(&p, 1.0)
+                };
+                let threads: Vec<_> = (0..4).map(|_| s.spawn(ask)).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(shapes.iter().all(|s| std::sync::Arc::ptr_eq(&s.0, &shapes[0].0)), "one shape for {p:?}");
+        }
     }
 }

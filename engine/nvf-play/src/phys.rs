@@ -201,6 +201,9 @@ pub struct PhysState {
     /// The height of each living actor's drawn bounds, game units, as `crate::hitvol`
     /// last measured them: an actor's character is made this tall ([`PhysState::add_npc`]).
     pub actor_heights: HashMap<u32, f32>,
+    /// The heights of characters whose shapes a worker was asked for
+    /// ([`PhysState::note_height`]), a bit each.
+    shapes_asked: u128,
     /// Scaled creature BBX radii for actor blocking only (`hitvol::sync_volumes`)
     /// [hypothesis: fits capture run15b_b2 spacing; original shape unseen, #2535].
     pub actor_block_radii: HashMap<u32, f32>,
@@ -341,7 +344,8 @@ impl PhysState {
             player_sink: 0.0,
             player_lift: step_lift::StepLift::default(),
             actor_heights: HashMap::new(),
-            actor_block_radii: HashMap::new(),
+            shapes_asked: 0,
+            actor_block_radii: Default::default(),
             standing: HashMap::new(),
             standing_shown: HashSet::new(),
             sneak_bounding_box_fix: false,
@@ -603,7 +607,8 @@ pub const DRAWN_ROOM_RADIUS_MAX: f32 = 40.0;
 
 /// The character of an actor whose drawn bounds are `height` tall (`None`: not measured
 /// yet): the player's, but for an actor under [`NPC_SMALL_SHARE`] of the player's height
-/// as tall as it is drawn
+/// as tall as it is drawn, to the nearest unit with shape sharing [design] (bounds change with the pose, and every
+/// height has a shape of its own to be made, [`PhysState::note_height`]),
 /// and as wide as its block (`crate::blocking`: [`crate::blocking::RADIUS_SHARE`] of
 /// its height, at least [`crate::blocking::MIN_RADIUS`]), so a small creature (a mantis
 /// nymph drawn 30 units tall) is not walked in, and in the way as, a person's capsule
@@ -613,7 +618,7 @@ pub fn npc_params(height: Option<f32>) -> CharacterParams {
     let base = CharacterParams { max_slope_deg: NPC_MAX_SLOPE_DEG, ..CharacterParams::default() };
     match height.filter(|h| h.is_finite() && *h < NPC_SMALL_SHARE * base.height) {
         Some(h) => {
-            let height = h.max(NPC_MIN_HEIGHT);
+            let height = if fnv_phys::character::shape_cache() { h.round() } else { h }.max(NPC_MIN_HEIGHT);
             let radius = (crate::blocking::RADIUS_SHARE * height).clamp(crate::blocking::MIN_RADIUS, base.radius);
             CharacterParams { radius, height, step_width: base.step_width.min(radius), ..base }
         }
@@ -3006,6 +3011,20 @@ impl PhysState {
         b.sink = drawn_sink(&b.ch, self.drawn_ground(&b.ch));
         self.npcs.insert(id, b);
         true
+    }
+
+    /// Actor `id`'s drawn bounds are `height` tall. The shape its character gets is made on
+    /// a worker the first time one of that height is seen [design].
+    pub fn note_height(&mut self, id: u32, height: f32) {
+        self.actor_heights.insert(id, height);
+        if !fnv_phys::character::shape_cache() { return; }
+        let params = npc_params(Some(height));
+        let bit = 1u128 << (params.height as u32).min(u128::BITS - 1);
+        if self.shapes_asked & bit == 0 {
+            self.shapes_asked |= bit;
+            let make = self.world.shape_ahead(params);
+            bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default).spawn(async move { make() }).detach();
+        }
     }
 
     /// Give actor `id` a character at `feet` itself, in the air: nothing is looked for
