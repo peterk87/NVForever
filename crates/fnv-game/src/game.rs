@@ -6111,6 +6111,11 @@ impl<'a> Game<'a> {
 
     // ---- instances and variables -------------------------------------------------
 
+    /// Whether every form is as the plugins define it: no Code Mod defines or patches one now.
+    pub fn forms_as_authored(&self) -> bool {
+        self.world.forms.as_authored() && self.data.only_authored_actors()
+    }
+
     /// The script a reference runs (its base form's), if any.
     pub fn ref_script(&self, r: FormId) -> Option<FormId> {
         let base = match self.world.peek(r) {

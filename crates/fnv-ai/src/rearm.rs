@@ -215,6 +215,32 @@ impl Ai {
         true
     }
 
+    /// [`crate::errand::cells_around`] without what could arm nobody ([`could_arm`]). For
+    /// what the plugins place that is said once a cell: a search of an actor of a battle
+    /// looked up every bush and rock of nine cells or more.
+    fn arms_around(&mut self, game: &Game, centre: Place, radius: f32) -> Vec<FormId> {
+        if !game.forms_as_authored() {
+            return crate::errand::cells_around(game, centre, radius).into_iter().filter(|&r| could_arm(game, r)).collect();
+        }
+        let placed = game.world.placed;
+        let cells = crate::errand::cells_of(game, centre, radius);
+        let mut out = Vec::new();
+        for cell in &cells {
+            let there = self.placed_arms.entry(*cell).or_insert_with(|| {
+                let refs = placed.by_cell.get(cell).into_iter().flatten();
+                refs.map(|&r| {
+                    let base = placed.get(r).map(|p| p.base);
+                    PlacedThing { r, base, arms: base.is_none_or(|b| arms_as(game, r, b)) }
+                }).collect()
+            });
+            // A script may have put it on another base form.
+            let changed = |t: &PlacedThing| game.world.peek(t.r).is_some_and(|s| Some(s.base) != t.base);
+            out.extend(there.iter().filter(|t| if changed(t) { could_arm(game, t.r) } else { t.arms }).map(|t| t.r));
+        }
+        out.extend(crate::errand::created_in(game, &cells).filter(|&r| could_arm(game, r)));
+        out
+    }
+
     /// The best weapon within reach that ranks above the one `actor` holds (module notes).
     fn look_for_weapon(&mut self, game: &mut Game, actor: FormId) -> Option<Found> {
         // SetNoWeaponSearch: it looks for nothing (`Game::no_weapon_search`).
@@ -231,12 +257,10 @@ impl Ai {
         let mut weapons: Vec<(FormId, f32, Leg)> = Vec::new();
         let mut ammo: Vec<Leg> = Vec::new();
         let forms = game.world.forms;
-        for r in crate::errand::cells_around(game, feet, reach) {
+        for r in self.arms_around(game, feet, reach) {
             if r == actor || given_up.contains(&r) {
                 continue;
             }
-            // What it is first: nearly all that stands about is nothing an actor could arm
-            // itself from, and where it is and whether it is there need not be asked.
             let Some(base) = fnv_game::functions::base_of(game, r) else { continue };
             let kind = forms.item(base).map(|i| i.kind);
             let sig = game.data.sig(base);
@@ -453,6 +477,28 @@ impl Ai {
     }
 }
 
+/// A reference of the plugins', the base form they give it, and whether an actor could arm
+/// itself from it ([`arms_as`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlacedThing {
+    r: FormId,
+    base: Option<FormId>,
+    arms: bool,
+}
+
+/// Whether an actor could arm itself from `r`, a `base`, by what it is: a weapon, ammunition,
+/// a container, or an actor (when it is dead).
+fn arms_as(game: &Game, r: FormId, base: FormId) -> bool {
+    matches!(game.world.forms.item(base).map(|i| i.kind), Some(ItemKind::Weapon | ItemKind::Ammo))
+        || matches!(game.data.sig(base).as_ref(), Some(b"CONT" | b"NPC_" | b"CREA"))
+        || game.world.placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"))
+}
+
+/// [`arms_as`] of `r` as it is now.
+fn could_arm(game: &Game, r: FormId) -> bool {
+    fnv_game::functions::base_of(game, r).is_some_and(|base| arms_as(game, r, base))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +518,58 @@ mod tests {
         // The smoke scenario's rock: 147 above the feet, 46 off.
         assert!(within_reach([-47078.0, 64822.0, 4534.0], [-47068.0, 64777.0, 4679.0]));
         assert!(!within_reach([0.0; 3], [0.0, 0.0, 300.0]) && !within_reach([0.0; 3], [200.0, 0.0, 0.0]));
+    }
+
+    /// What the plugins place is judged once a cell; the search still finds what it found
+    /// when it asked every reference afresh, in the same order: things a script put on
+    /// another base form and things dropped there since among them.
+    #[test]
+    fn a_cell_judged_once_gives_a_search_what_a_fresh_look_does() {
+        use fnv_esm::{LoadOrder, Schema};
+        use fnv_game::{game::GameConfig, GameData};
+        use fnv_sim::forms::{BaseData, BaseForm, Item};
+        const CELLS: [FormId; 2] = [FormId(0x500), FormId(0x501)];
+        let base = |i: usize| FormId(0x600 + i as u32);
+        let kinds = [(*b"WEAP", Some(ItemKind::Weapon)), (*b"AMMO", Some(ItemKind::Ammo)), (*b"CONT", None), (*b"NPC_", None), (*b"CREA", None), (*b"STAT", None), (*b"MISC", Some(ItemKind::Misc)), (*b"DOOR", None)];
+        let mut forms = fnv_sim::FormStore::default();
+        for (i, (sig, item)) in kinds.iter().enumerate() {
+            forms.sigs.insert(base(i), *sig);
+            if let Some(kind) = item {
+                let data = BaseData::Item(Item::minimal(*kind, None, None));
+                forms.bases.insert(base(i), BaseForm { id: base(i), sig: *sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+            }
+        }
+        let mut refs = fnv_sim::RefTable::default();
+        for i in 0..80u32 {
+            let (id, cell) = (FormId(0x1000 + i * 7 % 80), CELLS[i as usize % 2]);
+            refs.refs.insert(id, fnv_sim::refs::PlacedRef { cell: Some(cell), ..crate::sandbox::floors_tests::placed(id, base(i as usize % 13 % 8), [0.0; 3]) });
+            refs.by_cell.entry(cell).or_default().push(id);
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let functions = root.join("schemas/script/functions.json");
+        let schema = Schema::load_dir(root.join("schemas/fnv")).unwrap();
+        let order = LoadOrder::new(&[]).unwrap();
+        let table = fnv_script::FunctionTable::load(&functions).unwrap();
+        let mut data = GameData::build(&order, &schema, table, &serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap(), &refs);
+        data.sigs.extend(kinds.iter().enumerate().map(|(i, (sig, _))| (base(i), *sig)));
+        let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), GameConfig::default());
+        let mut ai = Ai::new(crate::AiConfig::default());
+        let mut found = std::collections::BTreeSet::new();
+        for step in 0..60usize {
+            for cell in CELLS {
+                let at = Place { space: fnv_nav::Space::Interior(cell.0), pos: [0.0; 3] };
+                let fresh: Vec<FormId> = crate::errand::cells_around(&game, at, 1000.0).into_iter().filter(|&r| could_arm(&game, r)).collect();
+                assert_eq!(ai.arms_around(&game, at, 1000.0), fresh, "step {step}, cell {cell}");
+                assert!(fresh.len() < 60);
+                found.extend(fresh);
+            }
+            match step % 3 {
+                0 => game.world.get(FormId(0x1000 + step as u32 * 11 % 80)).unwrap().base = base(step % 8),
+                1 => _ = game.world.place(base(step % 8), Some(CELLS[step % 2]), [0.0; 3], [0.0; 3], 1).unwrap(),
+                _ => _ = game.world.get(FormId(0x1000 + step as u32 * 5 % 80)).unwrap(),
+            }
+        }
+        assert!(found.len() > 60, "{}", found.len());
     }
 
     #[test]
