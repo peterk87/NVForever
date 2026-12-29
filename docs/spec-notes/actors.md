@@ -3732,6 +3732,11 @@ tests are in the same file).
 
 ### 13.3 Engine
 
+[design] In a crowd the same worker that probes both feet can solve both
+legs of an active NPC. The main thread still applies easing results and
+writes bones in order. The player and terrain-only fallback stay on the
+original path. `NVF_SHARED_LEGS=0` solves all legs on the calling thread.
+
 `foot_ik.rs` runs in `Update` after `locomotion::drive` and the player's body
 (`BodySet`), before transforms are propagated, on top of the animated pose: it writes
 `Bip01 NonAccum`'s translation and the six leg bones' rotations. As head tracking
