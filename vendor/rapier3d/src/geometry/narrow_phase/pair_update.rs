@@ -1,4 +1,4 @@
-// Modified by NVForever: a pair without contacts is looked at again before it can meet; see README.nvforever.md.
+// Modified by NVForever: a pair without contacts is looked at again before it can meet, contact points are chosen with the skins, and a skin may be negative; see README.nvforever.md.
 //! The per-pair contact-update kernel shared by `compute_contacts`' serial and
 //! parallel dispatch paths: contact recycling, pair filtering, manifold
 //! computation, solver-contact generation, and begin/end-touch bookkeeping.
@@ -64,6 +64,16 @@ pub(super) const OUTCOME_FULL_COMPOSITE: u8 = 5;
 // graph: `ContactPair::clear` destroys the `graph_pos` back-references the
 // incremental reconcile needs, so the graph must be rebuilt from scratch (rare).
 pub(super) const OUTCOME_CLEARED_IN_GRAPH: u8 = 6;
+
+/// NVForever: `IntegrationParameters::default().normalized_prediction_distance`. fnv-phys raises
+/// it by the terrain's skin outdoors, and the points of a contact need no more than one of the two.
+const OWN_PREDICTION: Real = 0.02;
+
+/// NVForever: how far apart two colliders' skins keep them. A negative skin takes from the
+/// other's, never more than there is.
+fn contact_skins(co1: &crate::geometry::Collider, co2: &crate::geometry::Collider) -> Real {
+    (co1.contact_skin() + co2.contact_skin()).max(0.0)
+}
 
 /// The per-pair contact update shared by `NarrowPhase::compute_contacts`'
 /// single-threaded and parallel dispatch paths; returns an `OUTCOME_*` tag.
@@ -162,7 +172,8 @@ pub(super) fn process_pair(
                     }
                 };
 
-                if drift <= state.max_drift && rot_cos > 0.98 && !may_meet {
+                let same_skins = state.skins == contact_skins(co1, co2);
+                if drift <= state.max_drift && rot_cos > 0.98 && !may_meet && same_skins {
                     // Recycling can't change the qualified-manifold count: only recompute
                     // a count-cleared hint (pair slept, or state was deserialized).
                     // SAFETY: each pair is processed at most once per update (disjoint slots).
@@ -343,7 +354,7 @@ pub(super) fn process_pair(
         let soft_margin1 = rb1.map_or(0.0, |rb| co1.soft_motion_margin(rb));
         let soft_margin2 = rb2.map_or(0.0, |rb| co2.soft_motion_margin(rb));
         let soft_body_prediction = soft_margin1 + soft_margin2;
-        let contact_skin_sum = co1.contact_skin() + co2.contact_skin();
+        let contact_skin_sum = contact_skins(co1, co2);
         let soft_ccd_prediction1 = rb1.map(|rb| rb.soft_ccd_prediction()).unwrap_or(0.0);
         let soft_ccd_prediction2 = rb2.map(|rb| rb.soft_ccd_prediction()).unwrap_or(0.0);
         let effective_prediction_distance = if soft_ccd_prediction1 > 0.0
@@ -564,7 +575,9 @@ pub(super) fn process_pair(
                 manifold,
                 &mut selected,
                 &mut num_selected,
-                prediction_distance,
+                // NVForever: the points' distances are the bare shapes', which rest the
+                // skins apart.
+                prediction_distance.max(contact_skin_sum + OWN_PREDICTION),
             );
 
             // Sort points lexicographically on the contact plane (in `local_n1`'s orthonormal-
@@ -599,7 +612,7 @@ pub(super) fn process_pair(
             for contact_id in &selected[..num_selected] {
                 //     // manifold.points.iter().enumerate() {
                 let contact = &manifold.points[*contact_id];
-                let effective_contact_dist = contact.dist - co1.contact_skin() - co2.contact_skin();
+                let effective_contact_dist = contact.dist - contact_skin_sum;
 
                 let keep_solver_contact =
                     effective_contact_dist < prediction_distance + soft_body_prediction || {
@@ -755,6 +768,7 @@ pub(super) fn process_pair(
                 max_extent,
                 max_drift,
                 apart,
+                skins: contact_skin_sum,
             });
         }
     }

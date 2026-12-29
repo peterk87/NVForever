@@ -1,4 +1,4 @@
-// Modified by NVForever: whether a pair had contacts when it was last looked at; see README.nvforever.md.
+// Modified by NVForever: whether a pair had contacts when it was last looked at, and with which skins; see README.nvforever.md.
 use super::CollisionEvent;
 use crate::alloc_prelude::*;
 use crate::dynamics::{RigidBodyHandle, RigidBodySet};
@@ -367,6 +367,8 @@ pub(crate) struct ContactRecycleState {
     pub max_drift: Real,
     /// NVForever: no active contact at the last full update.
     pub apart: bool,
+    /// NVForever: the contact skins the last full update went by.
+    pub skins: Real,
 }
 
 /// `cos Δθ` between two world rotations (in 3D, computed from the quaternion dot

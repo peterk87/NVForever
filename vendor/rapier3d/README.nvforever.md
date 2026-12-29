@@ -61,6 +61,20 @@ the coming step is counted too now (`may_meet`), so it is looked at before it ca
 moving bodies are left as published. `crates/fnv-phys/tests/keep_sides.rs`,
 `a_falling_card_meets_the_floor_before_it_is_through`.
 
+[design] Contact skins, which changes results for colliders that have one
+(`src/geometry/narrow_phase/pair_update.rs`, `src/geometry/contact_pair.rs`,
+`src/geometry/collider.rs`, `src/pipeline/physics_pipeline/substep.rs`):
+
+- The four points of a contact are chosen among those within the prediction distance of each
+  other. The published step compares the bare shapes' distance, but bodies with skins rest the
+  skins apart: with skins as thick as the prediction distance only the deepest point was left,
+  and a body on it rocked awake. The distance is now at least the skins and rapier's own 0.02 m.
+- A skin may be negative, and then takes from the other collider's; the two together are never
+  less than none. fnv-phys gives an item the room it was placed with
+  (`crates/fnv-phys/src/sides.rs`, `fit_shell`).
+- A pair's last contact result is not taken over when the skins have changed since; the
+  published step did not notice (`ContactRecycleState::skins`).
+
 [design] `src/dynamics/island_manager/manager.rs`: `IslandManager::split_sleeping_island_of`
 splits the island of a sleeping body now, if it lost a body or a joint. The published step
 splits awake islands only, and waking a body wakes its whole island: what a removed body

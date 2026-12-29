@@ -325,3 +325,146 @@ fn an_item_that_falls_out_of_a_room_is_put_back() {
     assert_eq!(place(&w, 10), from);
     assert!(w.ref_held_in_place(10));
 }
+
+/// Synthetic contact shell in game units.
+const SHELL: f32 = 0.7;
+
+fn shelled(half: [f32; 3], motion: Motion) -> CollisionObject {
+    CollisionObject { shell: SHELL, ..block(half, motion) }
+}
+
+/// A shelf of 200 by 200 units with its top at 0, and `n` items asleep on it, each `gap`
+/// over the shelf, 40 apart.
+fn shelf(gap: f32, n: u32) -> PhysWorld {
+    let mut w = PhysWorld::new(PhysParams::default());
+    w.add_ref(&at(1, [0.0, 0.0, -5.0], ID), &[shelled([200.0, 200.0, 5.0], Motion::Static)]);
+    for i in 0..n {
+        let p = PreparedRef::new(&w.params, &at(10 + i, [i as f32 * 40.0 - 100.0, 0.0, 6.0 + gap], ID), &[shelled([4.0, 6.0, 6.0], Motion::Dynamic)]).asleep();
+        w.insert_ref(p);
+    }
+    w
+}
+
+fn moved(w: &PhysWorld, id: u32, from: [f32; 3]) -> f32 {
+    let p = place(w, id);
+    (0..3).map(|i| (p[i] - from[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// Place the item on the shells of both shapes. Woken, it stays there; it does not drop.
+#[test]
+fn an_item_placed_on_the_shells_stays_where_it_is_when_it_wakes() {
+    for hz in RATES {
+        let mut w = shelf(2.0 * SHELL, 5);
+        // One on another, the same.
+        let top = PreparedRef::new(&w.params, &at(30, [-100.0, 0.0, 18.0 + 4.0 * SHELL], ID), &[shelled([4.0, 6.0, 6.0], Motion::Dynamic)]).asleep();
+        w.insert_ref(top);
+        steps(&mut w, 0.5, hz);
+        let ids: Vec<u32> = (10..15).chain([30]).collect();
+        let was: Vec<[f32; 3]> = ids.iter().map(|&id| place(&w, id)).collect();
+        for &id in &ids {
+            assert!(asleep(&w, id));
+            w.wake_ref(id);
+        }
+        steps(&mut w, 3.0, hz);
+        for (&id, &was) in ids.iter().zip(&was) {
+            assert!(moved(&w, id, was) < 0.1, "{hz} Hz: {id:X} moved by {}", moved(&w, id, was));
+            assert!(asleep(&w, id), "{hz} Hz: {id:X} is awake");
+        }
+    }
+}
+
+/// An item placed closer than the shells, on its shelf or beside another, is not pushed
+/// away when it wakes: it keeps the room it was given.
+#[test]
+fn an_item_placed_closer_than_the_shells_keeps_its_room() {
+    for hz in RATES {
+        for gap in [0.0, 0.3, 0.7, 1.1] {
+            let mut w = shelf(gap, 5);
+            // Beside the first, as near.
+            let beside = PreparedRef::new(&w.params, &at(30, [-92.0 + gap, 0.0, 6.0 + gap], ID), &[shelled([4.0, 6.0, 6.0], Motion::Dynamic)]).asleep();
+            w.insert_ref(beside);
+            steps(&mut w, 0.5, hz);
+            let ids: Vec<u32> = (10..15).chain([30]).collect();
+            let was: Vec<[f32; 3]> = ids.iter().map(|&id| place(&w, id)).collect();
+            for &id in &ids {
+                w.wake_ref(id);
+            }
+            steps(&mut w, 3.0, hz);
+            for (&id, &was) in ids.iter().zip(&was) {
+                assert!(moved(&w, id, was) < 0.15, "{hz} Hz, {gap} over the shelf: {id:X} moved by {}", moved(&w, id, was));
+                assert!(asleep(&w, id), "{hz} Hz, {gap} over the shelf: {id:X} is awake");
+            }
+        }
+    }
+}
+
+/// The shelf may come after the item: a cell's references are added in any order.
+#[test]
+fn the_room_is_found_when_the_shelf_comes_after_the_item() {
+    let mut w = PhysWorld::new(PhysParams::default());
+    let p = PreparedRef::new(&w.params, &at(10, [0.0, 0.0, 6.0], ID), &[shelled([4.0, 6.0, 6.0], Motion::Dynamic)]).asleep();
+    w.insert_ref(p);
+    w.step();
+    w.add_ref(&at(1, [0.0, 0.0, -5.0], ID), &[shelled([200.0, 200.0, 5.0], Motion::Static)]);
+    w.step();
+    let was = place(&w, 10);
+    w.wake_ref(10);
+    steps(&mut w, 3.0, 60.0);
+    assert!(moved(&w, 10, was) < 0.15, "moved by {}", moved(&w, 10, was));
+}
+
+/// Once it has been clear of everything an item rests on the shells like any other.
+#[test]
+fn an_item_thrown_up_comes_to_rest_on_the_shells() {
+    for hz in RATES {
+        let mut w = shelf(0.0, 1);
+        steps(&mut w, 0.5, hz);
+        w.wake_ref(10);
+        w.set_ref_velocity(10, 2, 200.0);
+        steps(&mut w, 5.0, hz);
+        let z = place(&w, 10)[2];
+        assert!((z - 6.0 - 2.0 * SHELL).abs() < 0.1 || (z - 4.0 - 2.0 * SHELL).abs() < 0.1, "{hz} Hz: rests at {z}");
+        assert!(asleep(&w, 10));
+    }
+}
+
+/// An item placed closer than the terrain shell stays there. What
+/// comes down on the ground rests on both shells.
+#[test]
+fn clutter_on_the_ground_keeps_its_height_when_it_wakes() {
+    for hz in RATES {
+        let mut w = PhysWorld::new(PhysParams::default());
+        w.add_terrain((0, 0), &vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE]);
+        for (i, gap) in [0.0, 1.4, 2.8, 4.2].into_iter().enumerate() {
+            let p = PreparedRef::new(&w.params, &at(10 + i as u32, [300.0 + 60.0 * i as f32, 500.0, 6.0 + gap], ID), &[shelled([4.0, 6.0, 6.0], Motion::Dynamic)]).asleep();
+            w.insert_ref(p);
+        }
+        w.add_ref(&at(20, [900.0, 900.0, 40.0], ID), &[shelled([4.0, 6.0, 6.0], Motion::Dynamic)]);
+        steps(&mut w, 0.5, hz);
+        for id in 10..14 {
+            let was = place(&w, id);
+            w.wake_ref(id);
+            steps(&mut w, 3.0, hz);
+            assert!(moved(&w, id, was) < 0.15 && asleep(&w, id), "{hz} Hz: {id} moved by {}", moved(&w, id, was));
+        }
+        let z = place(&w, 20)[2];
+        assert!((z - 6.0 - TERRAIN_SHELL - SHELL).abs() < 0.1 || (z - 4.0 - TERRAIN_SHELL - SHELL).abs() < 0.1, "{hz} Hz: rests at {z}");
+    }
+}
+
+/// Outdoors too an item with nothing under it is held, once the ground there is loaded: one
+/// under the ground here. Before that, the ground may be coming.
+#[test]
+fn an_item_under_the_ground_is_held_when_the_ground_is_loaded() {
+    for loaded in [true, false] {
+        let mut w = PhysWorld::new(PhysParams::default());
+        let square = if loaded { (0, 0) } else { (1, 0) };
+        w.add_terrain(square, &vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE]);
+        placed(&mut w, 10, [500.0, 500.0, -200.0], [4.0, 6.0, 6.0]);
+        steps(&mut w, 0.5, 60.0);
+        w.wake_ref(10);
+        steps(&mut w, 2.0, 60.0);
+        assert_eq!(w.ref_held_in_place(10), loaded);
+        assert_eq!(place(&w, 10)[2] == -200.0, loaded, "at {}", place(&w, 10)[2]);
+    }
+}

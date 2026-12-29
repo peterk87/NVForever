@@ -1,3 +1,4 @@
+// Modified by NVForever: a contact skin may be negative; see README.nvforever.md.
 use crate::alloc_prelude::*;
 use crate::dynamics::{CoefficientCombineRule, MassProperties, RigidBodyHandle, RigidBodySet};
 #[cfg(feature = "dim3")]
@@ -604,7 +605,7 @@ impl Collider {
     pub fn compute_collision_aabb(&self, prediction: Real) -> Aabb {
         self.shape
             .compute_aabb(&self.pos)
-            .loosened(self.contact_skin + prediction)
+            .loosened((self.contact_skin + prediction).max(0.0))
     }
 
     /// Computes the AABB swept from current position to `next_position`.
@@ -643,7 +644,7 @@ impl Collider {
             let next_aabb = self
                 .shape
                 .compute_aabb(&next_pose)
-                .loosened(self.contact_skin() + prediction_distance / 2.0);
+                .loosened((self.contact_skin() + prediction_distance / 2.0).max(0.0));
             aabb.merge(&next_aabb);
         }
 

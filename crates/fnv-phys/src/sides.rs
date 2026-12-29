@@ -22,11 +22,15 @@
 //!   that falls with nothing under it (off a shelf into the gap beside a room's wall) is put
 //!   back where the level data had it, and held there.
 //!
+//! [design] A loose item rests on the shells of both shapes. An item placed closer keeps
+//! the room it has until it has been clear of everything ([`PhysWorld::fit_shell`]).
+//!
 //! Only references' loose bodies: ragdolls and gore have rapier's full continuous
 //! collision, vehicles and what hangs in joints have holds of their own, and what the
-//! player or a mod carries goes where it is carried. `NVF_PHYS_SIDES=0` turns all of it off.
+//! player or a mod carries goes where it is carried. `NVF_PHYS_SIDES=0` turns all of it off,
+//! `NVF_PHYS_SHELLS=0` the shells alone.
 
-use crate::world::{Owner, PhysWorld};
+use crate::world::{Owner, PhysWorld, TERRAIN_SHELL};
 use rapier3d::prelude::*;
 use std::collections::HashMap;
 
@@ -55,7 +59,7 @@ const BALANCE: f32 = 0.5;
 const MOVE_OUT: u32 = 3;
 const GIVE_UP: u32 = 24;
 const AGAIN_STEPS: u64 = 30;
-/// Falling faster than this (game units/s) indoors, an item is looked for something under it.
+/// Falling faster than this (game units/s), an item is looked for something under it.
 const FALLS: f32 = 300.0;
 /// As far under it as this (game units).
 const UNDER: f32 = 20_000.0;
@@ -64,6 +68,12 @@ const UNDER: f32 = 20_000.0;
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NVF_PHYS_SIDES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// On unless `NVF_PHYS_SHELLS=0`.
+fn shells() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PHYS_SHELLS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// What [`PhysWorld::sides_counts`] tells (diagnostics).
@@ -105,8 +115,12 @@ struct Watched {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Sides {
     off: bool,
+    /// References' colliders have their contact shells.
+    shells: bool,
     /// Added asleep and not moved since: where the level data has them.
     placed: HashMap<RigidBodyHandle, Pose>,
+    /// Those of them placed since the contacts were last looked for.
+    to_fit: Vec<RigidBodyHandle>,
     /// The loose bodies awake.
     watched: HashMap<RigidBodyHandle, Watched>,
     /// Held as fixed bodies.
@@ -123,13 +137,14 @@ pub(crate) struct Sides {
 
 impl Sides {
     pub(crate) fn new() -> Sides {
-        Sides { off: !enabled(), ..Default::default() }
+        Sides { off: !enabled(), shells: enabled() && shells(), ..Default::default() }
     }
 
     /// `b` was added asleep at `at`.
     pub(crate) fn placed(&mut self, b: RigidBodyHandle, at: Pose) {
         if !self.off {
             self.placed.insert(b, at);
+            self.to_fit.push(b);
         }
     }
 
@@ -137,6 +152,10 @@ impl Sides {
     pub(crate) fn forget(&mut self, b: RigidBodyHandle) {
         self.placed.remove(&b);
         self.watched.remove(&b);
+    }
+
+    pub(crate) fn has_shells(&self) -> bool {
+        self.shells
     }
 
     pub(crate) fn holds(&self, b: RigidBodyHandle) -> bool {
@@ -292,7 +311,7 @@ impl PhysWorld {
                 lift = lift.max(up);
                 over_something = true;
             }
-            over_something |= !self.terrain.is_empty() || self.met(c, m, over(m.z - UNDER * u), &mut within).is_some() || !within.is_empty();
+            over_something |= !self.has_ground(m) || self.met(c, m, over(m.z - UNDER * u), &mut within).is_some() || !within.is_empty();
         }
         if !over_something && !b.colliders().is_empty() {
             First::Hold
@@ -300,6 +319,79 @@ impl PhysWorld {
             First::Lift(lift)
         } else {
             First::Free
+        }
+    }
+
+    /// Whether what is under `at` is loaded: always indoors, outdoors with the square's ground.
+    fn has_ground(&self, at: Vector) -> bool {
+        self.terrain.is_empty() || self.terrain.contains_key(&fnv_world::cell_of(at.x / self.k, at.y / self.k))
+    }
+
+    /// The contacts of the bodies added and placed since the last look are known: the shells of
+    /// the placed ones among them and round them are as thick as they have room for.
+    pub(crate) fn fit_new_shells(&mut self) {
+        let mut fit = std::mem::take(&mut self.sides.to_fit);
+        if !self.sides.shells || self.sides.placed.is_empty() {
+            return;
+        }
+        for &h in &self.new_bodies {
+            for &c in self.w.bodies.get(h).map_or(&[][..], |b| b.colliders()) {
+                for pair in self.w.contact_pairs_with(c) {
+                    let other = if pair.collider1 == c { pair.collider2 } else { pair.collider1 };
+                    fit.extend(self.w.colliders.get(other).and_then(|o| o.parent()));
+                }
+            }
+        }
+        fit.retain(|h| self.sides.placed.contains_key(h));
+        fit.sort_unstable_by_key(|h| h.into_raw_parts());
+        fit.dedup();
+        for h in fit {
+            self.fit_shell(h, true);
+        }
+    }
+
+    /// The shells of item `h`: whole ones, but as thick as it was placed with room for (`placed`:
+    /// it lies there as placed) until it has been clear of everything. With less room than the other
+    /// thing's shell its own is negative, and takes from that one.
+    fn fit_shell(&mut self, h: RigidBodyHandle, placed: bool) {
+        if !self.sides.shells {
+            return;
+        }
+        for i in 0..self.w.bodies.get(h).map_or(0, |b| b.colliders().len()) {
+            let c = self.w.bodies[h].colliders()[i];
+            let whole = self.shell_of(c) * self.k;
+            let Some(mine) = self.w.colliders.get(c) else { continue };
+            let has = mine.contact_skin();
+            if whole <= 0.0 || (!placed && has >= whole) {
+                continue;
+            }
+            let mut room = whole;
+            for pair in self.w.contact_pairs_with(c) {
+                let other = if pair.collider1 == c { pair.collider2 } else { pair.collider1 };
+                let Some(other) = self.w.colliders.get(other) else { continue };
+                room = pair.manifolds().iter().flat_map(|m| &m.points).fold(room, |r, p| r.min(p.dist - other.contact_skin()));
+            }
+            let to = if placed {
+                room.max(-TERRAIN_SHELL * self.k)
+            } else if room >= whole {
+                whole
+            } else {
+                continue;
+            };
+            if to != has {
+                self.w.colliders[c].set_contact_skin(to);
+            }
+        }
+    }
+
+    /// Body `h` is somewhere else: its shells are whole until its room there is known.
+    pub(crate) fn whole_shell(&mut self, h: RigidBodyHandle) {
+        if !self.sides.shells {
+            return;
+        }
+        for c in self.w.bodies.get(h).map_or(Vec::new(), |b| b.colliders().to_vec()) {
+            let whole = self.shell_of(c) * self.k;
+            self.w.colliders[c].set_contact_skin(whole);
         }
     }
 
@@ -391,6 +483,7 @@ impl PhysWorld {
                 continue;
             }
             let placed = self.sides.placed.remove(&h);
+            self.fit_shell(h, false);
             if let Some(at) = placed.filter(|_| !self.is_jointed(h)) {
                 if self.first_move(h, at) {
                     // Its way counts from there on.
@@ -485,13 +578,13 @@ impl PhysWorld {
     }
 
     /// Whether item `h`, awake since it left where the level data had it, falls with nothing
-    /// under it. Outdoors there is the ground, or it is not loaded yet.
+    /// under it. Outdoors that can be ground not loaded yet.
     fn falls_out(&self, h: RigidBodyHandle, watched: &Watched) -> bool {
         let u = self.k;
-        if watched.home.is_none() || !self.terrain.is_empty() || self.w.bodies[h].linvel().z > -FALLS * u {
+        if watched.home.is_none() || self.w.bodies[h].linvel().z > -FALLS * u {
             return false;
         }
-        let nothing_under = |p: &Part| self.w.colliders.get(p.collider).is_none_or(|c| self.met(c, p.last, p.last - Vector::Z * (UNDER * u), &mut Vec::new()).is_none());
+        let nothing_under = |p: &Part| self.has_ground(p.last) && self.w.colliders.get(p.collider).is_none_or(|c| self.met(c, p.last, p.last - Vector::Z * (UNDER * u), &mut Vec::new()).is_none());
         !watched.parts.is_empty() && watched.parts.iter().all(nothing_under)
     }
 

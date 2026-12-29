@@ -575,8 +575,7 @@ heading (§7) rested 4.2 units lower than the game's stimpak and stood the tin c
 8696.21), angles (86.4, −21.9, 0) against the game's (−73109.3, 1334.4, 8696.82), (86.7,
 −17.2, 0.5), and the can lies on its side at 8697.47 against 8696.99 (it rolls 17 units
 less) [observed; that the excess is the shell the player rests on (§6.2) is the same
-hypothesis]. Statics keep no skin for dynamic bodies (no capture of clutter resting on a
-static yet). Parity-lab L4 results are identical with the skin (the player's controller
+hypothesis]. [design] Loose items use the shells of both references (§5.6). Parity-lab L4 results are identical with the skin (the player's controller
 does not use contact skins).
 
 The skin needs a wider contact prediction distance (since 2026-10-11; `PhysWorld::new`
@@ -1483,13 +1482,13 @@ sleeping"). Two causes, both in how rapier picks a contact's points.
   thrown far by the kick. A small item fell through a floor after the kick in 5 of the
   24 kicked runs (3 before, 2 with both), not this change's doing.
 
-### 5.6 Loose items keep their side of a surface (2026-12-25)
+### 5.6 Loose items keep their side of a surface, and their height over it (2026-12-25)
 
 Taking an item made others near it fall, some of them through the desk, the shelf or the
 floor they lay on, and dropped cards and knives went through floors now and then (the
 owner's reports). A collision mesh is a sheet without thickness and without an inside: a
 contact pushes a body to the side of it the body's middle is on. With the middle a hair
-under the sheet the contact pushes down. Four causes [observed: hand-built worlds,
+under the sheet the contact pushes down. Five causes [observed: hand-built worlds,
 `crates/fnv-phys/tests/keep_sides.rs`]:
 
 1. **rapier wakes the whole neighbourhood of a removed body**: every body it had a contact
@@ -1507,6 +1506,7 @@ under the sheet the contact pushes down. Four causes [observed: hand-built world
    falling card could pass a floor unseen (vendor/rapier3d/README.nvforever.md, "A pair
    without contacts"), and a tilted card's corner can be on one side with its middle on the
    other.
+5. **Items placed above their support** can drop when woken if the contact misses the shells of the two shapes [hypothesis].
 
 What NVForever does about them (`crates/fnv-phys/src/sides.rs`) [design]. The original's
 rules for this are not known; what is seen of it is that items at rest stay at rest
@@ -1527,7 +1527,7 @@ rules for this are not known; what is seen of it is that items at rest stay at r
   upper half is sunk in, or that it lies under by no more than 2 units with nothing as near
   below it, if that takes 6 units or less and there is room. One in a solid with no such way
   up (the compartment of a desk whose collision is one block, a sink solid to its rim) or
-  over nothing (indoors, 20,000 units down) is **held**: a fixed body, until the player or
+  over nothing (20,000 units down; outdoors once that square's ground is loaded) is **held**: a fixed body, until the player or
   a mod takes hold of it, or a fixed thing it touches is removed (`ref_held_in_place`);
   when that is only disabled, it sleeps on in the air (§4.3.1).
 - **After every step** (`keep_sides`) the way of the middle of each convex part of every
@@ -1535,12 +1535,21 @@ rules for this are not known; what is seen of it is that items at rest stay at r
   through is put back where it was before the step, over the surface, without the speed into
   it and without its spin; from the third time within 30 steps it is moved out whole, and held
   after the 24th or where there is no room. Ways under 0.1 units add up, and are tested every
-  16 steps. A placed item that falls faster than 300 units/s indoors with nothing under
+  16 steps. A placed item that falls faster than 300 units/s with nothing under
   it is put back where the level data has it, and held.
+
+- **References have their contact shells** (`CollisionObject::shell` times the scale) as rapier
+  contact skins, statics and loose bodies alike, so a loose body rests on its own and the other's
+  as the game's do. A placed item that lies closer keeps the room it was placed with (`fit_shell`:
+  a thinner shell of its own, a negative one where it has less room than the other's), found when it
+  or what is round it is added; once it has been clear of everything it has a whole one.
+  So nothing is pushed apart that the level data has touching. Ragdolls' and gore's own shapes have no
+  shell; they rest on the statics'. The character controller goes by the same shells as before (§6.2).
+  **`NVF_PHYS_SHELLS=0`** (read once) takes them away again.
 
 It is for references' loose bodies. Ragdolls and gore have continuous collision against
 everything, vehicles and jointed clutter their own holds (§4.3.1), and what is carried goes where it
-is carried. **`NVF_PHYS_SIDES=0`** (read once) turns all three off.
+is carried. **`NVF_PHYS_SIDES=0`** (read once) turns all of it off, the shells too.
 
 ## 6. Character controller and capture questions
 
