@@ -689,6 +689,14 @@ impl Game<'_> {
     /// Allies of actors in a fight take it up (module notes): called after a round of
     /// measurements, before [`Game::settle_awareness`]. Returns how many joined.
     pub fn call_allies(&mut self) -> usize {
+        self.call_allies_asking(|_, _| Vec::new())
+    }
+
+    /// [`Game::call_allies`], with who would attack whom among the possible helpers and
+    /// all the foes asked of `ask` at once, for it to answer on several threads
+    /// ([`Game::round_hostility`]); what it leaves out is worked out here when it is
+    /// needed. Asked in a detection round only.
+    pub fn call_allies_asking(&mut self, ask: impl FnOnce(&Game, &[(FormId, FormId)]) -> Vec<((FormId, FormId), bool)>) -> usize {
         let mut fights: Vec<(FormId, Foes)> = self
             .awareness
             .actors
@@ -735,8 +743,21 @@ impl Game<'_> {
         }
         // What the answers below rest on is kept until this step and the next end: how the
         // helpers stand to each victim rebuilt both actors' faction lists for every pair.
-        let concerned: BTreeSet<FormId> = fights.iter().map(|(victim, _)| *victim).chain(fights.iter().filter_map(|(victim, _)| watching.get(victim)).flatten().copied()).collect();
+        let helpers: BTreeSet<FormId> = fights.iter().filter_map(|(victim, _)| watching.get(victim)).flatten().copied().collect();
+        // The foes of all of them.
+        let everybody: BTreeSet<FormId> = fights.iter().flat_map(|(_, foes)| foes).map(|&(foe, _)| foe).collect();
+        let concerned: BTreeSet<FormId> = fights.iter().map(|(victim, _)| *victim).chain(helpers.iter().copied()).collect();
         self.keep_hostility_afresh(concerned);
+        if self.detection_round.is_some() {
+            let able = helpers.iter().copied().filter(|&h| h != FormId::PLAYER_REF && !self.is_dead(h));
+            let pairs: Vec<(FormId, FormId)> = able.flat_map(|h| everybody.iter().map(move |&foe| (h, foe))).filter(|&(h, foe)| h != foe && !self.provocations.holds(h, foe)).collect();
+            if !pairs.is_empty() {
+                let foes: Vec<FormId> = everybody.iter().copied().collect();
+                self.prepare_round_hostility(&foes);
+                let answers = ask(self, &pairs);
+                self.keep_round_hostility(answers);
+            }
+        }
         let mut helper_of: HashMap<FormId, (i64, bool)> = HashMap::new();
         // Who would attack whom, worked out once per pair while no grudge is added: a
         // grudge is the only thing this loop changes that it depends on (`Game::would_attack`),
@@ -748,7 +769,7 @@ impl Game<'_> {
         // their victim is; kept as long as `attacks`. In a battle that goes on, nearly
         // everybody fights all of them already: with none left, a helper need not be led
         // past every foe again for every comrade it sees.
-        let all_foes: BTreeSet<FormId> = fights.iter().flat_map(|(_, foes)| foes).map(|f| f.0).collect();
+        let all_foes = everybody;
         let mut open_foes: HashMap<FormId, Vec<FormId>> = HashMap::new();
         for (victim, mut foes) in fights {
             // Nor before it has the target a script's StartCombat gave it (#10064).
@@ -756,8 +777,11 @@ impl Game<'_> {
             if foes.is_empty() {
                 continue;
             }
-            let watchers = watching.get(&victim).cloned().unwrap_or_default();
-            for helper in watchers {
+            let Some(watchers) = watching.get(&victim) else { continue };
+            for &helper in watchers {
+                if open_foes.get(&helper).is_some_and(Vec::is_empty) {
+                    continue;
+                }
                 if helper == FormId::PLAYER_REF || self.is_dead(helper) || !self.present(helper) || self.combat_disabled(helper) {
                     continue;
                 }

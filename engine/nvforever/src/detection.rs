@@ -624,6 +624,15 @@ const RAY_CHUNK: usize = 16;
 const PARALLEL_HOSTILITY: usize = 256;
 const HOSTILITY_CHUNK: usize = 256;
 
+/// `Game::round_hostility` of every pair of `asks` it can say it for.
+fn hostilities(g: &fnv_game::game::Game, asks: &[(FormId, FormId)]) -> Vec<((FormId, FormId), bool)> {
+    let answer = |chunk: &[(FormId, FormId)]| chunk.iter().filter_map(|&(a, b)| g.round_hostility(a, b).map(|h| ((a, b), h))).collect::<Vec<_>>();
+    if asks.len() < PARALLEL_HOSTILITY {
+        return answer(asks);
+    }
+    asks.par_chunk_map(ComputeTaskPool::get(), HOSTILITY_CHUNK, |_, chunk| answer(chunk)).into_iter().flatten().collect()
+}
+
 /// [`clear_sight`] for every (from, to) of `rays`, in order; the rays are cast on the
 /// compute pool at once (the queries are read-only). A 50-a-side battle asked some
 /// 20,000 lines of sight a measurement [observed: CPU profile, 2026-10-23].
@@ -1269,10 +1278,7 @@ fn measure(
             let ids: Vec<FormId> = people.iter().map(|p| FormId(p.id)).collect();
             g.prepare_round_hostility(&ids);
             let asks: Vec<(FormId, FormId)> = ordered.iter().filter(|&&(i, _)| i != 0).map(|&(i, j)| (FormId(people[i].id), FormId(people[j].id))).collect();
-            let shared: &fnv_game::game::Game = g;
-            let answer = |chunk: &[(FormId, FormId)]| chunk.iter().filter_map(|&(a, b)| shared.round_hostility(a, b).map(|h| ((a, b), h))).collect::<Vec<_>>();
-            let answers: Vec<((FormId, FormId), bool)> =
-                if asks.len() < PARALLEL_HOSTILITY { answer(&asks) } else { asks.par_chunk_map(ComputeTaskPool::get(), HOSTILITY_CHUNK, |_, chunk| answer(chunk)).into_iter().flatten().collect() };
+            let answers = hostilities(g, &asks);
             g.keep_round_hostility(answers);
         }
         // The lines of sight, cast at once (`sights`): the detector's eyes to the target's
@@ -1506,7 +1512,7 @@ fn measure(
             }
         }
         // Allies that see one of their own fighting take up the fight (Assistance).
-        g.call_allies();
+        g.call_allies_asking(hostilities);
         g.settle_awareness();
         // Who started fighting alarms its comrades near it (`fnv_game::combat_group`); only those measured here: drawn (the loaded area).
         let near: std::collections::BTreeMap<FormId, [f32; 3]> = people.iter().map(|p| (FormId(p.id), p.feet)).collect();

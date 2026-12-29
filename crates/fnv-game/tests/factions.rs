@@ -1032,8 +1032,9 @@ fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
     ];
     let f = fixture();
     let (mut joins, mut cowards, mut dangers) = (0, 0, 0);
+    let asked = std::cell::Cell::new(0);
     for seed in 0..300u64 {
-        let run = |in_round: bool| {
+        let run = |in_round: bool, at_once: bool| {
             let mut g = random_battle(&f, seed, &ACTORS);
             let mut joined = Vec::new();
             // The second time finds the grudges of the first.
@@ -1042,7 +1043,9 @@ fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
                     g.begin_detection_round();
                     g.end_detection_hostility();
                 }
-                joined.push(g.call_allies());
+                // As the engine does it: answered on other threads before they are needed.
+                let ask = |g: &Game, pairs: &[(FormId, FormId)]| pairs.iter().filter_map(|&(a, b)| Some(((a, b), g.round_hostility(a, b)?))).collect::<Vec<_>>();
+                joined.push(if at_once { g.call_allies_asking(|g, pairs| { asked.set(asked.get() + pairs.len()); ask(g, pairs) }) } else { g.call_allies() });
                 // Nothing kept outlasts the step: the rest of the round reads afresh.
                 let kept: Vec<bool> = ACTORS.iter().flat_map(|&a| ACTORS.map(|b| (a, b))).map(|(a, b)| g.would_attack(FormId(a), FormId(b))).collect();
                 g.end_detection_round();
@@ -1051,12 +1054,14 @@ fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
             }
             (joined, g.provocations.grudges.clone(), g.provocations.stayed_out.clone(), g.provocations.take_notes(), g.awareness.actors.clone())
         };
-        let (kept, afresh) = (run(true), run(false));
+        let (kept, afresh) = (run(true, false), run(false, false));
         assert_eq!(kept, afresh, "seed {seed}");
+        assert_eq!(kept, run(true, true), "seed {seed}, asked at once");
         joins += kept.0.iter().sum::<usize>();
         cowards += kept.2.len();
         dangers += kept.1.values().filter(|g| matches!(g.why, Why::Assault)).count().saturating_sub(3);
     }
+    assert!(asked.get() > 10_000, "{} pairs asked at once", asked.get());
     assert!(joins > 1000 && cowards > 100 && dangers > 10, "too little happened: {joins} joins, {cowards} cowards, {dangers} dangers");
 }
 
