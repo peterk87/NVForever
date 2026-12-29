@@ -445,7 +445,50 @@ pub fn landing_beside(feet: [f32; 3], yaw: f32) -> [f32; 3] {
 
 /// A trip waiting for the Pip-Boy to go away.
 #[derive(Resource, Default)]
-pub struct Pending(Option<Trip>);
+pub struct Pending(Option<Trip>, Option<(u32, Travel)>);
+
+impl Pending {
+    /// [design] Only a trip that cleared the hook and the final checks. Keep the
+    /// destination visible to the renderer on the frame depart takes it too.
+    pub fn approved(&self) -> Option<(u32, Travel)> {
+        self.0.map(|t| (t.marker, t.travel)).or(self.1)
+    }
+}
+
+impl DataState {
+    /// The actual World Map selection. A refusal or a marker placement covers it.
+    pub fn travel_interest(&self, pip: &crate::pipboy::PipBoy) -> Option<(u32, bool)> {
+        if !pip.open() || pip.page != crate::pipboy::Page::Data || pip.tab() != super::WORLD {
+            return None;
+        }
+        match self.popup.as_ref().map(|p| &p.ask) {
+            Some(Ask::Travel(id)) => Some((*id, true)),
+            Some(_) => None,
+            None => self.cursor_marker.map(|id| (id, false)),
+        }
+    }
+
+    /// [design] A hint only. Read the link override as Game::linked_ref does,
+    /// without swapping in the live world or running a travel handler. Moving
+    /// teammates have no fixed destination. Approval resolves everything again.
+    pub fn travel_hint(&self, marker: u32, sim: &SimState, script: Option<&ScriptState>, mates: Option<&crate::coop_mates::SocialMates>) -> Option<(u32, [f32; 3])> {
+        if mates.is_some_and(|m| m.mates.iter().any(|x| x.reference == marker)) {
+            return None;
+        }
+        let m = self.find_marker(marker)?;
+        if !travel_target(self, script, m) {
+            return None;
+        }
+        if super::is_codemod_marker(marker) {
+            return Some((m.world, m.pos));
+        }
+        let id = FormId(marker);
+        let placed = sim.refs.get(id)?;
+        let link = script.and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.jip2.links.get(&id).copied()).or(placed.linked);
+        let dest = link.and_then(|l| sim.refs.get(l)).unwrap_or(placed);
+        Some((sim.refs.world_of(dest.cell?)?.0, dest.pos))
+    }
+}
 
 /// A short fast travel under the player's Improved Weather tweak: the sky keeps its weather
 /// through the next change it would make (nvforever `sky`), then clears this.
@@ -454,6 +497,7 @@ pub struct WeatherHold(pub bool);
 
 #[derive(Debug, Clone, Copy)]
 struct Trip {
+    marker: u32,
     travel: Travel,
     /// How far the trip goes, units (the player's Improved Weather tweak).
     distance: f32,
@@ -580,7 +624,7 @@ pub fn go(
         let hours = trip_hours(tweaks.as_ref().is_some_and(|t| t.no_travel_time), co_op, distance, speed, scale);
         info!("fast travel: to player {} ({}): arrive beside it at {feet:?} ({}), {distance:.0} units away, {hours:.2} hours on the clock", x.name, FormId(marker), x.interior.map_or("outdoors", |_| "into its interior"));
         let travel = Travel { world, interior: x.interior, feet, heading_deg: x.yaw.to_degrees().rem_euclid(360.0), pitch_deg: None };
-        pending.0 = Some(Trip { travel, distance, to: marker, cell, rot: [0.0, 0.0, x.yaw], hours });
+        pending.0 = Some(Trip { marker, travel, distance, to: marker, cell, rot: [0.0, 0.0, x.yaw], hours });
         menu.write(MenuInput(Command::Close));
         return;
     }
@@ -618,7 +662,7 @@ pub fn go(
             info!("fast travel: one {} taken for the trip (tweak)", sim.name(b).as_deref().unwrap_or("bottle"));
         }
     }
-    pending.0 = Some(Trip { travel, distance, to: dest_id, cell: dest_cell, rot: dest_rot, hours });
+    pending.0 = Some(Trip { marker, travel, distance, to: dest_id, cell: dest_cell, rot: dest_rot, hours });
     menu.write(MenuInput(Command::Close));
 }
 
@@ -639,6 +683,9 @@ pub fn depart(
     screen: Option<ResMut<crate::loading::Loading>>,
     (tweaks, hold): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<WeatherHold>>),
 ) {
+    if pending.1.is_some() {
+        pending.1 = None;
+    }
     if *state.get() != PlayState::Playing {
         return;
     }
@@ -648,6 +695,7 @@ pub fn depart(
     if let Some(mut s) = screen {
         s.arriving = true;
     }
+    pending.1 = Some((t.marker, t.travel));
     travel.write(TravelRequest(t.travel));
     // The player's Improved Weather tweak: a short trip keeps the weather [design:
     // docs/design/tweaks.md].
