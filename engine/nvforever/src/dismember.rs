@@ -32,7 +32,8 @@
 //!   activating one searches it. The explosion's and the blood's particle emitters ride
 //!   on the stump's bone from there on ([`stump_node`], `ExplosionFx::stump`,
 //!   `crate::shot_fx`), so the wound keeps bleeding as the body falls (#9455); what they
-//!   gave off, their models and the pieces do not.
+//!   gave off, their models and the pieces do not. Where no physics is loaded the pieces
+//!   fall by themselves ([`afar`]).
 
 use bevy::camera::visibility::DynamicSkinnedMeshBounds;
 use bevy::light::NotShadowCaster;
@@ -61,9 +62,15 @@ use crate::locomotion::{Dying, Locomotion};
 use crate::ragdoll::Corpse;
 use crate::world::WorldRoot;
 
+mod afar;
+use afar::{no_physics_at, Afar, PieceBody};
+
 /// Gore pieces at once, most (`iDebrisMaxCount` when the masters set it; they do not
 /// [observed]) [hypothesis: 64].
 pub const MAX_PIECES: usize = 64;
+/// Pieces lying where no physics is loaded, most: a body torn apart there leaves nothing else
+/// to be seen [design].
+const MAX_AFAR: usize = 128;
 
 /// A piece's start speed range (units per second), its spin (radians per second) and its
 /// mass (kg) [design].
@@ -133,6 +140,11 @@ struct GorePiece {
     part: Option<u16>,
     /// Laid by an OnLoad block: the loading screen waits for it ([`dressing_busy`]).
     dressing: bool,
+    body: PieceBody,
+    /// Without a body in the physics, which is not loaded where it is ([`afar`]).
+    afar: Option<Afar>,
+    /// Where its actor stood, if it was thrown from one.
+    feet: Option<Vec3>,
 }
 
 /// Physics steps before a laid piece's stillness counts: it starts still and drops from
@@ -152,6 +164,14 @@ struct Landed {
     thrown: u32,
     from_corpse: Vec<f32>,
     pieces: Vec<(f32, f32, Vec3)>,
+}
+
+impl Landed {
+    /// One piece fewer to be measured. Whether none is left.
+    fn one_less(&mut self) -> bool {
+        self.thrown = self.thrown.saturating_sub(1);
+        self.thrown == 0
+    }
 }
 
 #[derive(Resource)]
@@ -193,21 +213,30 @@ struct Gore {
     /// Pieces taken away whose bodies are not in the current place's physics: in that of the
     /// place left through a seamless door ([`take_astray`]).
     astray: Vec<u32>,
+    /// The pieces without a body ([`GorePiece::afar`]).
+    afar: HashSet<u32>,
     parts_dropped: u32,
 }
 
 impl Gore {
-    /// Take away the oldest pieces past [`MAX_PIECES`], severed parts last.
+    /// Take away the oldest pieces past [`MAX_PIECES`], severed parts last. Those lying about
+    /// without a body cost the physics nothing and have a number of their own, [`MAX_AFAR`].
     fn make_room(&mut self, commands: &mut Commands, phys: &mut PhysState) {
-        while self.pieces.len() > MAX_PIECES {
-            let oldest = self.pieces.iter().position(|p| !self.parts.values().any(|q| q.0 == p.0)).unwrap_or(0);
-            let (id, e) = self.pieces[oldest];
-            self.take_away(id, e, commands, phys);
+        for (afar, most) in [(false, MAX_PIECES), (true, MAX_AFAR)] {
+            loop {
+                let of_these = || self.pieces.iter().enumerate().filter(|(_, p)| self.afar.contains(&p.0) == afar);
+                if of_these().count() <= most {
+                    break;
+                }
+                let Some((oldest, _)) = of_these().find(|(_, p)| !self.parts.values().any(|q| q.0 == p.0)).or_else(|| of_these().next()) else { break };
+                let (id, e) = self.pieces[oldest];
+                self.take_away(id, e, commands, phys);
+            }
         }
     }
 
     fn take_away(&mut self, id: u32, e: Entity, commands: &mut Commands, phys: &mut PhysState) {
-        if !phys.world.remove_gore(id) {
+        if !self.afar.remove(&id) && !phys.world.remove_gore(id) {
             self.astray.push(id);
         }
         commands.entity(e).try_despawn();
@@ -237,6 +266,7 @@ impl Default for Gore {
             falling: Vec::new(),
             leaving: Vec::new(),
             astray: Vec::new(),
+            afar: HashSet::new(),
             parts_dropped: 0,
         }
     }
@@ -1017,7 +1047,7 @@ fn drop_part(
     });
     // It starts still or nearly: it lies only once it has had the steps to fall.
     let laid = Some(phys.world.steps());
-    let holder = commands.spawn((Transform::from_translation(p).with_rotation(turn), Visibility::Inherited, ChildOf(root), GorePiece { id, actor: rig.reference, settled: false, start: p, bound: true, laid, part: Some(location), dressing: matches!(blow, Some((None, _))) })).id();
+    let holder = commands.spawn((Transform::from_translation(p).with_rotation(turn), Visibility::Inherited, ChildOf(root), GorePiece { id, actor: rig.reference, settled: false, start: p, bound: true, laid, part: Some(location), dressing: matches!(blow, Some((None, _))), body: PieceBody { half, center, mass }, afar: None, feet: None })).id();
     let shapes = loose.len();
     let mut bones: HashMap<usize, Entity> = HashMap::new();
     for l in loose {
@@ -1121,7 +1151,7 @@ fn throw_gore(
     combat: Res<Combat>,
     sim: Res<nvf_play::sim::SimState>,
     sfx: Option<Res<Sfx>>,
-    rigs: Query<&ActorRig>,
+    rigs: Query<(Entity, &ActorRig)>,
     globals: Query<&GlobalTransform>,
     root: Query<Entity, With<WorldRoot>>,
     mut models: ModelCtx,
@@ -1136,7 +1166,7 @@ fn throw_gore(
     for (e, tries) in due {
         let Some(data) = combat.forms.body_parts.get(&e.data) else { continue };
         let Some(part) = data.parts.get(e.part) else { continue };
-        let rig = rigs.iter().find(|r| r.reference == e.form_id);
+        let (actor, rig) = rigs.iter().find(|(_, r)| r.reference == e.form_id).unzip();
         // The gore bone (`NAM4`, else the part's node), else the hit's point. The blood
         // spout and the explosion go at the bone's gore offset, in the bone's axes
         // [documented: GECK wiki Body Part, "translation of the blood spurt relative to the
@@ -1232,18 +1262,19 @@ fn throw_gore(
         // The pieces, at the size the actor is drawn: the reference's scale times a
         // creature's base scale (#1587: giant ants threw pieces at a full ant's size).
         let actor_scale = sim.ref_scale(e.form_id) * rig.map_or(1.0, |r| r.base_scale);
-        let (thrown, farthest, lowest) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, e.form_id, origin, frame, actor_scale, &wanted, &loaded, (!e.dressing).then_some(Vec3::from(e.dir)), true);
+        let (thrown, farthest, lowest) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, e.form_id, origin, frame, actor_scale, &wanted, &loaded, (!e.dressing).then_some(Vec3::from(e.dir)), true, actor.and_then(|a| globals.get(a).ok()).map(|g| game_pose(g).0));
         gore.thrown += thrown;
         gore.landed.entry(e.form_id).or_default().thrown += thrown;
         gore.make_room(&mut commands, &mut phys);
         let what = if e.exploded { "exploded" } else { "severed" };
         info!(
-            "dismember: gore for {:08X} {} {what}: {thrown} pieces{}{}{} at ({:.0}, {:.0}, {:.0}); the pieces start within {farthest:.0} units of {} at ({:.0}, {:.0}, {:.0}){}",
+            "dismember: gore for {:08X} {} {what}: {thrown} pieces{}{}{}{} at ({:.0}, {:.0}, {:.0}); the pieces start within {farthest:.0} units of {} at ({:.0}, {:.0}, {:.0}){}",
             e.form_id,
             part.name.as_deref().unwrap_or("part"),
             replacement.map_or(String::new(), |m| format!(" ({m} and {} debris)", wanted.len() - 1)),
             if explosion.is_some() && !e.dressing { ", explosion" } else { "" },
             if e.dressing { ", laid down as its place loaded" } else { "" },
+            if thrown > 0 && no_physics_at(&phys, origin.to_array()) { ", falling by themselves (no physics there)" } else { "" },
             at.x,
             at.y,
             at.z,
@@ -1259,7 +1290,7 @@ fn throw_gore(
 /// Throw the pieces of `wanted` (model path and scale, `loaded` their models) as physics
 /// bodies of `owner`'s: placed at `origin` in `frame` times `scale`, flying out along
 /// `dir` and up, spinning; with no `dir` laid down still, to drop where they are
-/// ([`Dismembered::dressing`]). The pieces thrown, the farthest one's start from `origin` and
+/// ([`Dismembered::dressing`]). `feet`: where the actor stands. The pieces thrown, the farthest one's start from `origin` and
 /// the lowest one's height.
 #[allow(clippy::too_many_arguments)]
 fn throw_pieces(
@@ -1276,6 +1307,7 @@ fn throw_pieces(
     loaded: &[Option<Arc<PreparedModel>>],
     dir: Option<Vec3>,
     bound: bool,
+    feet: Option<Vec3>,
 ) -> (u32, f32, f32) {
     let mut thrown = 0;
     let mut farthest = 0.0f32;
@@ -1295,18 +1327,15 @@ fn throw_pieces(
             let speed = PIECE_SPEED.0 + (PIECE_SPEED.1 - PIECE_SPEED.0) * gore.rng.next_f32();
             let spin = random_dir(&mut gore.rng) * PIECE_SPIN * gore.rng.next_f32();
             let (speed, spin) = if dir.is_some() { (speed, spin) } else { (0.0, Vec3::ZERO) };
-            phys.world.add_gore(&GoreStart {
-                id,
-                actor: owner,
-                translation: t.to_array(),
-                rotation: rows(Mat3::from_quat(q)),
-                half_extents: (Vec3::from(half) * k).to_array(),
-                center: (Vec3::from(center) * k).to_array(),
-                linvel: (d * speed).to_array(),
-                angvel: spin.to_array(),
-                mass: PIECE_MASS,
-            });
-            let holder = commands.spawn((Transform::from_translation(t).with_rotation(q).with_scale(Vec3::splat(k)), Visibility::Inherited, ChildOf(world_root), GorePiece { id, actor: owner, settled: false, start: t, bound, laid: dir.is_none().then(|| phys.world.steps()), part: None, dressing: dir.is_none() })).id();
+            let body = PieceBody { half: Vec3::from(half) * k, center: Vec3::from(center) * k, mass: PIECE_MASS };
+            let flight = Afar { linvel: d * speed, angvel: spin, lying: false };
+            let afar = no_physics_at(phys, t.to_array()).then_some(flight);
+            if afar.is_some() {
+                gore.afar.insert(id);
+            } else {
+                phys.world.add_gore(&gore_start(id, owner, (t, q), &body, &flight));
+            }
+            let holder = commands.spawn((Transform::from_translation(t).with_rotation(q).with_scale(Vec3::splat(k)), Visibility::Inherited, ChildOf(world_root), GorePiece { id, actor: owner, settled: false, start: t, bound, laid: dir.is_none().then(|| phys.world.steps()), part: None, dressing: dir.is_none(), body, afar, feet })).id();
             farthest = farthest.max(t.distance(origin));
             lowest = lowest.min(t.z);
             for (rel, si) in shapes {
@@ -1360,11 +1389,26 @@ fn throw_object_debris(
         // Debris that outlives its reference (a blown-up turret's, which is removed) belongs
         // to nobody: the crosshair names no piece of it and it opens no inventory [design].
         let owner = if d.outlives { 0 } else { d.reference.0 };
-        let (thrown, farthest, _) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, owner, at, Mat3::IDENTITY, 1.0, &wanted, &loaded, Some(Vec3::ZERO), !d.outlives);
+        let (thrown, farthest, _) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, owner, at, Mat3::IDENTITY, 1.0, &wanted, &loaded, Some(Vec3::ZERO), !d.outlives, None);
         gore.thrown += thrown;
         gore.make_room(&mut commands, &mut phys);
         let who = if d.outlives { "turret death" } else { "destroyed" };
         info!("{who}: {} throws {thrown} debris pieces of {} (within {farthest:.0} units of ({:.0}, {:.0}, {:.0}))", d.reference, d.debris, at.x, at.y, at.z);
+    }
+}
+
+/// A piece's body for the physics, at `at` and turned so, moving as `flight` says.
+fn gore_start(id: u32, actor: u32, (at, turn): (Vec3, Quat), body: &PieceBody, flight: &Afar) -> GoreStart {
+    GoreStart {
+        id,
+        actor,
+        translation: at.to_array(),
+        rotation: rows(Mat3::from_quat(turn)),
+        half_extents: body.half.to_array(),
+        center: body.center.to_array(),
+        linvel: flight.linvel.to_array(),
+        angvel: flight.angvel.to_array(),
+        mass: body.mass,
     }
 }
 
@@ -1433,7 +1477,18 @@ fn piece_box(meshes: &Assets<Mesh>, pm: &PreparedModel, shapes: &[(Affine3A, usi
 /// Pieces follow their bodies; a piece whose actor is no longer loaded goes.
 /// When all of an actor's pieces have come to rest, one log line tells how far from its
 /// corpse (the mass centre of its ragdoll's trunk) they lie.
-fn move_pieces(mut commands: Commands, mut pieces: Query<(Entity, &mut GorePiece, &mut Transform)>, rigs: Query<(&ActorRig, Option<&InheritedVisibility>)>, mut phys: ResMut<PhysState>, mut gore: ResMut<Gore>, mut despawned: RemovedComponents<GorePiece>) {
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn move_pieces(
+    mut commands: Commands,
+    mut pieces: Query<(Entity, &mut GorePiece, &mut Transform, Option<&ChildOf>)>,
+    rigs: Query<(&ActorRig, Option<&InheritedVisibility>)>,
+    mut phys: ResMut<PhysState>,
+    mut gore: ResMut<Gore>,
+    mut despawned: RemovedComponents<GorePiece>,
+    roots: Query<(), With<WorldRoot>>,
+    (time, streamer, world): (Option<Res<Time>>, Option<Res<crate::world::Streamer>>, Option<Res<crate::world::WorldData>>),
+    heights: Local<fnv_world::land::HeightCache>,
+) {
     // Gone with the root of its place: its body too.
     for e in despawned.read() {
         if let Some(&(id, _)) = gore.pieces.iter().find(|p| p.1 == e) {
@@ -1445,10 +1500,48 @@ fn move_pieces(mut commands: Commands, mut pieces: Query<(Entity, &mut GorePiece
     }
     // Per actor, whether it is there to see (not disabled by a script).
     let loaded: HashMap<u32, bool> = rigs.iter().map(|(r, vis)| (r.reference, vis.is_none_or(|v| v.get()))).collect();
+    let land = |x: f32, y: f32| world.as_deref().and_then(|w| crate::actor_feet::land_height_in(&heights, w, w.world, x, y));
+    let drawn = |at: Vec3| streamer.as_deref().is_some_and(|s| s.loaded.contains_key(&fnv_world::cell_of(at.x, at.y)));
     let mut gone = Vec::new();
-    for (e, mut p, mut t) in &mut pieces {
+    // Pieces given a body, and pieces whose body went.
+    let (mut given, mut let_go) = (0, 0);
+    for (e, mut p, mut t, parent) in &mut pieces {
         if p.bound && !loaded.get(&p.actor).is_some_and(|seen| *seen || p.part.is_none()) {
             gone.push((p.id, e));
+            continue;
+        }
+        if let Some(mut flight) = p.afar {
+            // (Not in the place left through a seamless door: the physics is another's.)
+            if phys.space != nvf_play::phys::cells::Space::Exterior || !parent.is_some_and(|c| roots.contains(c.parent())) {
+                continue;
+            }
+            if phys.ready_at(t.translation.to_array()) {
+                // The physics has come to where it is: a body from here on, not under the
+                // physics' own ground.
+                let at = t.translation;
+                let low = phys.terrain_z(at.x, at.y).map_or(at.z, |g| p.body.height_on(g, t.rotation));
+                let start = gore_start(p.id, p.actor, (at.with_z(at.z.max(low)), t.rotation), &p.body, &flight);
+                phys.world.add_gore(&start);
+                gore.afar.remove(&p.id);
+                p.afar = None;
+                given += 1;
+            } else if !drawn(t.translation) {
+                gore.lost += 1;
+                gone.push((p.id, e));
+            } else if !flight.lying {
+                let dt = time.as_ref().map_or(0.0, |t| t.delta_secs()).min(0.1);
+                let (feet, start) = (p.feet, p.start);
+                flight.fall(&mut t, &p.body, (phys.world.params.gravity, dt), p.dressing, |at| afar::ground(land, at, feet, start));
+                p.afar = Some(flight);
+                if flight.lying {
+                    if !p.settled && p.part.is_none() && gore.landed.get_mut(&p.actor).is_some_and(Landed::one_less) {
+                        let at = t.translation;
+                        info!("dismember: gore of {:08X} is down where no physics is loaded, the last piece at ({:.0}, {:.0}, {:.0})", p.actor, at.x, at.y, at.z);
+                        gore.landed.remove(&p.actor);
+                    }
+                    (p.settled, p.laid) = (true, None);
+                }
+            }
             continue;
         }
         // (Its body may be in the world of the place left through a seamless door.)
@@ -1457,12 +1550,22 @@ fn move_pieces(mut commands: Commands, mut pieces: Query<(Entity, &mut GorePiece
         // seen, and its body would stay until its actor unloads (#3026: a player's log had
         // pieces at rest 7,000 to 700,000 units from the corpse).
         let at = s.translation;
+        let still = s.sleeping || Vec3::from(s.linvel).length() < 1.0;
+        // The physics has let go of the square it is in, which is still drawn: it goes on
+        // without, and stays lying if it did.
+        if no_physics_at(&phys, at) && drawn(Vec3::from(at)) && lost_piece(true, land(at[0], at[1]), at[2]).is_none() {
+            phys.world.remove_gore(p.id);
+            gore.afar.insert(p.id);
+            p.afar = Some(Afar { linvel: Vec3::from(s.linvel), angvel: Vec3::ZERO, lying: p.settled || (still && p.laid.is_none()) });
+            let_go += 1;
+            continue;
+        }
         if let Some(why) = lost_piece(phys.ready_at(at), phys.terrain_z(at[0], at[1]), at[2]) {
             info!("dismember: gore piece {} of {:08X} {why} at ({:.0}, {:.0}, {:.0}): removed", p.id, p.actor, at[0], at[1], at[2]);
             gore.lost += 1;
             if !p.settled && p.part.is_none() {
                 if let Some(entry) = gore.landed.get_mut(&p.actor) {
-                    entry.thrown = entry.thrown.saturating_sub(1);
+                    entry.one_less();
                 }
             }
             gone.push((p.id, e));
@@ -1473,7 +1576,6 @@ fn move_pieces(mut commands: Commands, mut pieces: Query<(Entity, &mut GorePiece
         let d = phys.world.drawn_gore_state(p.id, phys.draw_alpha()).unwrap_or(s);
         t.translation = Vec3::from(d.translation);
         t.rotation = Quat::from_mat3(&Mat3::from_cols_array(&d.rotation).transpose());
-        let still = s.sleeping || Vec3::from(s.linvel).length() < 1.0;
         if let Some(laid) = p.laid {
             if !laid_to_rest(laid, phys.world.steps(), still) {
                 continue;
@@ -1519,6 +1621,10 @@ fn move_pieces(mut commands: Commands, mut pieces: Query<(Entity, &mut GorePiece
     }
     for (id, e) in gone {
         gore.take_away(id, e, &mut commands, &mut phys);
+    }
+    if given + let_go > 0 {
+        info!("dismember: {given} gore pieces have a body as physics loads where they are, {let_go} lie on without one");
+        gore.make_room(&mut commands, &mut phys);
     }
 }
 
@@ -2235,6 +2341,79 @@ mod tests {
         }
         world.run_system_cached(move_pieces).unwrap();
         assert!(world.get_entity(holder).is_err() && world.resource::<Gore>().parts.is_empty() && !world.resource::<PhysState>().world.gore_pieces().any(|p| p == id));
+    }
+
+    /// A piece thrown where no physics is loaded, as the game steps it (#9144's distance): drawn
+    /// on its way down and lying there, with a body once physics has its square, without one
+    /// again when physics lets go of it, and gone with the square itself.
+    #[test]
+    fn a_piece_without_physics_stays_as_long_as_its_square_is_drawn() {
+        let mut world = World::new();
+        world.insert_resource(PhysState::default());
+        world.init_resource::<Gore>();
+        world.init_resource::<Time>();
+        let root = world.spawn(WorldRoot).id();
+        let mut streamer = crate::sky::cartographer_live_tests::test_streamer(None);
+        for square in [(0, 0), (0, -1), (-1, 0), (-1, -1)] {
+            streamer.loaded.insert(square, Entity::PLACEHOLDER);
+        }
+        world.insert_resource(streamer);
+        let body = PieceBody { half: Vec3::splat(2.0), center: Vec3::ZERO, mass: 0.5 };
+        let flight = Afar { linvel: Vec3::new(50.0, 0.0, 200.0), angvel: Vec3::X, lying: false };
+        let start = Vec3::new(10.0, 10.0, 100.0);
+        let piece = |id| GorePiece { id, actor: CHET, settled: false, start, bound: false, laid: None, part: None, dressing: false, body, afar: Some(flight), feet: None };
+        let e = world.spawn((Transform::from_translation(start), piece(7), ChildOf(root))).id();
+        let mut gore = world.resource_mut::<Gore>();
+        gore.pieces.push((7, e));
+        gore.afar.insert(7);
+        let step = |world: &mut World| {
+            world.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(50));
+            world.run_system_cached(move_pieces).unwrap();
+        };
+        let state = |world: &World| (world.get::<GorePiece>(e).unwrap().afar.map(|a| a.lying), world.resource::<PhysState>().world.gore_state(7).is_some());
+        step(&mut world);
+        assert!(world.get::<Transform>(e).unwrap().translation.z > start.z);
+        assert_eq!(state(&world), (Some(false), false));
+        for _ in 0..40 {
+            step(&mut world);
+        }
+        assert_eq!(state(&world), (Some(true), false));
+        let lies = world.get::<Transform>(e).unwrap().translation;
+        assert!(lies.x > start.x && (lies.z - start.z).abs() < 4.0, "{lies}");
+        // The player comes near, and goes again.
+        load_cells(&mut world.resource_mut::<PhysState>(), 0.0);
+        step(&mut world);
+        assert_eq!(state(&world), (None, true));
+        assert!(Vec3::from(world.resource::<PhysState>().world.gore_state(7).unwrap().translation).distance(lies) < 1.0);
+        world.resource_mut::<PhysState>().cells.clear();
+        step(&mut world);
+        assert_eq!(state(&world), (Some(true), false));
+        world.resource_mut::<crate::world::Streamer>().loaded.clear();
+        step(&mut world);
+        let gore = world.resource::<Gore>();
+        assert!(world.get_entity(e).is_err() && gore.pieces.is_empty() && gore.afar.is_empty() && gore.astray.is_empty());
+    }
+
+    /// Those lying about far off do not take the room of the pieces near by.
+    #[test]
+    fn pieces_without_physics_have_a_number_of_their_own() {
+        let mut world = World::new();
+        world.insert_resource(PhysState::default());
+        world.init_resource::<Gore>();
+        let mut state = bevy::ecs::system::SystemState::<(Commands, ResMut<Gore>, ResMut<PhysState>)>::new(&mut world);
+        let (mut commands, mut gore, mut phys) = state.get_mut(&mut world).unwrap();
+        let (near, far) = (MAX_PIECES as u32, MAX_AFAR as u32 + 3);
+        for id in 0..near + far {
+            let e = commands.spawn_empty().id();
+            gore.pieces.push((id, e));
+            if id >= near {
+                gore.afar.insert(id);
+            }
+        }
+        gore.make_room(&mut commands, &mut phys);
+        let left: Vec<u32> = gore.pieces.iter().map(|p| p.0).collect();
+        assert_eq!(left, (0..near).chain(near + 3..near + far).collect::<Vec<_>>());
+        assert!(gore.afar.len() == MAX_AFAR && gore.astray.is_empty());
     }
 
     /// What was left out is drawn again: with a new ragdoll to fall away with, and when the
