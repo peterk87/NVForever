@@ -1172,6 +1172,8 @@ fn pick_replacement<'a>(found: &'a [String], clip: &str, is_stock: impl Fn(&str)
 #[cfg(test)]
 mod override_prefetch_tests;
 
+mod weapon_clips_ahead;
+
 #[derive(Default)]
 struct PlayerOverrides {
     paths: Vec<String>,
@@ -3260,6 +3262,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, follow_power_armor, apply_script_clips, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, apply_itr_weapon_emissive.after(crate::actor_materials::pose_player))
             .add_systems(Update, toggle_iron_sights)
+            .add_systems(Update, weapon_clips_ahead::read_ahead.run_if(bevy::time::common_conditions::on_real_timer(weapon_clips_ahead::GAP)))
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
             .add_systems(
