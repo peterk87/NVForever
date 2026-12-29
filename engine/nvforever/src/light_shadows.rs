@@ -1922,7 +1922,10 @@ type EveryCasterFilter = (With<Mesh3d>, Without<NotShadowCaster>, Without<Skinne
 
 /// Shapes new this frame, or whose layers changed, not yet dynamic ([`classify_casters`]).
 type NewShapes<'a> = (Entity, Has<SkinnedMesh>, Option<&'a RenderLayers>);
-type NewShapesFilter = (With<Mesh3d>, Without<ShadowDynamic>, Or<(Added<Mesh3d>, Changed<RenderLayers>)>);
+type NewShapesFilter = (StillShapesFilter, Or<(Added<Mesh3d>, Changed<RenderLayers>)>);
+/// Every shape not yet dynamic. A plant never is: far away its leaves are on the unseen body's
+/// layer too (far_plants.rs), but they stand still.
+type StillShapesFilter = (With<Mesh3d>, Without<ShadowDynamic>, Without<crate::shadow_rate::TreePart>);
 
 /// An actor's or creature's rig root, and the player's ragdoll rig.
 type Rigs = Or<(With<crate::limbs::ActorRig>, With<crate::ragdoll::PlayerRig>)>;
@@ -1971,7 +1974,7 @@ fn classify_casters(
     mut commands: Commands,
     settings: Res<LightShadows>,
     new: Query<NewShapes, NewShapesFilter>,
-    every: Query<NewShapes, (With<Mesh3d>, Without<ShadowDynamic>)>,
+    every: Query<NewShapes, StillShapesFilter>,
     rigs: Query<Entity, NewRigs>,
     rigged: Query<(), Rigs>,
     parents: Query<&ChildOf>,
@@ -3060,7 +3063,7 @@ type CasterLists<'a> = (
     Option<&'a SpotLight>,
 );
 
-type Shapes<'a> = (&'a GlobalTransform, Option<&'a Aabb>, Has<LightFixture>, Option<&'a nvf_play::RefVisual>, Has<ShadowDynamic>, Has<SkinnedMesh>, Option<&'a RenderLayers>);
+type Shapes<'a> = (&'a GlobalTransform, Option<&'a Aabb>, Has<LightFixture>, Option<&'a nvf_play::RefVisual>, Has<ShadowDynamic>, Has<SkinnedMesh>, Option<&'a RenderLayers>, Has<crate::shadow_rate::TreePart>);
 
 /// Whether a caster in a light's list is a moving one ([`keeps_caster`]): marked
 /// [`ShadowDynamic`] or skinned. A shape with no bounds yet (`NoFrustumCulling` from its
@@ -3147,11 +3150,11 @@ fn skip_fixtures(
             let bit = 1u8 << face.min(7);
             let (into_cache, over_cache) = (to_static & bit != 0, composite & bit != 0);
             list.retain(|e| {
-                let Ok((st, aabb, marked, _, dynamic, skinned, layers)) = shapes.get(*e) else { return true };
+                let Ok((st, aabb, marked, _, dynamic, skinned, layers, plant)) = shapes.get(*e) else { return true };
                 // The body test comes first: it needs no bounds, and the body's first-person
                 // layers carry `NoFrustumCulling` (no `Aabb`) under occlusion culling and a
-                // loading screen.
-                if body_out && layers.is_some_and(|l| l.intersects(&body)) {
+                // loading screen. A far plant's leaves are on one of its layers (far_plants.rs).
+                if body_out && !plant && layers.is_some_and(|l| l.intersects(&body)) {
                     return false;
                 }
                 let dynamic = moving_caster(dynamic, skinned);

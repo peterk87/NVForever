@@ -277,6 +277,8 @@ pub struct TreePart {
     pub leaf_orders: Option<Arc<[Handle<Mesh>; LEAF_ORDERS]>>,
     /// Bark: the coarse wood for far away (far_plants.rs), when the run uses it.
     pub coarse: Option<Handle<Mesh>>,
+    /// Leaf cards: the meshes for far away (far_plants.rs), when the run uses them.
+    pub tiers: Option<Arc<far_plants::LeafTiers>>,
 }
 
 /// Headings around the trunk that leaf cards have a draw order for.
@@ -333,7 +335,7 @@ fn leaf_orders_on() -> bool {
 /// The index list of leaf cards (each `(first vertex, place)`, four vertices from the
 /// first) sorted for heading `k`: the cards furthest towards that heading from the
 /// cards' centre first.
-fn leaf_indices(cards: &[(u32, Vec3)], k: usize) -> Vec<u32> {
+pub(crate) fn leaf_indices(cards: &[(u32, Vec3)], k: usize) -> Vec<u32> {
     let n = cards.len().max(1) as f32;
     let centre = cards.iter().fold(Vec3::ZERO, |a, c| a + c.1) / n;
     let a = std::f32::consts::TAU * k as f32 / LEAF_ORDERS as f32;
@@ -455,7 +457,7 @@ fn build(
         // Wood of 3-sided branches hardly gets lighter: only a third fewer triangles are worth a
         // second mesh.
         let coarse = coarse.filter(|c| !c.indices.is_empty() && 3 * c.indices.len() <= 2 * g.indices.len()).map(|c| models.meshes.add(mesh_of(&c)));
-        parts.push(TreePart { mesh: models.meshes.add(mesh_of(&g)), material: PartMaterial::Bark(mat), aabb, leaf_orders: None, coarse });
+        parts.push(TreePart { mesh: models.meshes.add(mesh_of(&g)), material: PartMaterial::Bark(mat), aabb, leaf_orders: None, coarse, tiers: None });
     }
 
     if !g.leaves.is_empty() {
@@ -554,6 +556,7 @@ fn build(
             m.insert_indices(bevy::mesh::Indices::U32(leaf_indices(&cards, k)));
             models.meshes.add(m)
         });
+        let tiers = far_plants::parts().meshes.then(|| Arc::new(far_plants::leaf_tiers(&mesh, &cards, &mut models.meshes)));
         let mat = leaf_materials.add(LeafMaterial {
             base: StandardMaterial {
                 base_color_texture: Some(image),
@@ -566,7 +569,7 @@ fn build(
             },
             extension: LeafCards { wind: WindParams { crown, ..wind } },
         });
-        parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)), coarse: None });
+        parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)), coarse: None, tiers });
     }
     (!parts.is_empty()).then_some(TreeVisual { parts, scale })
 }
@@ -665,16 +668,13 @@ pub fn spawn(commands: &mut Commands, parent: Entity, v: &TreeVisual, rt: Mat4, 
             // and the sun's shadow from other objects is taken outside the crown
             // (`NVF_CROWN_SHADOW`, tree.wesl).
             PartMaterial::Leaves(m) => {
-                let mut leaves = commands.entity(parent);
-                match &p.leaf_orders {
-                    Some(orders) => leaves.with_child((
-                        common,
-                        MeshMaterial3d(m.clone()),
-                        bevy::light::NotShadowReceiver,
-                        LeafOrder { meshes: orders.clone(), current: 0 },
-                    )),
-                    None => leaves.with_child((common, MeshMaterial3d(m.clone()), bevy::light::NotShadowReceiver)),
-                };
+                let mut leaves = commands.spawn((common, MeshMaterial3d(m.clone()), bevy::light::NotShadowReceiver, ChildOf(parent)));
+                if let Some(orders) = &p.leaf_orders {
+                    leaves.insert(LeafOrder { meshes: orders.clone(), current: 0 });
+                }
+                if let Some(tiers) = &p.tiers {
+                    leaves.insert(far_plants::FarLeaves::new(tiers.clone()));
+                }
             }
         }
     }

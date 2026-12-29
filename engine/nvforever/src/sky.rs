@@ -3432,7 +3432,8 @@ pub struct Sun;
 
 /// Render layer of what casts a sun shadow without being seen: the sun casts from it and
 /// from the world's layer 0, and no camera draws it (the player's body in first person,
-/// `player_body.rs`). Layer 1 is the water's (`reflection::WATER_LAYER`).
+/// `player_body.rs`; far plants' leaves, `far_plants.rs`). Layer 1 is the water's
+/// (`reflection::WATER_LAYER`).
 pub const SHADOW_LAYER: usize = 2;
 
 /// Render layer of the player's first-person arms and their weapon: seen by the cameras,

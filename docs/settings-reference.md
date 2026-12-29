@@ -2622,10 +2622,11 @@ graphics preset leaves the switch off. Enhanced turns it on.
   outdoors. Not in the original. Takes effect at the next start.
 - In full: [design, #9713] SpeedTree plants of the loaded cells are drawn lighter with
   distance, all from the player's own files: from 3,072 game units with fewer and larger leaf
-  cards, from 4,500 with fewer triangles in the same branches. Nearer plants do not change, and
-  the sun's shadows keep every leaf card. Off by default and in every preset. Read once at the
-  start, so a change applies at the next start. The test aid `NVF_FAR_PLANTS` (`1` on, `0` off,
-  or some of `leaves,bark`) overrides the saved row for a run.
+  cards, from 4,500 with fewer triangles in the same branches, from 5,120 with smaller leaf
+  meshes. Nearer plants do not change, and shadows keep every leaf card. Off by default and in
+  every preset. Read once at the start, so a change applies at the next start. The test aid
+  `NVF_FAR_PLANTS` (`1` on, `0` off, or some of `leaves,bark,meshes`) overrides the saved row
+  for a run.
 - Registered in `engine/nvforever/src/far_plants.rs`
 
 ### `smooth-terrain`: Smooth terrain
