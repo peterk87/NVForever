@@ -1513,10 +1513,30 @@ fn simulate(time: Res<Time>, mut p: ResMut<Particles>) {
     p.most_alive = p.most_alive.max(alive);
 }
 
+// Sequences only time the forces here. With no forces, collisions
+// or trail samples the entire system can use one straight-line loop.
+fn free_flight(d: &ParticleSystemDef) -> bool {
+    d.gravity.is_empty() && d.bombs.is_empty() && d.drag.is_empty() && d.colliders.is_empty() && d.strip.is_none()
+}
+
+fn drift(particles: &mut Vec<Particle>, dt: f32) -> usize {
+    for q in particles.iter_mut() {
+        q.age += dt;
+        q.pos += q.vel * dt;
+        q.angle += q.spin * dt;
+    }
+    particles.retain(|q| q.age < q.life);
+    particles.len()
+}
+
 impl Live {
     /// [`simulate`] for this system: how many of its particles are alive afterwards.
     fn step(&mut self, dt: f32) -> usize {
         let d = &self.def;
+        static SIMPLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SIMPLE.get_or_init(|| !std::env::var("NVF_PARTICLE_DRIFT").is_ok_and(|v| v.trim() == "0")) && free_flight(d) {
+            return drift(&mut self.particles, dt);
+        }
         for q in &mut self.particles {
             q.age += dt;
             let at = q.born_at + q.age;
@@ -2122,6 +2142,20 @@ pub(crate) mod tests {
             trail,
             trail_clock: 0.0,
         }
+    }
+
+    #[test]
+    fn free_flight_keeps_spin_and_expires_at_the_lifetime() {
+        assert!(free_flight(&test_def(None)));
+        assert!(!free_flight(&test_def(Some(Strip { max_points: 4, step: 0.1 }))));
+        let mut q = test_particle(Vec3::X, Vec::new());
+        q.vel = Vec3::Y;
+        q.spin = -1.0;
+        let mut particles = vec![q];
+        assert_eq!(drift(&mut particles, 0.25), 1);
+        assert_eq!(particles[0].pos, Vec3::new(1.0, 0.25, 0.0));
+        assert_eq!(particles[0].angle.to_bits(), 0);
+        assert_eq!(drift(&mut particles, 0.5), 0);
     }
 
     /// The pre-buffer-reuse construction path, retained only as a differential oracle.
