@@ -3864,7 +3864,11 @@ not the original's behaviour; the code is `engine/nvforever/src/distant_objects.
   every wanted cell at rest and judged for now, and the same centre, radii, loaded and
   ring cell counts, block revision and overrides) returns after comparing those, with no
   pass over the cells; the summary's
-  milliseconds cover both of the feature's systems from their start. A
+  milliseconds cover both of the feature's systems from their start. A cell carrying full
+  models that waits for another's crossfade (one rebuilt cell at a time is judged without
+  its predecessor, above) is planned once, then again only when something its plan reads
+  changes: its list, the centre, the ratios, its block's answer, an override, room for a
+  refused model. A
   door's travel or a change of worldspace drops everything at once (behind the loading
   screen); going indoors or turning the distant LOD off hides everything at once and
   despawns it over the next frames in the loaded cells' bounded slices.

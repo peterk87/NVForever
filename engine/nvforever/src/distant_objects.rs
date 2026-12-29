@@ -75,11 +75,13 @@
 //!   (nothing under way, every wanted cell at rest and judged for now, the inputs the
 //!   same: centre, radii, the loaded cells' and the ring's counts and fades, the blocks'
 //!   revision, the overrides) returns after comparing them, without a pass over the cells;
-//!   the reported time covers both systems. A worker's fit is taken only while it is for
-//!   the centre and reach judged now. Going indoors
-//!   or turning the distant LOD off hides everything at once and despawns it over the next
-//!   frames, in the bounded slices the loaded cells use (`world::despawn_dying`); a travel
-//!   or another worldspace drops everything at once (behind the loading screen).
+//!   the reported time covers both systems. A cell that waits for another's crossfade
+//!   ([`rebuild_waits_for_credit`]) is planned once and then only when something its plan
+//!   reads changes. A worker's fit is taken only while it is for the centre and reach
+//!   judged now. Going indoors or turning the distant LOD off hides everything at once and
+//!   despawns it over the next frames, in the bounded slices the loaded cells use
+//!   (`world::despawn_dying`); a travel or another worldspace drops everything at once
+//!   (behind the loading screen).
 //! - **Fades** ([`distant_range`], [`fade_distant`]): a distant cell in a square drawn by
 //!   a loaded or ring cell draws the complement of that cell's fade step (the same
 //!   references in full) and is held at rest as the ring's cells are (`full_detail::hand_off`),
@@ -659,6 +661,27 @@ impl Retained {
     }
 }
 
+/// What a queued cell was planned from when it had to wait for the predecessor credit
+/// ([`rebuild_waits_for_credit`]). While another cell holds the credit and all of this is
+/// the same, planning it again would only find that it still waits. The rest a plan reads
+/// changes with an override alone, which forgets the wait ([`mark_overridden`]).
+#[derive(Debug)]
+struct CreditWait {
+    list: Arc<CellList>,
+    now: Stamp,
+    segment: Option<bool>,
+    /// The game runs (references disabled at the start are drawn too).
+    simulated: bool,
+    /// Its smallest refused model fits in the budget's room ([`rebuild_unneeded`]).
+    refused_fits: bool,
+}
+
+impl PartialEq for CreditWait {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.list, &o.list) && (self.now, self.segment, self.simulated, self.refused_fits) == (o.now, o.segment, o.simulated, o.refused_fits)
+    }
+}
+
 /// One drawn distant cell.
 #[derive(Debug)]
 pub struct CellState {
@@ -682,6 +705,8 @@ pub struct CellState {
     full_of: Retained,
     /// The smallest full model refused for the budget, if any ([`Choice::Budget`]).
     refused_min: Option<u64>,
+    /// Its rebuild was planned and waits for the predecessor credit.
+    credit_wait: Option<CreditWait>,
     /// The cell it replaces, until this one rests.
     old: Option<Old>,
     /// What its meshes' ranges were last given for ([`fade_distant`]).
@@ -1274,7 +1299,6 @@ pub fn stream(
             stopped = true;
             break;
         }
-        progressed = true;
         // Nearest first: a cell waits for its list.
         let Some(list) = st.listed.get(&c).cloned() else {
             if replaces {
@@ -1287,19 +1311,27 @@ pub fn stream(
             break;
         };
         let segment = blocks.segment(c);
+        let room = FULL_TRIANGLE_BUDGET.saturating_sub(budget.total());
+        let wait = CreditWait { list: list.clone(), now, segment, simulated, refused_fits: st.cells.get(&c).is_some_and(|s| s.refused_min.is_some_and(|m| m <= room)) };
+        if replaces && st.credit.is_some_and(|held| held != c) && st.cells.get(&c).is_some_and(|s| s.credit_wait.as_ref() == Some(&wait)) {
+            // Still waiting, nothing to plan: it stays queued, and the frame's one item past
+            // the deadline is left for a cell with work.
+            continue;
+        }
+        progressed = true;
         let before = if replaces { st.cells.get(&c).map(|s| &s.plan) } else { None };
         let plan = plan_cell(&list, c, judged, &st.ratios, segment, before, &skip);
         if replaces {
             st.rebuild.remove(&c);
             // The same planned set, and no model refused for the budget that fits in the
             // remaining room now (read from the live budget, after earlier cells spawned).
-            let room = FULL_TRIANGLE_BUDGET.saturating_sub(budget.total());
             let same = st.cells.get(&c).is_some_and(|s| rebuild_unneeded(&drawn_set(&list, &plan), &s.plan, s.refused_min, room));
             if same {
                 if let Some(s) = st.cells.get_mut(&c) {
                     s.stamp = now;
                     s.segment = segment;
                     s.dirty = false;
+                    s.credit_wait = None;
                 }
                 continue;
             }
@@ -1309,6 +1341,9 @@ pub fn stream(
             let prev_tris = st.cells.get(&c).map_or(0, CellState::full_tris);
             let has_full = plan.iter().any(|&(_, ch)| ch == Choice::Full);
             if rebuild_waits_for_credit(c, st.credit, prev_tris, has_full) {
+                if let Some(s) = st.cells.get_mut(&c) {
+                    s.credit_wait = Some(wait);
+                }
                 st.rebuild.insert(c);
                 continue;
             }
@@ -1726,9 +1761,11 @@ fn mark_refused(st: &mut DistantState, room: u64) {
 }
 
 /// Mark the drawn cells and the cells being spawned that hold one of `changed` (their
-/// override came or went): judged again.
+/// override came or went): judged again. A wait for the credit is forgotten in every cell:
+/// a queued cell's new list may hold one that its present drawing does not.
 fn mark_overridden(st: &mut DistantState, changed: &HashSet<u32>) {
     for s in st.cells.values_mut() {
+        s.credit_wait = None;
         if changed.iter().any(|r| s.plan.contains_key(r)) {
             s.dirty = true;
         }
@@ -1928,6 +1965,7 @@ fn finish(commands: &mut Commands, st: &mut DistantState, c: Grid, sp: CellSpawn
         dirty: sp.dirty,
         full_of: sp.full_of.into(),
         refused_min: sp.refused_min,
+        credit_wait: None,
         old,
         applied: None,
         old_applied: None,
@@ -2951,6 +2989,7 @@ pub(crate) mod tests {
             dirty: false,
             full_of: HashMap::from([(1, full_tris)]).into(),
             refused_min: None,
+            credit_wait: None,
             old: old.map(|t| Old { entity: Entity::PLACEHOLDER, full_of: HashMap::from([(1, t)]), drawn: HashSet::from([1]) }),
             applied: None,
             old_applied: None,
@@ -2975,6 +3014,31 @@ pub(crate) mod tests {
             refused_min: None,
             dirty: false,
         }
+    }
+
+    /// A cell waiting for the credit is planned again as soon as anything its plan reads is
+    /// another: its list (also an equal one read again), the centre, the ratios, its block's
+    /// answer, the game running, room for a refused model; and after any override's change.
+    #[test]
+    fn a_wait_for_the_credit_ends_with_each_input_of_the_plan() {
+        let list = Arc::new(CellList::default());
+        let now = Stamp { centre: (1, 2), ratios: 7 };
+        let wait = || CreditWait { list: list.clone(), now, segment: Some(true), simulated: false, refused_fits: true };
+        assert!(wait() == wait());
+        assert!(wait() != CreditWait { list: Arc::new(CellList::default()), ..wait() });
+        assert!(wait() != CreditWait { now: Stamp { centre: (1, 3), ..now }, ..wait() });
+        assert!(wait() != CreditWait { now: Stamp { ratios: 8, ..now }, ..wait() });
+        assert!(wait() != CreditWait { segment: Some(false), ..wait() });
+        assert!(wait() != CreditWait { segment: None, ..wait() });
+        assert!(wait() != CreditWait { simulated: true, ..wait() });
+        assert!(wait() != CreditWait { refused_fits: false, ..wait() });
+        let mut st = DistantState::default();
+        let mut s = drawn_cell(10, None);
+        s.credit_wait = Some(wait());
+        st.cells.insert((8, 2), s);
+        mark_overridden(&mut st, &HashSet::from([9]));
+        assert!(st.cells[&(8, 2)].credit_wait.is_none());
+        assert!(!st.cells[&(8, 2)].dirty, "it draws nothing of that reference: only planned again");
     }
 
     /// An override takes its reference's triangles out of the cell's sum, once, and one of a
