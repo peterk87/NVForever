@@ -361,18 +361,18 @@ pub fn pixels(shape: &Shape, scale: f32) -> (usize, usize) {
     ((shape.size.x * scale).round().max(1.0) as usize, (shape.size.y * scale).round().max(1.0) as usize)
 }
 
-/// Whether `p` is inside the polygon `v` (even-odd).
-fn inside(v: &[Vec2], p: Vec2) -> bool {
-    let mut odd = false;
+/// Where the polygon `v`'s edges cross the line at `y`. A point on that line is inside
+/// (even-odd) when an odd number of them lie right of it.
+fn crossings(v: &[Vec2], y: f32, at: &mut Vec<f32>) {
+    at.clear();
     let mut j = v.len().wrapping_sub(1);
     for i in 0..v.len() {
         let (a, b) = (v[i], v[j]);
-        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-            odd = !odd;
+        if (a.y > y) != (b.y > y) {
+            at.push((b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x);
         }
         j = i;
     }
-    odd
 }
 
 /// Draw `shape`'s parts at `scale` pixels a unit: the strongest part at each pixel.
@@ -462,13 +462,18 @@ fn cover(parts: &[&Part], snap: &Snap, w: usize, h: usize, scale: f32) -> Vec<f3
                 let (lo, hi) = v.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
                 let (x0, x1) = (lo.x.floor().max(0.0) as usize, (hi.x.ceil().max(0.0) as usize).min(w));
                 let (y0, y1) = (lo.y.floor().max(0.0) as usize, (hi.y.ceil().max(0.0) as usize).min(h));
+                // Intersect each scan line with the polygon once for all its samples.
+                let mut lines = SAMPLE_Y.map(|_| Vec::new());
                 for y in y0..y1 {
+                    for (line, sy) in lines.iter_mut().zip(SAMPLE_Y) {
+                        crossings(&v, y as f32 + sy, line);
+                    }
                     for x in x0..x1 {
                         let mut hits = 0;
-                        for sy in SAMPLE_Y {
+                        for line in &lines {
                             for sx in SAMPLE_X {
-                                let p = Vec2::new(x as f32 + sx, y as f32 + sy);
-                                hits += usize::from(inside(&v, p));
+                                let x = x as f32 + sx;
+                                hits += line.iter().filter(|&&edge| x < edge).count() % 2;
                             }
                         }
                         if hits > 0 {
@@ -1713,6 +1718,40 @@ mod tests {
     /// The HUD's scales on a 4K view at 50% and 100%, at 1080 and 720 lines, and
     /// some uneven ones.
     const SCALES: [f32; 7] = [1.125, 2.25, 1.125 * 0.6, 0.75, 1.0, 1.3, 0.5625];
+
+    /// The samples inside a polygon are the ones a test of each against every edge finds.
+    #[test]
+    fn a_line_s_crossings_say_what_is_inside_a_polygon() {
+        fn inside(v: &[Vec2], p: Vec2) -> bool {
+            let mut odd = false;
+            let mut j = v.len() - 1;
+            for i in 0..v.len() {
+                let (a, b) = (v[i], v[j]);
+                if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+                    odd = !odd;
+                }
+                j = i;
+            }
+            odd
+        }
+        let mut line = Vec::new();
+        for kind in Decoration::ALL {
+            for scale in [0.75, 1.125, 1.5] {
+                let shape = kind.shape_at(scale);
+                let (w, h) = pixels(&shape, scale);
+                for part in &shape.parts {
+                    let Form::Poly(points) = &part.form else { continue };
+                    let v: Vec<Vec2> = points.iter().map(|&p| p * scale).collect();
+                    for y in (0..h).flat_map(|y| SAMPLE_Y.map(|s| y as f32 + s)) {
+                        crossings(&v, y, &mut line);
+                        for x in (0..w).map(|x| x as f32 + SAMPLE_X[0]) {
+                            assert_eq!(line.iter().filter(|&&edge| x < edge).count() % 2 == 1, inside(&v, Vec2::new(x, y)), "{kind:?} at {scale}: {x}, {y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_lines_thickness_is_whole_pixels_wherever_it_stands() {
