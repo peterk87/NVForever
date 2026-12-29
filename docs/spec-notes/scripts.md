@@ -904,6 +904,11 @@ the original (test `snapshots_round_trip`).
 
 ### 7.2 Dispatch
 
+[design] When rebuilding the loaded scripts' list, collect placed and moved
+references together, sort by FormID and remove duplicates before testing their
+current cell and deletion flag. `NVF_SCRIPT_REF_SORT=0` builds the ordered set
+instead. Disabled references still run.
+
 | Event | When (here) | Tag |
 |---|---|---|
 | GameMode | every frame: the OnLoad blocks due (below), then running quests whose delay has passed (FormID order), then scripted references in loaded cells, disabled ones included (FormID order), then the scripted items the player carries (FormID order), then active magic effects (§7.6), then dialogue lines (§7.7). A menu opened by one of these scripts holds the ones after it until it closes (§7.7) | quest scripts before object scripts [observed for one pair: BeatrixFX's GameMode moved GameHour on and two Goodsprings windows (WastelandWindowScript, copying GetCurrentTime every frame) saw the new hour in the same frame, `L5.quest.script_order`, layer5-captures.md §9.3 c]; every other part of the order [hypothesis]; delays [observed]; carried items [observed: JarPistolPowder, `L5.quest.onadd_gamemode`; other holders not modelled, hypothesis: the wiki's Scripting for Beginners page says an item's script runs while its holder is loaded, owner export 2026-10-09]; disabled references [documented: GECK wiki Object scripts, owner export 2026-10-09] |
