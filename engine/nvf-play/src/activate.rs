@@ -670,9 +670,9 @@ impl TargetPicker<'_,'_,'_>{
         Some(rt) if furniture_seen => rt
             .game
             .extra
-            .iter()
-            .filter(|(a, _)| **a != FormId::PLAYER_REF)
-            .filter_map(|(a, e)| e.furniture.filter(|u| (1..=9).contains(&u.marker_id)).map(|u| (u.reference.0, a.0)))
+            .on_furniture()
+            .filter(|(a, u)| *a != FormId::PLAYER_REF && (1..=9).contains(&u.marker_id))
+            .map(|(a, u)| (u.reference.0, a.0))
             .collect(),
         _ => HashMap::new(),
     };

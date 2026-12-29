@@ -1905,7 +1905,7 @@ pub fn set_level(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 
 /// How many actors are the player's teammates now [documented: catalogue summary].
 pub fn get_player_teammate_count(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
-    let native = g.extra.values().filter(|e| e.teammate && !e.dead).count();
+    let native = g.extra.living_teammates();
     let mod_only = g.companions.mod_companions.keys().filter(|&&actor| {
         !g.extra.get(&actor).is_some_and(|e| e.teammate || e.dead)
     }).count();
