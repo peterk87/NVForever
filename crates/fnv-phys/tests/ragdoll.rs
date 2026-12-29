@@ -2002,6 +2002,36 @@ fn an_arm_behind_a_wall_is_freed_of_the_wall_and_not_the_floor() {
     }
 }
 
+/// The gap of a joint is measured between its bodies' pivots, whatever way the bodies are
+/// turned against their bones: many creatures' are. Taken from the bones each joint of
+/// theirs looked parted, and their corpses passed through all they touched.
+#[test]
+fn a_creature_whose_bodies_are_turned_against_their_bones_is_freed_of_nothing() {
+    let mut rag = (*person()).clone();
+    let (s, c) = 1.1f32.sin_cos();
+    for b in &mut rag.bodies {
+        // The same body in the room, its bone elsewhere.
+        let turn = Iso { translation: [6.0, -9.0, 14.0], rotation: [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0] };
+        b.object.node_transform = b.object.node_transform.compose(&turn.inverse());
+        b.object.body_transform = turn;
+    }
+    let rag = Arc::new(rag);
+    let mut w = ground();
+    floor(&mut w, 60.0);
+    slab(&mut w, 0x601, [100.0, 130.0, 100.0], [200.0, 4.0, 40.0]);
+    let place = at([100.0, 100.0, 62.0]);
+    let poses: Vec<Iso> = rag.bodies.iter().map(|b| place.compose(&b.object.node_transform)).collect();
+    w.add_ragdoll(&RagdollStart { velocity: [0.0, 200.0, 0.0], ..start(0x10, &rag, &poses) });
+    for i in 1..=480 {
+        w.step();
+        if i % 15 == 0 {
+            assert_eq!(w.free_parted_limbs(0x10), 0, "after {i} steps: {:?}", w.ragdoll_passes(0x10));
+        }
+    }
+    let (_, gap) = fnv_phys::ragdoll::widest_joint_gap(&rag, 1.0, &[], &nodes(&w, 0x10).into_iter().map(Some).collect::<Vec<_>>()).unwrap();
+    assert!(gap < 1.0, "{gap}");
+}
+
 /// A person dropped on a reference's floor has nothing to free, and lies on it.
 #[test]
 fn a_corpse_on_a_floor_is_freed_of_nothing() {

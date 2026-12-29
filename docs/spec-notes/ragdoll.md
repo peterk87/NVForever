@@ -401,6 +401,12 @@ the wall and stays on the floor
 `ragdoll: actor <id>: N bodies held off their joints by fixed references pass through them
 now`; N counts each body once per reference.
 
+[design] The gap was measured wrongly: the pivots, which are in the bodies' frames,
+were taken to be in the bones'. For people the two are the same. Of a creature or a robot whose
+bodies are turned against their bones (Securitrons, turrets, giant ants, many others) every
+joint looked parted, and the corpse was let through whatever it touched
+(`a_creature_whose_bodies_are_turned_against_their_bones_is_freed_of_nothing`).
+
 Not covered: a trunk that itself starts inside a thin board (a living actor's capsule keeps
 it out of furniture), or a corpse that starts half through a floor, which shake to their
 time limit as before; and one reference that is wall and floor in one: a limb freed of its

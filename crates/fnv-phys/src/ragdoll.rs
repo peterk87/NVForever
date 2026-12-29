@@ -1027,7 +1027,8 @@ impl PhysWorld {
         let Some(r) = self.ragdolls.get(&form_id).filter(|r| !r.at_rest && !r.object && !r.living) else { return 0 };
         let pose = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h)).map(|b| *b.position());
         let far = PARTED * self.k;
-        let at = |i: usize, pivot: [f32; 3]| Some(pose(i)? * r.local.get(i).and_then(|l| loose_pose(l, self.k))?.inverse() * (vec3(pivot) * r.scale * self.k));
+        // The pivots are in the bodies' frames, not their bones'.
+        let at = |i: usize, pivot: [f32; 3]| Some(pose(i)? * (vec3(pivot) * r.scale * self.k));
         // The parted joints, and the line from one pivot to the other.
         let gaps: Vec<(usize, Ray)> = (r.data.joints.iter().enumerate())
             .filter(|(ji, _)| !r.cut.contains(ji))
