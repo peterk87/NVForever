@@ -159,3 +159,27 @@ fn the_variants_the_drop_leaves_out_get_none() {
         assert!(on.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment), "{defs:?}: a fragment entry point");
     }
 }
+
+#[test]
+fn water_branches_before_the_mirror_reads() {
+    let mut compiler = support::Compiler::with_ambient_occlusion_hook();
+    for seen in [false, true] {
+        for gated in [false, true] {
+            let mut defs = vec!["DEPTH_PREPASS", "VIEW_TRANSMISSION_TEXTURE", "DISTANCE_FOG"];
+            if seen {
+                defs.push("NVF_WATER_SEEN_BUFFER");
+            }
+            if gated {
+                defs.push("NVF_WATER_MIRROR_GATE");
+            }
+            let compiled = compiler.compile("nvforever/water.wesl", &defs);
+            // The footprint always runs. The old lookup only tested "above".
+            // The new one also needs reflective water and a matching mirror.
+            let depth = if gated { 3 } else { 1 };
+            assert_eq!(call_depths(&compiled, "water_fragment", "reflection_uv_footprint"), [0]);
+            assert_eq!(call_depths(&compiled, "water_fragment", "sample_world_reflection"), [depth]);
+            assert_eq!(call_depths(&compiled, "water_fragment", "sky_colour"), [depth]);
+            assert_eq!(call_depths(&compiled, "water_fragment", "ssr"), [2]);
+        }
+    }
+}

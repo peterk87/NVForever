@@ -196,6 +196,12 @@ impl Material for WaterMaterial {
         // bed's (and within the lighting's distance tolerance of shallow water), so it does
         // not read them (ssao_lighting.rs).
         nvf_assets::ambient_occlusion_opt_out(descriptor);
+        static MIRROR_GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *MIRROR_GATE.get_or_init(|| !std::env::var("NVF_WATER_MIRROR_GATE").is_ok_and(|v| v.trim() == "0")) {
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                fragment.shader_defs.push("NVF_WATER_MIRROR_GATE".into());
+            }
+        }
         if water_seen_buffer_enabled() {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push(WATER_SEEN_BUFFER_DEF.into());

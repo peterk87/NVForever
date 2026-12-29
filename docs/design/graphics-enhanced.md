@@ -8161,3 +8161,11 @@ comparison, is #7061.
 - Irradiated storms (#6874, part c): gameplay, not graphics. The renderer needs nothing new
   for it (storm colours already follow the weather's own); nothing is built before the
   maintainer answers there.
+
+### Sampling the water mirror
+
+[design] In `water.wesl`, reflective water samples the mirror only on the plane
+and inside the view where its image is used. Elsewhere it keeps the sky gradient
+that the screen-space hit replaces after fog. A fixed reflection colour needs
+neither. The footprint derivatives still run before the branch. Set
+`NVF_WATER_MIRROR_GATE=0` before starting for the unconditional lookup from above.

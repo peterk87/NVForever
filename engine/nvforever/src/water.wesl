@@ -930,10 +930,22 @@ fn water_fragment(in: VertexOutput) -> vec4<f32> {
     if above {
         let schlick = 0.02 + 0.98 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
         fr = clamp(water.surface.x * mix(1.0, schlick, water.surface.y), 0.0, 1.0);
-        let world_reflection = sample_world_reflection(refl_uv, uv_anchor, variance, refl_footprint);
         let in_texture = here.w > 1e-4 && all(refl_uv >= vec2(0.0)) && all(refl_uv <= vec2(1.0));
         let mirror_here = water.reflection_plane.y > 0.5 && abs(pos.y - water.reflection_plane.x) < 2.0 && (!other_view || in_texture);
-        sky = select(sky_colour(R.y), world_reflection, mirror_here);
+        // A fixed tint uses neither picture. A trace replaces the sky gradient,
+        // so keep that gradient for the fog correction even on a hit. Only the
+        // explicit-level reads branch here, after the footprint derivatives.
+        @if(NVF_WATER_MIRROR_GATE) if water.reflection.a > 0.5 {
+            if mirror_here {
+                sky = sample_world_reflection(refl_uv, uv_anchor, variance, refl_footprint);
+            } else {
+                sky = sky_colour(R.y);
+            }
+        }
+        @if(!NVF_WATER_MIRROR_GATE) {
+            let world_reflection = sample_world_reflection(refl_uv, uv_anchor, variance, refl_footprint);
+            sky = select(sky_colour(R.y), world_reflection, mirror_here);
+        }
         // Discarded lanes can keep running as helpers. They need no reflection ray.
         if !hidden && !mirror_here && water.reflection_plane.z > 0.5 && water.reflection.a > 0.5 {
             traced = ssr(pos, R_level);
