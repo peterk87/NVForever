@@ -314,6 +314,10 @@ Drawn here [hypothesis or design where marked]:
   particle z test "Always Show" (seen through walls).
 - When the play ends, no more are born; those alive live out their time.
 
+[design] Particle tint uses space for the three record keys and two white ends
+on the stack, retaining the authored order and endpoint alpha. Set
+`NVF_PARTICLE_TINT_STACK=0` to compare the two temporary vectors per particle.
+
 ## 7. Holes
 
 Layout [documented: xEdit EFSH, field order of `schemas/fnv/effects.json`; byte offsets
