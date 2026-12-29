@@ -290,6 +290,10 @@ does not hold yields off [documented: GECK wiki SetYieldTimer] (#7066).
 
 ### 10.3 Assistance
 
+[design] With at least 16 foes, both the hostility requests and the local
+foes of a helper walk its grudges in FormID order. Each walk starts afresh,
+including after an ally joins. `NVF_ASSIST_GRUDGES=0` asks the tree per pair.
+
 An actor in a combat state that another detects (band Detected: seen or heard) makes
 that other take up its fight against each actor on its target list (and whoever hurt
 it) when the other's Assistance helps it: 1 Helps Allies for an ally, 2 Helps Friends and

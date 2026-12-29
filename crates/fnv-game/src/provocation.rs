@@ -309,6 +309,21 @@ impl Provocations {
         self.grudges.contains_key(&(actor, other))
     }
 
+    // Both assistance lists visit foes in ascending FormID order. Read the
+    // helper's part of the tree once. Copy just the IDs so hostility can
+    // update its memo during the scan. A later scan sees any new grudges.
+    fn sorted_grudges<'a>(&self, actor: FormId, row: &'a mut Vec<FormId>) -> impl FnMut(FormId) -> bool + 'a {
+        row.clear();
+        row.extend(self.grudges.range((actor, FormId(0))..=(actor, FormId(u32::MAX))).map(|(&(_, foe), _)| foe));
+        let mut rest = row.as_slice();
+        move |foe| {
+            while rest.first().is_some_and(|&f| f < foe) {
+                rest = &rest[1..];
+            }
+            rest.first() == Some(&foe)
+        }
+    }
+
     /// Forget every grudge `actor` holds (it left its fight).
     pub fn calm(&mut self, actor: FormId) {
         self.grudges.retain(|(a, _), _| *a != actor);
@@ -748,9 +763,18 @@ impl Game<'_> {
         let everybody: BTreeSet<FormId> = fights.iter().flat_map(|(_, foes)| foes).map(|&(foe, _)| foe).collect();
         let concerned: BTreeSet<FormId> = fights.iter().map(|(victim, _)| *victim).chain(helpers.iter().copied()).collect();
         self.keep_hostility_afresh(concerned);
+        static ROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let rows = everybody.len() >= 16 && *ROWS.get_or_init(|| std::env::var("NVF_ASSIST_GRUDGES").map_or(true, |v| v.trim() != "0"));
+        let mut row = Vec::new();
         if self.detection_round.is_some() {
             let able = helpers.iter().copied().filter(|&h| h != FormId::PLAYER_REF && !self.is_dead(h));
-            let pairs: Vec<(FormId, FormId)> = able.flat_map(|h| everybody.iter().map(move |&foe| (h, foe))).filter(|&(h, foe)| h != foe && !self.provocations.holds(h, foe)).collect();
+            let mut pairs = Vec::new();
+            for h in able {
+                let mut held = rows.then(|| self.provocations.sorted_grudges(h, &mut row));
+                pairs.extend(everybody.iter().copied().filter_map(|foe| {
+                    (h != foe && !held.as_mut().map_or_else(|| self.provocations.holds(h, foe), |has| has(foe))).then_some((h, foe))
+                }));
+            }
             if !pairs.is_empty() {
                 let foes: Vec<FormId> = everybody.iter().copied().collect();
                 self.prepare_round_hostility(&foes);
@@ -826,11 +850,12 @@ impl Game<'_> {
                                 .map(|f| (f, self.is_ghost(f)))
                                 .collect::<Vec<_>>()
                         });
+                        let mut held = rows.then(|| self.provocations.sorted_grudges(helper, &mut row));
                         local.iter().filter_map(|&(foe, ghost)| {
                             // As in would_attack, a ghost is never attacked. It
                             // still goes through the ordinary assistance rules.
                             (foe != helper
-                                && !self.provocations.holds(helper, foe)
+                                && !held.as_mut().map_or_else(|| self.provocations.holds(helper, foe), |has| has(foe))
                                 && (ghost || !self.hostile_to(helper, foe))
                                 && !matches!(self.reaction_to(helper, foe), ALLY | FRIEND))
                                 .then_some(foe)
@@ -1164,6 +1189,25 @@ mod tests {
         assert!(!hostile[&(c, b)]);
         joined_fight(&mut open, &mut hostile, a, FormId::PLAYER_REF, true);
         assert!(open.is_empty() && hostile.is_empty());
+    }
+
+    #[test]
+    fn sorted_assist_scans_see_only_this_helpers_current_grudges() {
+        let mut p = Provocations::default();
+        let mut row = Vec::new();
+        let grudge = Grudge { why: Why::Assault, since: 0.0 };
+        for (actor, foe) in [(1, 2), (2, 0), (2, 3), (2, 8), (2, u32::MAX), (3, 1)] {
+            p.grudges.insert((FormId(actor), FormId(foe)), grudge);
+        }
+        for actor in [FormId(2), FormId(4), FormId(2)] {
+            {
+                let mut held = p.sorted_grudges(actor, &mut row);
+                for foe in [0, 1, 2, 3, 3, 5, 9, u32::MAX].map(FormId) {
+                    assert_eq!(held(foe), p.holds(actor, foe));
+                }
+            }
+            p.grudges.insert((actor, FormId(5)), grudge);
+        }
     }
 
 }
