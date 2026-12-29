@@ -374,6 +374,27 @@ moves (mantis nymphs at the player's feet, frame-rate-audit.md §2), and at the 
 peak 6-7 ragdolls moved at once; the youngest 4 are most likely the ones just killed in
 view [engineering choice].
 
+**Limbs beyond a wall or a floor (2026-12-25).** An actor that dies beside a wall has a hand
+through it, one on a thin floor its feet a little under it, and a limb flung hard is through a
+board before the next look. Rooms and rocks are sheets of triangles without an inside: from the
+moment a limb's middle is beyond the sheet, contacts hold it there, and the corpse comes to rest
+with an arm in the wall. So, while a corpse moves (`crates/fnv-phys/src/ragdoll/sides.rs`)
+[design; what the original does about it is not known]:
+
+- 15 times a second the way from each body's middle over the joint's pivot to the next one's is
+  looked at for a fixed surface that lies between them, from either end. Corpses at rest, and a
+  reference the corpse passes through anyway, do not count.
+- The bodies parted from the heaviest part of the corpse are its **astray** limbs
+  (`PhysWorld::ragdoll_astray`). Until none is left, looked at every step, each is drawn back over
+  the surface at 150 units/s at least (`BACK_SPEED`), and no fixed thing's contact pushes it the
+  other way, nor the solid it is in any way but back: a wall's box pushes a low arm down into
+  the floor. The floor stays solid to an arm in a wall.
+- After 1.5 s in all (`LONGEST`) the corpse is let be: something holds the limb there. One laid at rest
+  so is logged: `ragdoll: actor <id> is held at rest with N bodies beyond <whose surface>`.
+
+It goes by the same switch as the loose items' rules, `NVF_PHYS_SIDES=0` (physics.md §5.6).
+See `hands_in_a_wall_and_feet_in_a_floor_come_back_into_the_room`.
+
 **Limbs held off their joints (#8921).** A person killed against a shelf can have an arm
 or the head on the other side of a thin board from the body it is jointed to: the pose it
 died in is partly in the furniture, or the fall drives it there. The joint draws the two
@@ -390,14 +411,15 @@ a row frees bodies of the fixed references that touch either of its two
 (`PhysWorld::free_parted_limbs`) [design]: the one farther from the trunk, and the one
 touched, pass through that reference from then on. A reference that only holds a body up
 (it pushes within 60 degrees of straight up, `SQUARELY`) stays solid, so a limb does not
-sink into the floor it lies on, unless it pushes the body away from the other one or lies
+sink into the floor it lies on, unless the target pivot lies at least 3 units behind it [design] and it pushes against the pull or lies
 between the joint's two pivots (a shelf's board). The trunk (the ragdoll's first body) never
 passes through anything, so a corpse cannot fall through a floor; terrain and loose objects
 stop a freed limb as before. With it 193 of the 200 were calm, none was freed of the floor,
 and 2 ended under its 2 units thick box, as 2 did with no limb freed (the fall drives them
 through). An arm behind a wall, on the floor like the rest of the body, comes back through
 the wall and stays on the floor
-(`an_arm_behind_a_wall_is_freed_of_the_wall_and_not_the_floor`). The log line is
+(`an_arm_behind_a_wall_comes_back_and_stays_on_the_floor`). Since 2026-12-25 a limb is drawn
+back over the board first (above), and nothing is freed meanwhile. The log line is
 `ragdoll: actor <id>: N bodies held off their joints by fixed references pass through them
 now`; N counts each body once per reference.
 

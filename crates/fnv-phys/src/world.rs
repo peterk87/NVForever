@@ -1870,6 +1870,7 @@ impl PhysWorld {
             self.drive_vehicle_joints();
             self.buoy();
         }
+        self.draw_limbs_back();
         // The poses the coming step starts from, for drawing between steps (`crate::drawn`):
         // read only by the drawing.
         self.keep_poses_before();

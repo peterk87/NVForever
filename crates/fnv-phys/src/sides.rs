@@ -158,6 +158,10 @@ impl Sides {
         self.shells
     }
 
+    pub(crate) fn is_off(&self) -> bool {
+        self.off
+    }
+
     pub(crate) fn holds(&self, b: RigidBodyHandle) -> bool {
         self.held.contains(&b)
     }
@@ -184,11 +188,16 @@ enum First {
 }
 
 /// A fixed surface on a way.
-struct Met {
-    collider: ColliderHandle,
-    at: Vector,
+pub(crate) struct Met {
+    pub(crate) collider: ColliderHandle,
+    pub(crate) at: Vector,
     /// Towards where the way came from.
-    normal: Vector,
+    pub(crate) normal: Vector,
+}
+
+/// Every fixed thing.
+fn any(_: &Collider) -> bool {
+    true
 }
 
 /// Whether `com` lies over the points `on`, seen from above: inside the area they span or
@@ -215,6 +224,12 @@ fn balanced(on: &[[Real; 2]], com: [Real; 2], slack: Real) -> bool {
 }
 
 impl PhysWorld {
+    /// Whether loose items and corpses' limbs are kept on their side of what they meet (the
+    /// default without `NVF_PHYS_SIDES=0`), for tests. The shells stay as they are.
+    pub fn set_keep_sides(&mut self, on: bool) {
+        self.sides.off = !on;
+    }
+
     /// How often each rule of `crate::sides` was needed so far (diagnostics).
     pub fn sides_counts(&self) -> SidesCounts {
         self.sides.counts
@@ -236,7 +251,7 @@ impl PhysWorld {
 
     /// The first fixed surface that collider `mine` would touch on the straight way from `a`
     /// to `b`. Solids `a` lies in are passed over, and listed in `within`.
-    fn met(&self, mine: &Collider, a: Vector, b: Vector, within: &mut Vec<ColliderHandle>) -> Option<Met> {
+    pub(crate) fn met(&self, mine: &Collider, a: Vector, b: Vector, within: &mut Vec<ColliderHandle>, solid: &dyn Fn(&Collider) -> bool) -> Option<Met> {
         let way = b - a;
         let len = way.length();
         if !(len > 0.0 && len.is_finite()) {
@@ -245,7 +260,7 @@ impl PhysWorld {
         let ray = Ray::new(a, way / len);
         let (groups, solver) = (mine.collision_groups(), mine.solver_groups());
         for _ in 0..8 {
-            let meets = |h: ColliderHandle, c: &Collider| !within.contains(&h) && groups.test(c.collision_groups()) && solver.test(c.solver_groups());
+            let meets = |h: ColliderHandle, c: &Collider| !within.contains(&h) && solid(c) && groups.test(c.collision_groups()) && solver.test(c.solver_groups());
             let filter = QueryFilter::only_fixed().exclude_sensors().predicate(&meets);
             let (collider, hit) = self.w.query_pipeline_with_filter(filter).cast_ray_and_get_normal(&ray, len, true)?;
             if hit.time_of_impact <= 1.0e-6 {
@@ -287,7 +302,7 @@ impl PhysWorld {
             let over = |z: Real| Vector::new(m.x, m.y, z);
             // Down from its top to its middle: a surface it is sunk into by more than half.
             let mut within = Vec::new();
-            let surface = self.met(c, over(top + 0.02 * u), m, &mut within).map(|s| s.at.z);
+            let surface = self.met(c, over(top + 0.02 * u), m, &mut within, &any).map(|s| s.at.z);
             // Or it lies in a solid: that one's top.
             let solid = (!within.is_empty()).then(|| {
                 let ray = Ray::new(over(top + MOST_UP * u), -Vector::Z);
@@ -297,7 +312,7 @@ impl PhysWorld {
                 (Some(None), _) => return First::Hold,
                 (Some(Some(z)), s) => Some(s.map_or(z, |s| s.max(z))),
                 (None, Some(z)) => Some(z),
-                (None, None) => self.met(c, over(top + JUST_UNDER * u), over(top), &mut Vec::new()).filter(|_| self.met(c, m, over(bottom - JUST_UNDER * u), &mut Vec::new()).is_none()).map(|s| s.at.z),
+                (None, None) => self.met(c, over(top + JUST_UNDER * u), over(top), &mut Vec::new(), &any).filter(|_| self.met(c, m, over(bottom - JUST_UNDER * u), &mut Vec::new(), &any).is_none()).map(|s| s.at.z),
             };
             if let Some(z) = on {
                 let up = z - bottom + CLEAR * u;
@@ -305,13 +320,13 @@ impl PhysWorld {
                     return First::Hold;
                 }
                 // Room for it there?
-                if self.met(c, over(z + 0.5 * CLEAR * u), over(top + up), &mut Vec::new()).is_some() {
+                if self.met(c, over(z + 0.5 * CLEAR * u), over(top + up), &mut Vec::new(), &any).is_some() {
                     return First::Hold;
                 }
                 lift = lift.max(up);
                 over_something = true;
             }
-            over_something |= !self.has_ground(m) || self.met(c, m, over(m.z - UNDER * u), &mut within).is_some() || !within.is_empty();
+            over_something |= !self.has_ground(m) || self.met(c, m, over(m.z - UNDER * u), &mut within, &any).is_some() || !within.is_empty();
         }
         if !over_something && !b.colliders().is_empty() {
             First::Hold
@@ -521,7 +536,7 @@ impl PhysWorld {
                 continue;
             }
             let Some(c) = self.w.colliders.get(p.collider) else { continue };
-            if let Some(met) = self.met(c, p.last, to, &mut Vec::new()) {
+            if let Some(met) = self.met(c, p.last, to, &mut Vec::new(), &any) {
                 through = Some((*p, met));
                 break;
             }
@@ -559,7 +574,7 @@ impl PhysWorld {
         if out > 0.0 {
             to.translation += n * out;
             // Not through the next surface: between the two there is no room for it.
-            let blocked = |p: &Part| self.w.colliders.get(p.collider).is_some_and(|c| self.met(c, p.last, to * p.middle, &mut Vec::new()).is_some());
+            let blocked = |p: &Part| self.w.colliders.get(p.collider).is_some_and(|c| self.met(c, p.last, to * p.middle, &mut Vec::new(), &any).is_some());
             if watched.back >= MOVE_OUT && watched.parts.iter().any(blocked) {
                 self.hold_in_place(h, before.unwrap_or(now));
                 return;
@@ -584,7 +599,7 @@ impl PhysWorld {
         if watched.home.is_none() || self.w.bodies[h].linvel().z > -FALLS * u {
             return false;
         }
-        let nothing_under = |p: &Part| self.has_ground(p.last) && self.w.colliders.get(p.collider).is_none_or(|c| self.met(c, p.last, p.last - Vector::Z * (UNDER * u), &mut Vec::new()).is_none());
+        let nothing_under = |p: &Part| self.has_ground(p.last) && self.w.colliders.get(p.collider).is_none_or(|c| self.met(c, p.last, p.last - Vector::Z * (UNDER * u), &mut Vec::new(), &any).is_none());
         !watched.parts.is_empty() && watched.parts.iter().all(nothing_under)
     }
 

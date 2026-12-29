@@ -41,6 +41,7 @@ use std::sync::Arc;
 
 pub mod calm;
 mod motors;
+mod sides;
 pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
 
 /// Largest friction given to a ragdoll collider [design: some stored values (10 on the
@@ -235,6 +236,8 @@ pub(crate) struct RagdollBodies {
     through: Vec<(u16, u32)>,
     /// The joints it last found parted (by stored index).
     parted: Vec<usize>,
+    /// Its limbs beyond a wall or a floor (`sides`).
+    pub(crate) sides: sides::LimbSides,
 }
 
 /// A joint whose two pivots are farther apart than this, game units, is held open by what
@@ -302,6 +305,20 @@ impl PhysicsHooks for RagdollHooks<'_> {
             (Some(a), None) => self.meets(a, owner(c.collider2)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES),
             (None, Some(b)) => self.meets(b, owner(c.collider1)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES),
             (None, None) => Some(SolverFlags::COMPUTE_RIGID_IMPULSES),
+        }
+    }
+
+    /// Asked only for a ragdoll with a limb beyond a wall or a floor: nothing fixed pushes
+    /// that limb farther that way (`sides`).
+    fn modify_solver_contacts(&self, c: &mut ContactModificationContext) {
+        let fixed = |b: Option<RigidBodyHandle>| b.and_then(|h| c.bodies.get(h)).is_none_or(|b| b.is_fixed());
+        let wrong_way = |b: Option<RigidBodyHandle>, by: ColliderHandle, push: Vector| b.and_then(|h| self.of_body.get(&h)).is_some_and(|&(f, i)| self.ragdolls.get(&f).is_some_and(|r| r.sides.is_wrong_way(i, by, push)));
+        let Some(normal) = c.rigid().map(|m| *m.normal) else { return };
+        // The normal points from the first to the second.
+        if fixed(c.rigid_body2) && wrong_way(c.rigid_body1, c.collider2, -normal) || fixed(c.rigid_body1) && wrong_way(c.rigid_body2, c.collider1, normal) {
+            if let Some(m) = c.rigid_mut() {
+                m.solver_contacts.clear();
+            }
         }
     }
 }
@@ -643,7 +660,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new() };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new(), sides: Default::default() };
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -1025,6 +1042,9 @@ impl PhysWorld {
     /// ([`calm::CALM_WINDOW`]), not every step: a blow parts a joint for a moment too.
     pub fn free_parted_limbs(&mut self, form_id: u32) -> usize {
         let Some(r) = self.ragdolls.get(&form_id).filter(|r| !r.at_rest && !r.object && !r.living) else { return 0 };
+        if r.sides.is_drawn_back() {
+            return 0;
+        }
         let pose = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h)).map(|b| *b.position());
         let far = PARTED * self.k;
         // The pivots are in the bodies' frames, not their bones'.

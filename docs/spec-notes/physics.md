@@ -1547,7 +1547,8 @@ rules for this are not known; what is seen of it is that items at rest stay at r
   shell; they rest on the statics'. The character controller goes by the same shells as before (§6.2).
   **`NVF_PHYS_SHELLS=0`** (read once) takes them away again.
 
-It is for references' loose bodies. Ragdolls and gore have continuous collision against
+It is for references' loose bodies. Corpses' limbs have a rule of their own under the same switch
+(ragdoll.md §4, "Limbs beyond a wall or a floor"). Ragdolls and gore have continuous collision against
 everything, vehicles and jointed clutter their own holds (§4.3.1), and what is carried goes where it
 is carried. **`NVF_PHYS_SIDES=0`** (read once) turns all of it off, the shells too.
 

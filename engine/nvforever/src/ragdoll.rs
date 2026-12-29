@@ -1594,6 +1594,13 @@ pub(crate) fn pose(
                 };
                 probe(&phys, &mut ragdolls, &c, id, how, wake, limit);
             }
+            // Once, as it comes to rest: this is asked of the resting ones each frame.
+            if !phys.world.is_ragdoll_at_rest(id) {
+                let beyond = phys.world.ragdoll_astray(id);
+                if let Some((_, of)) = beyond.first() {
+                    info!("ragdoll: actor {id:08X} is held at rest with {} bodies beyond {of:?}", beyond.len());
+                }
+            }
             phys.world.set_ragdoll_at_rest(id);
             c.settle_contacts = None;
         }
