@@ -2749,24 +2749,29 @@ impl PhysState {
             // (`World::non_actor_created_gen`), and taking it for every body on every
             // frame, resting ones too, had `dropped::sync_drawn` build its plan again on
             // every frame (0.48 ms a frame in a loaded save, 250 plugins [observed: Tracy,
-            // `dropped::full` on 3,187 of 3,194 frames, each for that count alone]).
+            // `dropped::full` on 3,187 of 3,194 frames, each for that count alone]). A pose
+            // that does differ is counted only where the item leaves its cell.
             let differs = |s: &fnv_sim::world::RefState| {
                 let dist = (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt();
                 dist > 0.01 || max_diff(&ref_rotation(s.rot), &rot) > 1e-4
             };
             if sim.peek(FormId(id)).is_none_or(differs) {
-                let Ok(s) = sim.get(FormId(id)) else { continue };
+                // Outdoors the reference is in the grid cell containing it (as an actor
+                // is after a teleport into a worldspace [observed, simulation.md §5]).
+                let cell_there = |s: &fnv_sim::world::RefState| {
+                    let world = s.cell.and_then(|c| index.cells.get(&c.0)).and_then(|c| c.world);
+                    let grid = world.and_then(|w| index.worldspaces.get(&w)).map(|w| &w.grid);
+                    grid.and_then(|g| g.get(&cell_of(pos[0], pos[1]))).map_or(s.cell, |&cell| Some(FormId(cell)))
+                };
+                // Within its cell and square it is the same item to who draws it.
+                let stays = sim.peek(FormId(id)).is_some_and(|s| cell_there(s) == s.cell && cell_of(s.pos[0], s.pos[1]) == cell_of(pos[0], pos[1]));
+                let Ok(s) = (if stays { sim.get_to_move(FormId(id)) } else { sim.get(FormId(id)) }) else { continue };
                 if differs(s) {
+                    s.cell = cell_there(s);
                     s.pos = pos;
                     s.rot = ref_angles(&rot);
                     // Moved from where the drop put it: its way from the holder was checked.
                     s.dropped_from = None;
-                    // Outdoors the reference is in the grid cell containing it (as an actor
-                    // is after a teleport into a worldspace [observed, simulation.md §5]).
-                    let world = s.cell.and_then(|c| index.cells.get(&c.0)).and_then(|c| c.world);
-                    if let Some(&cell) = world.and_then(|w| index.worldspaces.get(&w)).and_then(|w| w.grid.get(&cell_of(pos[0], pos[1]))) {
-                        s.cell = Some(FormId(cell));
-                    }
                     moved.push(id);
                 }
             }

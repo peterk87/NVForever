@@ -1189,13 +1189,20 @@ impl<'a> World<'a> {
 
     /// The current state of `id`, creating it from the placement data on first use.
     pub fn get(&mut self, id: FormId) -> Result<&mut RefState, SimError> {
-        if let Some(t) = self.touched.as_mut() {
-            t.insert(id);
-        }
         if id >= FormId::FIRST_DYNAMIC {
             if let Some(base) = self.refs.get(&id).map(|r| r.base) {
                 self.note_dynamic_touch(id, Some(base));
             }
+        }
+        self.get_to_move(id)
+    }
+
+    /// [`World::get`] for writing where a reference lies now and nothing else, while it stays
+    /// in its cell and square: [`World::non_actor_created_gen`] does not count that, as what is
+    /// drawn of a created item stays the same. A thing that rolls is written every step.
+    pub fn get_to_move(&mut self, id: FormId) -> Result<&mut RefState, SimError> {
+        if let Some(t) = self.touched.as_mut() {
+            t.insert(id);
         }
         if !self.refs.contains_key(&id) {
             if self.deleted_created.contains_key(&id) {

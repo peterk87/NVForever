@@ -388,7 +388,12 @@ fn sync_drawn(
                 let Some(r) = drawn.0.get(&id) else { continue };
                 let Some(origin) = cells.get(r.cell_entity).ok().map(|(_, _, t)| t.translation) else { continue };
                 let Ok(mut t) = transforms.get_mut(r.root) else { continue };
-                let at = p.drawn_ref_pose(id).map_or_else(|| r.at.affine(), |(pos, rot)| crate::moved::ref_affine_matrix(pos, &rot, 1.0));
+                let at = p.drawn_ref_pose(id).map_or_else(
+                    // Its body is gone: where the simulation has it, which is not where the
+                    // plan saw it (`World::get_to_move`).
+                    || sim.world.peek(FormId(id)).map_or(r.at, |s| Placed { cell: r.at.cell, pos: s.pos, rot: s.rot }).affine(),
+                    |(pos, rot)| crate::moved::ref_affine_matrix(pos, &rot, 1.0),
+                );
                 *t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-origin) * at));
             }
         }
