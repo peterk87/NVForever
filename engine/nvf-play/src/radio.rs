@@ -113,7 +113,7 @@
 
 use fnv_extender::traits::*;
 use crate::control::ControlLocks;
-use crate::music::Space;
+use crate::music::{Opening, Space, Stem};
 use crate::pause::Paused;
 use crate::player::Player;
 use crate::script::{with_world, ScriptState};
@@ -124,13 +124,14 @@ use crate::{Location, PlayState, PlayWorld};
 use bevy::audio::{AudioSinkPlayback, ChannelCount, Decodable, Sample, SampleRate, Source};
 use crate::audio_out::{stop_sound, AddAudioSource, Retiring, SoundCategory, StopReason};
 use bevy::prelude::*;
+use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
 use fnv_combat::fx::Sound;
 use fnv_sim::FormId;
 use fnv_world::radio::{self, Broadcast, Listener, RadioForms, Receiver};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Minimum and maximum distance without a radio template [design: AMLRadio's values].
@@ -171,8 +172,6 @@ const STATIC_SOUND: &str = "UIRadioStaticLP";
 
 // ---- playback -------------------------------------------------------------------------
 
-type Stem = rodio::Decoder<Cursor<Arc<[u8]>>>;
-
 /// A panic opening a broken file (a WAV of rate 0) is that file's failure, not the game's
 /// (nvf_assets::guard); one of a rate or channels the mixer cannot take is not opened
 /// (crate::sfx::format_ok).
@@ -192,11 +191,43 @@ fn open_decoder(bytes: &Arc<[u8]>, seekable: bool) -> Option<Stem> {
         .filter(|d| crate::sfx::format_ok(d.channels().get(), d.sample_rate().get()).is_ok())
 }
 
+/// [`open`] with the decoder put `start` into the file.
+fn open_at(bytes: &Arc<[u8]>, start: Duration) -> Option<Stem> {
+    let mut stem = open(bytes)?;
+    if !start.is_zero() && stem.try_seek(start).is_err() {
+        // Decode and drop up to the point instead.
+        let n = (start.as_secs_f64() * stem.sample_rate().get() as f64) as usize * stem.channels().get() as usize;
+        for _ in 0..n {
+            if stem.next().is_none() {
+                break;
+            }
+        }
+    }
+    Some(stem)
+}
+
+/// Seconds the file `bytes` lasts: from the Ogg or WAV headers, else by decoding it.
+fn seconds_of(path: &str, bytes: &Arc<[u8]>) -> Option<f64> {
+    if let Ok(i) = fnv_voice::sound_info(bytes) {
+        return Some(i.seconds);
+    }
+    // A non-seekable MP3 probe keeps a tagged frame count but skips
+    // Symphonia's extrapolation from the opening frames (#10087).
+    let d = open_decoder(bytes, !mp3_path(path))?;
+    Some(radio_file_seconds(path, bytes.len(), d.total_duration(), || {
+        let (ch, rate) = (d.channels().get() as f64, d.sample_rate().get() as f64);
+        d.count() as f64 / (ch * rate)
+    }))
+}
+
 /// One file played from a point in it (or round and round), at a level changed while it
 /// plays.
 #[derive(Asset, TypePath, Clone)]
 pub struct RadioSound {
     bytes: Arc<[u8]>,
+    /// The file's decoder at `start` as it was opened off the main thread, for the first
+    /// playing.
+    first: Arc<Mutex<Option<Stem>>>,
     start: Duration,
     looping: bool,
     level: Arc<AtomicU32>,
@@ -218,10 +249,19 @@ impl RadioSound {
         Self::new(Arc::from(&wav[..]), 0.0, false).unwrap().0
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn new(bytes: Arc<[u8]>, start: f64, looping: bool) -> Option<(RadioSound, Arc<AtomicU32>)> {
-        let d = open(&bytes)?;
+        let start = Duration::from_secs_f64(start.max(0.0));
+        let d = open_at(&bytes, start)?;
+        Some(RadioSound::opened(bytes, d, start, looping))
+    }
+
+    /// `bytes` played from `start`, where its decoder `d` is ([`open_at`]).
+    fn opened(bytes: Arc<[u8]>, d: Stem, start: Duration, looping: bool) -> (RadioSound, Arc<AtomicU32>) {
         let level = Arc::new(AtomicU32::new(0));
-        Some((RadioSound { bytes, start: Duration::from_secs_f64(start.max(0.0)), looping, level: level.clone(), meter: Arc::default(), channels: d.channels(), rate: d.sample_rate() }, level))
+        let (channels, rate) = (d.channels(), d.sample_rate());
+        let first = Arc::new(Mutex::new(Some(d)));
+        (RadioSound { bytes, first, start, looping, level: level.clone(), meter: Arc::default(), channels, rate }, level)
     }
 }
 
@@ -282,18 +322,8 @@ impl Decodable for RadioSound {
     type Decoder = RadioDecoder;
 
     fn decoder(&self) -> RadioDecoder {
-        let mut stem = open(&self.bytes);
-        if let Some(s) = stem.as_mut().filter(|_| !self.start.is_zero()) {
-            if s.try_seek(self.start).is_err() {
-                // Decode and drop up to the point instead.
-                let n = (self.start.as_secs_f64() * self.rate.get() as f64) as usize * self.channels.get() as usize;
-                for _ in 0..n {
-                    if s.next().is_none() {
-                        break;
-                    }
-                }
-            }
-        }
+        let first = self.first.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let stem = first.or_else(|| open_at(&self.bytes, self.start));
         RadioDecoder { stem, bytes: self.bytes.clone(), looping: self.looping, level: self.level.clone(), meter: self.meter.clone(), squares: 0.0, counted: 0, channels: self.channels, rate: self.rate }
     }
 }
@@ -416,9 +446,26 @@ fn line_start(spoke_before: bool, wait_until: f64, now: f64) -> f64 {
     if spoke_before { wait_until.max(now - 1.0).min(now) } else { now }
 }
 
-#[derive(Debug, Default)]
+/// A line a station is about to say, while its songs are read and its sounds measured on
+/// the IO pool: how long each lasts has to be known before the line goes on the air, and
+/// reading a song whole in that frame held it up by some milliseconds (a song without an
+/// Ogg file, which a mod's may be, had to be decoded to its end for it).
+struct Coming {
+    topic: FormId,
+    info: FormId,
+    /// Radio clock it goes on the air at, had its sounds been known.
+    start: f64,
+    reading: Task<Vec<Measured>>,
+}
+
+/// A song's file, its bytes and the seconds it lasts.
+type Measured = (String, Option<Arc<[u8]>>, Option<f64>);
+
+#[derive(Default)]
 struct Programme {
     on_air: Option<OnAir>,
+    /// The line chosen that is not on the air yet.
+    coming: Option<Coming>,
     last: Option<FormId>,
     /// Radio clock before which the station does not look for a line.
     wait_until: f64,
@@ -458,6 +505,10 @@ struct ItrInjected {
     started: f64,
     duration: Option<f64>,
 }
+
+/// Something about to sound: the track, the point it starts at in its file (seconds), the
+/// file and its decoder.
+type OpeningTrack = (Track, f64, Arc<[u8]>, Opening);
 
 /// Something sounding.
 struct Playing {
@@ -541,7 +592,12 @@ pub struct Radio {
     mate_gain_logged: HashMap<u8, i32>,
     playing: HashMap<u32, Playing>,
     pub files: crate::file_bytes::FileBytes,
-    lengths: HashMap<String, f64>,
+    /// Seconds each song's file lasts; `None`: not to be read or decoded.
+    lengths: HashMap<String, Option<f64>>,
+    /// Files a script injected ([`Radio::itr_track_length`]) that are being measured.
+    measuring: HashMap<String, Task<Option<f64>>>,
+    /// The decoders being opened for what is about to be heard, by who plays it.
+    opening: HashMap<u32, OpeningTrack>,
     reported: HashSet<String>,
     space: Option<Space>,
     /// Times each receiver was switched, as last seen.
@@ -676,9 +732,8 @@ impl Radio {
         self.files.fetch(path, vfs, "radio")
     }
 
-    /// A file read at once, for its length when a station's broadcast is laid out (that
-    /// needs every part's length in the same frame; the song's playback then finds it
-    /// kept).
+    /// A file read at once, for its length when a station's broadcast is laid out: one
+    /// [`measure`] did not read before.
     fn bytes(&mut self, vfs: &fnv_vfs::Vfs, path: &str) -> Option<Arc<[u8]>> {
         self.files.get_or_read(path, || match vfs.read(path) {
             Some(Ok(b)) => Some(b.into()),
@@ -690,26 +745,22 @@ impl Radio {
         })
     }
 
-    /// Seconds a file lasts, from the Ogg or WAV headers or the playback decoder.
+    /// Seconds a file lasts ([`seconds_of`]).
     fn length(&mut self, vfs: &fnv_vfs::Vfs, path: &str) -> Option<f64> {
         if let Some(&s) = self.lengths.get(path) {
-            return Some(s);
+            return s;
         }
-        let bytes = self.bytes(vfs, path)?;
-        let secs = match fnv_voice::sound_info(&bytes) {
-            Ok(i) => i.seconds,
-            Err(_) => {
-                // A non-seekable MP3 probe keeps a tagged frame count but skips
-                // Symphonia's extrapolation from the opening frames (#10087).
-                let d = open_decoder(&bytes, !mp3_path(path))?;
-                radio_file_seconds(path, bytes.len(), d.total_duration(), || {
-                    let (ch, rate) = (d.channels().get() as f64, d.sample_rate().get() as f64);
-                    d.count() as f64 / (ch * rate)
-                })
-            }
-        };
+        let secs = self.bytes(vfs, path).and_then(|b| seconds_of(path, &b));
         self.lengths.insert(path.to_string(), secs);
-        Some(secs)
+        secs
+    }
+
+    /// Keep what a line's songs were found to be ([`measure`]).
+    fn keep(&mut self, songs: Vec<Measured>) {
+        for (path, bytes, secs) in songs {
+            self.lengths.insert(path.clone(), secs);
+            self.files.get_or_read(&path, || bytes);
+        }
     }
 }
 
@@ -791,6 +842,51 @@ pub fn heard_part(song: bool, music_on: bool) -> f32 {
     }
 }
 
+/// Read the songs of the line `info` that are not known yet and measure what it says, on
+/// the IO pool; `None` when nothing is left to read.
+fn measure(radio: &Radio, g: &fnv_game::Game, sfx: &Sfx, bank: &Arc<fnv_voice::VoiceBank>, vfs: &Arc<fnv_vfs::Vfs>, base: u32, info: FormId) -> Option<Task<Vec<Measured>>> {
+    let def = g.data.infos.get(&info)?;
+    let voice = def.speaker.map_or(base, |s| s.0);
+    let (mut songs, mut voices) = (Vec::new(), Vec::new());
+    for r in def.response_order() {
+        if let Some(s) = def.responses[r].sound.and_then(|id| sfx.forms.sounds.get(&id)) {
+            let Some(path) = sound_path(s).map(|n| receiver_file(&n, |p| vfs.exists(p))) else { continue };
+            if !radio.lengths.contains_key(&path) {
+                songs.push((path.clone(), radio.files.peek(&path)));
+            }
+            if radio.lengths.get(&path).is_none_or(Option::is_some) {
+                continue;
+            }
+        }
+        voices.extend(bank.file(info.0, r, voice));
+    }
+    if songs.is_empty() && voices.is_empty() {
+        return None;
+    }
+    let (bank, vfs) = (bank.clone(), vfs.clone());
+    Some(IoTaskPool::get_or_init(TaskPool::default).spawn(async move {
+        for path in &voices {
+            // Kept by the bank.
+            bank.seconds(path);
+        }
+        let read = |path: &str| match vfs.read(path)? {
+            Ok(b) => Some(Arc::<[u8]>::from(b)),
+            Err(e) => {
+                warn!("radio: {path}: {e}");
+                None
+            }
+        };
+        songs
+            .into_iter()
+            .map(|(path, kept)| {
+                let bytes = kept.unwrap_or_else(|| read(&path));
+                let secs = bytes.as_ref().and_then(|b| seconds_of(&path, b));
+                (path, bytes, secs)
+            })
+            .collect()
+    }))
+}
+
 /// The parts of a line: per response in the order said, its files and length.
 #[allow(clippy::too_many_arguments)]
 fn parts(radio: &mut Radio, g: &fnv_game::Game, sfx: &Sfx, bank: &fnv_voice::VoiceBank, vfs: &fnv_vfs::Vfs, base: u32, info: FormId) -> Vec<Part> {
@@ -823,6 +919,16 @@ fn parts(radio: &mut Radio, g: &fnv_game::Game, sfx: &Sfx, bank: &fnv_voice::Voi
         out.push(Part { response: r, stereo: path.clone(), path, seconds, song: false, gain: 1.0 });
     }
     out
+}
+
+/// Have station `st` say `info` from radio clock `start`: at once when how long its
+/// sounds last is known, else as soon as it is ([`Coming`]).
+#[allow(clippy::too_many_arguments)]
+fn say(radio: &mut Radio, places: &RadioPlaces, g: &fnv_game::Game, sfx: &Sfx, bank: &Arc<fnv_voice::VoiceBank>, vfs: &Arc<fnv_vfs::Vfs>, st: u32, topic: FormId, info: FormId, start: f64) {
+    match measure(radio, g, sfx, bank, vfs, st, info) {
+        Some(reading) => radio.programmes.entry(st).or_default().coming = Some(Coming { topic, info, start, reading }),
+        None => put_on_air(radio, places, g, sfx, bank, vfs, st, topic, info, start),
+    }
 }
 
 /// Put `info` on the air on station `st` from radio clock `start`, with its log line.
@@ -1449,6 +1555,8 @@ fn play(
                 radio.adopted.insert(st, line);
                 let into = host_now - line.started;
                 let p = radio.programmes.entry(st).or_default();
+                // A pending local choice cannot replace the host’s programme.
+                p.coming = None;
                 let same = p.on_air.as_ref().is_some_and(|on| on.info.0 == line.info && on.part == usize::from(line.part));
                 match take_line(seen, same, p.on_air.as_ref().map(|on| on.started), now, into) {
                     Take::Resync(d) => {
@@ -1506,12 +1614,13 @@ fn play(
             for _ in 0..8 {
                 let p = radio.programmes.entry(st).or_default();
                 if let Some(topic) = p.pending.take() {
-                    if p.conversation && p.on_air.is_some() {
+                    if p.conversation && (p.on_air.is_some() || p.coming.is_some()) {
                         radio.conversations_ignored += 1;
                         info!("radio: {} is still saying a conversation: StartRadioConversation not taken", name(&places, st));
                     } else {
-                        if let Some(on) = p.on_air.take() {
-                            info!("radio: {} interrupted at {} for a conversation", name(&places, st), on.info);
+                        let coming = p.coming.take().map(|c| c.info);
+                        if let Some(info) = p.on_air.take().map(|on| on.info).or(coming) {
+                            info!("radio: {} interrupted at {info} for a conversation", name(&places, st));
                         }
                         let next = with_world(rt, &mut sim, |rt| {
                             let n = rt.game.radio_start(station_ref, topic);
@@ -1525,7 +1634,7 @@ fn play(
                                 radio.conversations += 1;
                                 info!("radio: {} starts a conversation (StartRadioConversation)", name(&places, st));
                                 radio.programmes.entry(st).or_default().conversation = true;
-                                put_on_air(radio, &places, &rt.game, &sfx, &bank, &data.vfs, st, topic, info, now);
+                                say(radio, &places, &rt.game, &sfx, &bank, &data.vfs, st, topic, info, now);
                                 continue;
                             }
                             None => info!("radio: {} has nothing to say for StartRadioConversation", name(&places, st)),
@@ -1533,6 +1642,16 @@ fn play(
                     }
                 }
                 let p = radio.programmes.entry(st).or_default();
+                if let Some(coming) = p.coming.as_mut() {
+                    let Some(songs) = check_ready(&mut coming.reading) else { break };
+                    let (topic, info) = (coming.topic, coming.info);
+                    // Heard from its first sound, however long its files took.
+                    let start = if now - coming.start > JOIN { now } else { coming.start };
+                    p.coming = None;
+                    radio.keep(songs);
+                    put_on_air(radio, &places, &rt.game, &sfx, &bank, &data.vfs, st, topic, info, start);
+                    continue;
+                }
                 if let Some(on) = p.on_air.as_mut() {
                     let secs = on.parts[on.part].seconds;
                     if now < on.started + secs {
@@ -1577,10 +1696,10 @@ fn play(
                     break;
                 };
                 let start = line_start(last.is_some(), p.wait_until, now);
-                put_on_air(radio, &places, &rt.game, &sfx, &bank, &data.vfs, st, topic, info, start);
+                say(radio, &places, &rt.game, &sfx, &bank, &data.vfs, st, topic, info, start);
             }
             let p = radio.programmes.entry(st).or_default();
-            p.quiet = !broadcasting && !p.conversation && p.on_air.is_none();
+            p.quiet = !broadcasting && !p.conversation && p.on_air.is_none() && p.coming.is_none();
         }
         // The host's lines, for the guests (`crate::coop_audio`).
         if let (Some(sh), Some(host_now)) = (shared.as_deref_mut().filter(|s| s.on && s.host), host_now) {
@@ -1688,11 +1807,22 @@ fn play(
         let looping = matches!(w.track, Track::Loop(_));
         // Tried again next frame while the file is being read.
         let crate::file_bytes::Got::Ready(Some(bytes)) = radio.fetch(&data.vfs, &w.path) else { continue };
-        let from = if w.into > JOIN { w.into } else { 0.0 };
-        let Some((sound, level)) = RadioSound::new(bytes, from, looping) else {
+        // Open and seek on the IO pool. A resync invalidates the previous seek.
+        let opening = radio.opening.get_mut(&w.key).filter(|o| !reseek.contains(&w.station) && o.0 == w.track && Arc::ptr_eq(&o.2, &bytes));
+        let Some((_, from, _, opening)) = opening else {
+            let from = if w.into > JOIN { w.into } else { 0.0 };
+            let (file, start) = (bytes.clone(), Duration::from_secs_f64(from));
+            radio.opening.insert(w.key, (w.track.clone(), from, bytes, Opening::by(move || open_at(&file, start))));
+            continue;
+        };
+        let Some(opened) = opening.ready() else { continue };
+        let from = *from;
+        radio.opening.remove(&w.key);
+        let Some((sound, level)) = opened.map(|d| RadioSound::opened(bytes, d, Duration::from_secs_f64(from), looping)) else {
             if radio.reported.insert(w.path.clone()) {
                 warn!("radio: {}: not decoded", w.path);
             }
+            radio.files.mark_broken(w.path.clone());
             continue;
         };
         level.store(gain.to_bits(), Ordering::Relaxed);
@@ -1786,6 +1916,7 @@ fn play(
         slot.0 += f64::from(loud);
         slot.1 += 1;
     }
+    radio.opening.retain(|r, _| sounding.contains(r));
     radio.playing.retain(|r, p| {
         let keep = sounding.contains(r);
         if !keep {
@@ -1853,7 +1984,7 @@ fn itr_radio_vfs_path(raw: &str) -> String {
 enum ItrTrackLength {
     /// Decoded duration in seconds.
     Ready(f64),
-    /// Async VFS read is still in flight.
+    /// Its read or its measuring is still in flight.
     Pending,
     /// Asset is missing from VFS or could not be decoded.
     Missing,
@@ -1868,15 +1999,25 @@ impl Radio {
 
     fn itr_track_length(&mut self, vfs: &Arc<fnv_vfs::Vfs>, path: &str) -> ItrTrackLength {
         if let Some(&secs) = self.lengths.get(path) {
-            return ItrTrackLength::Ready(secs);
+            return secs.map_or(ItrTrackLength::Missing, ItrTrackLength::Ready);
         }
         match self.fetch(vfs, path) {
             crate::file_bytes::Got::Pending => ItrTrackLength::Pending,
             crate::file_bytes::Got::Ready(None) => ItrTrackLength::Missing,
-            crate::file_bytes::Got::Ready(Some(_)) => match self.length(vfs, path) {
-                Some(secs) if secs.is_finite() && secs > 0.0 => ItrTrackLength::Ready(secs),
-                _ => ItrTrackLength::Missing,
-            },
+            crate::file_bytes::Got::Ready(Some(bytes)) => {
+                // Measured on the IO pool, as a station's songs are ([`measure`]).
+                let measuring = self.measuring.entry(path.to_string()).or_insert_with(|| {
+                    let path = path.to_string();
+                    IoTaskPool::get_or_init(TaskPool::default).spawn(async move { seconds_of(&path, &bytes) })
+                });
+                let Some(secs) = check_ready(measuring) else { return ItrTrackLength::Pending };
+                self.measuring.remove(path);
+                self.lengths.insert(path.to_string(), secs);
+                match secs {
+                    Some(secs) if secs.is_finite() && secs > 0.0 => ItrTrackLength::Ready(secs),
+                    _ => ItrTrackLength::Missing,
+                }
+            }
         }
     }
 }
@@ -2421,6 +2562,7 @@ pub const RECEIVED_SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
 mod tests {
     mod itr_track_tests;
     mod transmitter_tests;
+    mod line_tests;
     mod travel_tests;
 
     use super::*;
@@ -2484,7 +2626,7 @@ mod tests {
         let mut radio = Radio::default();
         let seconds = radio.length(&vfs, path).unwrap();
         assert!((seconds - expected).abs() < 1.0 / 48_000.0, "{seconds}");
-        assert_eq!(radio.lengths.get(path), Some(&seconds));
+        assert_eq!(radio.lengths.get(path), Some(&Some(seconds)));
     }
 
     #[test]

@@ -154,7 +154,12 @@ pub(crate) struct Opening(Task<Option<Stem>>);
 impl Opening {
     pub(crate) fn start(bytes: &Arc<[u8]>) -> Opening {
         let bytes = bytes.clone();
-        Opening(IoTaskPool::get_or_init(TaskPool::default).spawn(async move { open(&bytes) }))
+        Opening::by(move || open(&bytes))
+    }
+
+    /// One opened by `open` (the radio's: at the point the station has got to).
+    pub(crate) fn by(open: impl FnOnce() -> Option<Stem> + Send + 'static) -> Opening {
+        Opening(IoTaskPool::get_or_init(TaskPool::default).spawn(async move { open() }))
     }
 
     /// The decoder once it is open (`Some(None)`: the file is not decoded); it is handed
@@ -485,6 +490,19 @@ pub fn incidental_wait(set: &audio::MediaSet, day: bool, r: f32) -> f32 {
     (lo + (hi - lo) * r) * INCIDENTAL_UNIT
 }
 
+/// How far a file of a track about to start is.
+enum Coming {
+    /// Being read ([`crate::file_bytes::FileBytes::fetch`]).
+    Read,
+    /// Read, its decoder being opened.
+    Open(Arc<[u8]>, Opening),
+    /// In: with its decoder (`None`: not decoded), or not to be read.
+    In(Option<(Arc<[u8]>, Option<Stem>)>),
+}
+
+/// A stem of a track about to start: its layer, its archive path and how far it is.
+type ComingStem = (usize, String, Coming);
+
 /// Music being played.
 struct Track {
     key: Key,
@@ -492,9 +510,9 @@ struct Track {
     /// `None`: no file of it could be played, or its files are still being read
     /// ([`Track::waiting`]).
     entity: Option<Entity>,
-    /// The stems still to come off the IO pool (layer, archive path) and whether it
-    /// loops: the track's sound starts when they are all in (#1993).
-    waiting: Option<(Vec<(usize, String)>, bool)>,
+    /// The stems still to come off the IO pool and whether the track loops: its sound
+    /// starts when they are all in (#1993).
+    waiting: Option<(Vec<ComingStem>, bool)>,
     levels: Arc<[AtomicU32; 3]>,
     /// How far each layer is faded in, 0–1.
     level: [f32; 3],
@@ -864,9 +882,9 @@ impl Music {
 
     /// Start what is wanted, silent, with its layers fading in, as the place's music or
     /// a battle loop (`Slot::Place`; the place's music is what the Pip-Boy radio turns
-    /// down) or as music a script asked for (`Slot::Script`). Its files are read off the
-    /// main thread (`FileBytes::fetch`); the sound starts once they are all in
-    /// ([`Music::finish`]), this frame when they were kept already.
+    /// down) or as music a script asked for (`Slot::Script`). Its files are read and their
+    /// decoders opened off the main thread (`FileBytes::fetch`, [`Opening`]); the sound
+    /// starts once they are all in ([`Music::finish`]).
     fn start(&mut self, commands: &mut Commands, vfs: &Arc<fnv_vfs::Vfs>, assets: &mut Assets<LayeredMusic>, w: &Wanted, now: f32, slot: Slot) -> Track {
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
         let mut paths = Vec::new();
@@ -881,7 +899,7 @@ impl Music {
             let Some(file) = file else { continue };
             let shared_seed = shared.map(|(_, _, seed)| seed ^ (u64::from(form) << 8) ^ k as u64);
             match self.file_path(vfs, file, own, shared_seed) {
-                Some(p) => paths.push((k, p)),
+                Some(p) => paths.push((k, p, Coming::Read)),
                 None => self.failed += 1,
             }
         }
@@ -912,29 +930,39 @@ impl Music {
     /// Start `t`'s sound if its files are all in (logging it started, with `layers`, or
     /// that none of its files can be played); else leave it waiting.
     fn finish(&mut self, commands: &mut Commands, vfs: &Arc<fnv_vfs::Vfs>, assets: &mut Assets<LayeredMusic>, t: &mut Track, layers: &str) {
-        let Some((paths, looping)) = t.waiting.as_ref() else { return };
+        let Some((paths, _)) = t.waiting.as_mut() else { return };
         // Every stem is asked for, so their reads run side by side.
-        let (mut got, mut waiting) = (Vec::new(), false);
-        for (k, p) in paths {
-            match self.files.fetch(p, vfs, "music") {
-                crate::file_bytes::Got::Pending => waiting = true,
-                crate::file_bytes::Got::Ready(b) => got.push((*k, p.clone(), b)),
+        let mut waiting = false;
+        for (_, p, coming) in paths {
+            if let Coming::Read = coming {
+                match self.files.fetch(p, vfs, "music") {
+                    crate::file_bytes::Got::Pending => {}
+                    crate::file_bytes::Got::Ready(None) => *coming = Coming::In(None),
+                    crate::file_bytes::Got::Ready(Some(b)) => {
+                        let opening = Opening::start(&b);
+                        *coming = Coming::Open(b, opening);
+                    }
+                }
             }
+            if let Coming::Open(bytes, opening) = coming {
+                if let Some(decoder) = opening.ready() {
+                    *coming = Coming::In(Some((bytes.clone(), decoder)));
+                }
+            }
+            waiting |= !matches!(coming, Coming::In(_));
         }
         if waiting {
             return;
         }
-        let looping = *looping;
-        t.waiting = None;
+        let Some((paths, looping)) = t.waiting.take() else { return };
         let mut stems: Vec<(usize, Arc<[u8]>)> = Vec::new();
         let mut first_play = OpenStems::new();
         let mut format: Option<(ChannelCount, SampleRate)> = None;
-        for (k, path, bytes) in got {
-            let Some(bytes) = bytes else {
+        for (k, path, coming) in paths {
+            let Coming::In(Some((bytes, decoder))) = coming else {
                 self.failed += 1;
                 continue;
             };
-            let decoder = open(&bytes);
             match (decoder.as_ref().map(|d| (d.channels(), d.sample_rate())), format) {
                 (Some(f), None) => format = Some(f),
                 (Some(f), Some(first)) if f == first => {}
@@ -2148,6 +2176,38 @@ mod tests {
             assert_eq!(samples, music.decoder().take(32).map(f32::to_bits).collect::<Vec<_>>());
         }
         assert!(LayeredMusic::single(Arc::from(&b"broken"[..]), false).is_none());
+    }
+
+    /// A set's stems are read and opened off the main thread; its sound starts when all
+    /// are in, with their decoders, without the one that is not decoded.
+    #[test]
+    fn a_set_starts_once_its_stems_are_open() {
+        use bevy::ecs::world::CommandQueue;
+        let dir = std::env::temp_dir().join(format!("nvf-music-stems-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("music")).unwrap();
+        for (name, bytes) in [("a.wav", &*wav(&[8192; 64])), ("b.wav", b"broken"), ("c.wav", &*wav(&[4096; 64]))] {
+            std::fs::write(dir.join("music").join(name), bytes).unwrap();
+        }
+        let vfs = Arc::new(fnv_vfs::Vfs::open(&dir, &[]).unwrap());
+        let mut w = wanted_type(&MusicType { form_id: 7, edid: None, file: Some("a.wav".into()), db: 1.0 }).unwrap();
+        w.files = ["a.wav", "b.wav", "c.wav"].map(|f| Some(f.to_string()));
+        let (world, mut queue) = (World::new(), CommandQueue::default());
+        let (mut music, mut assets) = (Music::default(), Assets::<LayeredMusic>::default());
+        let mut commands = Commands::new(&mut queue, &world);
+        let mut t = music.start(&mut commands, &vfs, &mut assets, &w, 0.0, Slot::Place);
+        assert!(t.entity.is_none() && t.waiting.is_some());
+        let since = std::time::Instant::now();
+        while t.waiting.is_some() {
+            assert!(since.elapsed().as_secs() < 20, "never in");
+            std::thread::sleep(Duration::from_millis(1));
+            music.finish(&mut commands, &vfs, &mut assets, &mut t, "");
+        }
+        assert!(t.entity.is_some());
+        assert_eq!(music.failed, 1);
+        let (_, sound) = assets.iter().next().unwrap();
+        assert_eq!(sound.stems.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [0, 2]);
+        assert!(sound.first.lock().unwrap().as_ref().unwrap().iter().all(|(_, d)| d.is_some()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

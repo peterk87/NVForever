@@ -10,7 +10,7 @@ use bevy::time::TimeUpdateStrategy;
 const WORLD: u32 = 0x3C;
 const ROOM: u32 = 0x500;
 /// The Pip-Boy's station (base, placed reference), and another.
-const OURS: (u32, u32) = (0x800, 0x801);
+pub(super) const OURS: (u32, u32) = (0x800, 0x801);
 const OTHER: (u32, u32) = (0x810, 0x811);
 /// Receivers in the room of the two stations.
 const OURS_PLACED: u32 = 0x900;
@@ -19,7 +19,7 @@ const OTHER_PLACED: u32 = 0x901;
 const MAST: [f32; 3] = [100_000.0, 0.0, 0.0];
 
 /// A data folder of loose files, removed when dropped.
-struct Files(std::path::PathBuf);
+pub(super) struct Files(pub(super) std::path::PathBuf);
 
 impl Drop for Files {
     fn drop(&mut self) {
@@ -28,7 +28,7 @@ impl Drop for Files {
 }
 
 /// Sixty seconds of silence: 8 kHz, mono, 8 bits.
-fn minute() -> Vec<u8> {
+pub(super) fn minute() -> Vec<u8> {
     let n = 60 * 8000u32;
     let mut v = b"RIFF".to_vec();
     v.extend((36 + n).to_le_bytes());
@@ -59,7 +59,7 @@ fn arrive(mut travels: MessageReader<Travel>, mut player: ResMut<Player>, mut lo
 
 /// The player in the room, the Pip-Boy on our station (a line of two parts of 20 s), both
 /// receivers playing.
-fn app() -> (App, Files) {
+pub(super) fn app() -> (App, Files) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let dir = Files(std::env::temp_dir().join(format!("nvf-radio-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))));
     std::fs::create_dir_all(dir.0.join("sound")).unwrap();
@@ -141,7 +141,7 @@ fn app() -> (App, Files) {
 }
 
 /// Frames of no length until `done` (files are read on their own thread).
-fn until(app: &mut App, what: &str, done: impl Fn(&World) -> bool) {
+pub(super) fn until(app: &mut App, what: &str, done: impl Fn(&World) -> bool) {
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
     let t = std::time::Instant::now();
     loop {
@@ -154,7 +154,7 @@ fn until(app: &mut App, what: &str, done: impl Fn(&World) -> bool) {
     }
 }
 
-fn step(app: &mut App, seconds: f64, frames: usize) {
+pub(super) fn step(app: &mut App, seconds: f64, frames: usize) {
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(seconds)));
     for _ in 0..frames {
         app.update();
@@ -171,12 +171,12 @@ fn entity(app: &App, key: u32) -> Option<Entity> {
     app.world().resource::<Radio>().playing.get(&key).map(|p| p.entity)
 }
 
-fn clock(app: &App) -> f64 {
+pub(super) fn clock(app: &App) -> f64 {
     app.world().resource::<Radio>().clock
 }
 
 /// Seconds into the line `station` is saying, its earlier parts counted out.
-fn into(app: &App, station: u32) -> f64 {
+pub(super) fn into(app: &App, station: u32) -> f64 {
     let r = app.world().resource::<Radio>();
     r.clock - r.programmes[&station].on_air.as_ref().expect("on the air").started
 }
