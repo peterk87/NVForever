@@ -37,7 +37,10 @@
 //!   the cap by at most that one predecessor's share, from the replacement's first full
 //!   model until the predecessor has faded out. A model refused for the budget is
 //!   recorded apart from one too small ([`Choice::Budget`]), and its cell is judged again
-//!   once room for it comes back.
+//!   once room for it comes back. While cells wait for that one rebuilt cell to rest, a
+//!   cell queued behind them goes first only where the budget has room for what it and
+//!   they ask for; else it waits too, so near the cap the nearer cell comes first however
+//!   much of a frame's time is left [design].
 //! - **Draw-only**, as the ring's cells: a distant cell's entity carries [`DistantCell`]
 //!   and `nvf_play::DrawOnlyCell`, never `world::CellEntity` or `nvf_play::RenderCell`; its
 //!   models keep `RefVisual` (the simulation's enable state, `activate::sync_visuals` on
@@ -695,6 +698,12 @@ pub struct CellState {
     under: bool,
     /// What it drew of each reference.
     plan: HashMap<u32, Choice>,
+    /// Valid only for this cell's unchanged plan. Model overrides invalidate
+    /// this in `mark_overridden`; replacing the cell drops it.
+    credit_wait: Option<CreditWait>,
+    /// The triangles that rebuild asks for beyond those of its full models now
+    /// ([`leaves_room`]).
+    asks_more: u64,
     /// What its plan was judged for, and its block's answer then.
     stamp: Stamp,
     segment: Option<bool>,
@@ -706,8 +715,6 @@ pub struct CellState {
     full_of: Retained,
     /// The smallest full model refused for the budget, if any ([`Choice::Budget`]).
     refused_min: Option<u64>,
-    /// Its rebuild was planned and waits for the predecessor credit.
-    credit_wait: Option<CreditWait>,
     /// The cell it replaces, until this one rests.
     old: Option<Old>,
     /// What its meshes' ranges were last given for ([`fade_distant`]).
@@ -1086,6 +1093,50 @@ pub fn rebuild_waits_for_credit(c: Grid, credit: Option<Grid>, prev_tris: u64, h
     prev_tris > 0 && has_full && credit.is_some_and(|held| held != c)
 }
 
+/// The triangles the full models of a plan ask for, each counted as the fit counts it
+/// ([`candidates`]: [`UNKNOWN_TRIANGLES`] for one not drawn so far).
+fn plan_tris(list: &CellList, plan: &[(usize, Choice)], tris_of: &HashMap<String, u64>) -> u64 {
+    plan.iter().filter(|(_, ch)| *ch == Choice::Full).map(|&(i, _)| tris_of.get(&list.entries[i].full).copied().unwrap_or(UNKNOWN_TRIANGLES)).sum()
+}
+
+/// Whether a queued cell asking for `asks_more` triangles beyond those it has may be built
+/// before the waiting cells ahead of it, which ask for `ahead`: only where the budget has
+/// room for both, else it would take what a nearer cell gets once the credit is free
+/// [design].
+fn leaves_room(b: Budget, ahead: u64, asks_more: u64) -> bool {
+    ahead == 0 || asks_more == 0 || b.total() + ahead + asks_more <= FULL_TRIANGLE_BUDGET
+}
+
+/// Whether a queued cell planned before still waits while another holds the credit: always
+/// with full models of its own ([`rebuild_waits_for_credit`]), else until it leaves room
+/// for the `ahead` triangles of the cells waiting before it ([`leaves_room`]). Then its own
+/// are added to them.
+fn still_waits(s: &CellState, budget: Budget, ahead: &mut u64) -> bool {
+    let waits = s.full_tris() > 0 || !leaves_room(budget, *ahead, s.asks_more);
+    if waits {
+        *ahead += s.asks_more;
+    }
+    waits
+}
+
+/// Whether queued cell `c`, just planned with full models of `asks` triangles in all, waits
+/// for the credit or behind cells that do, by the rules of [`still_waits`]; then it stays
+/// queued with `wait` and what it asks for.
+fn queue_waits(st: &mut DistantState, c: Grid, wait: CreditWait, has_full: bool, asks: u64, budget: Budget, ahead: &mut u64) -> bool {
+    let prev_tris = st.cells.get(&c).map_or(0, CellState::full_tris);
+    let asks_more = asks.saturating_sub(prev_tris);
+    if !rebuild_waits_for_credit(c, st.credit, prev_tris, has_full) && leaves_room(budget, *ahead, asks_more) {
+        return false;
+    }
+    if let Some(s) = st.cells.get_mut(&c) {
+        s.credit_wait = Some(wait);
+        s.asks_more = asks_more;
+    }
+    *ahead += asks_more;
+    st.rebuild.insert(c);
+    true
+}
+
 /// The model (path, alternate textures) a planned reference draws.
 fn model_of(e: &Entry, ch: Choice) -> Option<(&str, &[AltTexture])> {
     match ch {
@@ -1302,6 +1353,9 @@ pub fn stream(
     let skip = |e: &Entry| streamer.model_overrides.contains_key(&e.p.form_id) || !full_detail::drawn_for_enable_state(e.enabled, e.p.deleted(), simulated);
     let mut waiting = 0usize;
     let mut stopped = false;
+    // The triangles asked for by the cells of this queue that wait for the credit or behind
+    // one that does.
+    let mut ahead = 0u64;
     for (c, replaces) in todo {
         if (progressed && Instant::now() >= deadline) || waiting >= PREFETCH_CELLS {
             stopped = true;
@@ -1321,7 +1375,7 @@ pub fn stream(
         let segment = blocks.segment(c);
         let room = FULL_TRIANGLE_BUDGET.saturating_sub(budget.total());
         let wait = CreditWait { list: list.clone(), now, segment, simulated, refused_fits: st.cells.get(&c).is_some_and(|s| s.refused_min.is_some_and(|m| m <= room)) };
-        if replaces && st.credit.is_some_and(|held| held != c) && st.cells.get(&c).is_some_and(|s| s.credit_wait.as_ref() == Some(&wait)) {
+        if replaces && st.credit.is_some_and(|held| held != c) && st.cells.get(&c).is_some_and(|s| s.credit_wait.as_ref() == Some(&wait) && still_waits(s, budget, &mut ahead)) {
             // Still waiting, nothing to plan: it stays queued, and the frame's one item past
             // the deadline is left for a cell with work.
             continue;
@@ -1345,14 +1399,10 @@ pub fn stream(
             }
             // Wait for the predecessor credit if another cell holds it: rebuilding a
             // cell that carries full models without credit could drop its own models near
-            // the budget cap.
-            let prev_tris = st.cells.get(&c).map_or(0, CellState::full_tris);
+            // the budget cap. A cell behind one that waits leaves it room there too.
             let has_full = plan.iter().any(|&(_, ch)| ch == Choice::Full);
-            if rebuild_waits_for_credit(c, st.credit, prev_tris, has_full) {
-                if let Some(s) = st.cells.get_mut(&c) {
-                    s.credit_wait = Some(wait);
-                }
-                st.rebuild.insert(c);
+            let asks = plan_tris(&list, &plan, &st.tris_of);
+            if queue_waits(st, c, wait, has_full, asks, budget, &mut ahead) {
                 continue;
             }
         }
@@ -2000,13 +2050,14 @@ fn finish(commands: &mut Commands, st: &mut DistantState, c: Grid, sp: CellSpawn
         leaving: false,
         under: false,
         plan: sp.drawn,
+        credit_wait: None,
+        asks_more: 0,
         stamp: sp.stamp,
         segment: sp.segment,
         flagged,
         dirty: sp.dirty,
         full_of: sp.full_of.into(),
         refused_min: sp.refused_min,
-        credit_wait: None,
         old,
         applied: None,
         old_applied: None,
@@ -3047,6 +3098,8 @@ pub(crate) mod tests {
         assert_eq!(plan.iter().map(|p| p.1).collect::<Vec<_>>(), [Choice::Full, Choice::Small, Choice::Lod, Choice::Held]);
         let set = drawn_set(&list, &plan);
         assert_eq!(set.len(), 2);
+        assert_eq!(plan_tris(&list, &plan, &HashMap::new()), UNKNOWN_TRIANGLES, "the one full model, not drawn so far");
+        assert_eq!(plan_tris(&list, &plan, &HashMap::from([(list.entries[0].full.clone(), 120)])), 120);
         // The block not known yet: the flagged one waits.
         assert_eq!(plan_cell(&list, (8, 0), (0, 0), &[], None, None, &no_skip)[3].1, Choice::Unknown);
         // Its segment empty: drawn by size.
@@ -3108,17 +3161,66 @@ pub(crate) mod tests {
             leaving: false,
             under: false,
             plan: HashMap::new(),
+            credit_wait: None,
+            asks_more: 0,
             stamp: Stamp::default(),
             segment: None,
             flagged: false,
             dirty: false,
             full_of: HashMap::from([(1, full_tris)]).into(),
             refused_min: None,
-            credit_wait: None,
             old: old.map(|t| Old { entity: Entity::PLACEHOLDER, full_of: HashMap::from([(1, t)]), drawn: HashSet::from([1]) }),
             applied: None,
             old_applied: None,
             extent: None,
+        }
+    }
+
+
+    /// Near the triangle cap a cell behind one that waits for the credit goes first only
+    /// where the budget has room for both, the same with time left in the frame (both planned
+    /// in it) and with the time spent (the nearer one planned a frame earlier and passed over).
+    #[test]
+    fn a_cell_behind_a_waiting_one_leaves_it_its_triangles() {
+        let (holder, near, far) = ((4, 0), (5, 0), (6, 0));
+        let list = Arc::new(CellList::default());
+        let wait = || CreditWait { list: list.clone(), now: Stamp::default(), segment: None, simulated: true, refused_fits: false };
+        // The near cell draws 40 triangles and asks for 140, the far one has none and asks
+        // for 100: each wants 100 more.
+        for (room, far_waits) in [(100, true), (199, true), (200, false)] {
+            for time_left in [true, false] {
+                let mut st = DistantState { credit: Some(holder), ..default() };
+                st.cells.insert(holder, drawn_cell(FULL_TRIANGLE_BUDGET - 60 - room, Some(20)));
+                st.cells.insert(near, drawn_cell(40, None));
+                st.cells.insert(far, drawn_cell(0, None));
+                let budget = st.budget();
+                assert_eq!(FULL_TRIANGLE_BUDGET - budget.total(), room);
+                let mut ahead = 0;
+                assert!(queue_waits(&mut st, near, wait(), true, 140, budget, &mut ahead), "the credit is the holder's");
+                if !time_left {
+                    ahead = 0;
+                    assert!(still_waits(&st.cells[&near], budget, &mut ahead), "passed over in the next frame");
+                }
+                assert_eq!(ahead, 100);
+                assert_eq!(queue_waits(&mut st, far, wait(), true, 100, budget, &mut ahead), far_waits, "room {room}, time left {time_left}");
+                assert!(st.rebuild.contains(&near) && st.rebuild.contains(&far) == far_waits);
+                if far_waits {
+                    let mut ahead = 0;
+                    assert!(still_waits(&st.cells[&near], budget, &mut ahead) && still_waits(&st.cells[&far], budget, &mut ahead), "and in the frames after");
+                    assert_eq!(ahead, 200, "a third cell leaves room for both");
+                    assert!(!still_waits(&st.cells[&far], Budget { retained: budget.retained - 100, ..budget }, &mut 100), "until there is room for both");
+                }
+                // The holder rests: the near cell is next and what it asks for fits, which it
+                // would not have after the far one.
+                st.cells.get_mut(&holder).unwrap().old = None;
+                st.release_credit();
+                let budget = st.budget();
+                assert!(!queue_waits(&mut st, near, wait(), true, 140, budget, &mut 0));
+                assert!(admits(budget, 40, 140, FULL_TRIANGLE_BUDGET));
+                if room == 100 {
+                    assert!(!admits(Budget { reserved: 100, ..budget }, 40, 140, FULL_TRIANGLE_BUDGET));
+                }
+            }
         }
     }
 

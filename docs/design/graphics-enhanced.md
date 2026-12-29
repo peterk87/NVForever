@@ -3827,7 +3827,11 @@ not the original's behaviour; the code is `engine/nvforever/src/distant_objects.
   refused for the budget is counted apart from one too small (the summary's `past the
   triangle budget`), and its cell is judged again once room for its smallest refused
   model comes back (looked at before spawning and again after the frame's replacements,
-  so room freed late in a frame counts at once). A worker's fit is taken only while it is for the centre and reach
+  so room freed late in a frame counts at once). While cells wait for the one rebuilt cell
+  to rest, a cell queued behind them is built before them only where the budget has room for
+  what it and they ask for (`leaves_room`); else it waits too, so near the cap the nearer
+  cell comes first however much of a frame's time is left [design]. A worker's
+  fit is taken only while it is for the centre and reach
   judged now. Logged once per centre: `distant objects: full models past 4000000 triangles;
   size ratio raised from <n> cells out (up to <r>)`.
 - **Draw-only**: as the ring's cells. A distant cell's entity is a `DistantCell` and an
