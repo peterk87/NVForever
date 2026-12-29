@@ -138,6 +138,9 @@ BNAM width and height; OBND max z without BNAM). OBND does not give the tree's s
 WastelandShrub01's OBND z 0-175 equals its BNAM, but its billboard shows a tree 0.62 of
 that tall [observed].
 
+For the row Lighter distant plants (#9713) `generate_coarse` makes the same tree with lighter wood:
+half the sides (at least 3), every other ring and the last, and no wood on thin branches.
+
 ## 6. Textures and records [observed]
 
 - Use: WastelandNV places 18,050 TREE references: WastelandShrub01 17,998,

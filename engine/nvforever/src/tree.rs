@@ -16,6 +16,7 @@ use nvf_assets::model::ModelCtx;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::far_plants;
 use crate::world::WorldData;
 
 pub type LeafMaterial = ExtendedMaterial<StandardMaterial, LeafCards>;
@@ -107,7 +108,7 @@ impl MaterialExtension for LeafCards {
     ) -> Result<(), SpecializedMeshPipelineError> {
         descriptor.vertex.shader_defs.push("TREE_LEAVES".into());
         // Fewer, larger cards with distance (Lighter distant plants).
-        if crate::far_plants::parts().leaves {
+        if far_plants::parts().leaves {
             descriptor.vertex.shader_defs.push("TREE_THIN".into());
         }
         // Trees fade in and out with their cells (fade.rs).
@@ -274,6 +275,8 @@ pub struct TreePart {
     pub aabb: Aabb,
     /// Leaf cards: the same cards in each draw order ([`LeafOrder`]); `mesh` is the first.
     pub leaf_orders: Option<Arc<[Handle<Mesh>; LEAF_ORDERS]>>,
+    /// Bark: the coarse wood for far away (far_plants.rs), when the run uses it.
+    pub coarse: Option<Handle<Mesh>>,
 }
 
 /// Headings around the trunk that leaf cards have a draw order for.
@@ -395,15 +398,20 @@ fn build(
     let rec = fnv_world::placed::tree_record(world.lo, world.schema, tree)?;
     let bytes = models.data.read(&rec.model)?;
     // A broken file (an error or a panic) draws the billboard instead.
-    let (spt, g) = match nvf_assets::guard::guarded(|| {
+    let (spt, g, coarse) = match nvf_assets::guard::guarded(|| {
         let spt = fnv_spt::Tree::parse(&bytes).map_err(|e| e.to_string())?;
         let mut g = fnv_spt::generate(&spt);
+        let coarse = far_plants::parts().bark.then(|| {
+            // Game units to the tree's own: the inverse of `scale` below.
+            let units = g.width().max(g.top()) / rec.size.unwrap_or(1.0).max(1e-6);
+            fnv_spt::generate_coarse(&spt, far_plants::THIN_BRANCH * units)
+        });
         // Physical lighting: the canopy's dome normals in place of the original-look rule
         // (fnv_spt `canopy_normals`; speedtree.md §6).
         if nvf_assets::authored::physical_pbr() {
             fnv_spt::canopy_normals(&mut g.leaves);
         }
-        Ok((spt, g))
+        Ok((spt, g, coarse))
     }) {
         Ok(v) => v,
         Err(e) => {
@@ -421,16 +429,19 @@ fn build(
     if !g.indices.is_empty() {
         let bark = bark_texture(&spt.bark_texture);
         let image = bark.and_then(|b| models.textures.get(&b, true, &models.data, &mut models.images, models.formats.as_deref()));
-        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
         let aabb = bounds(g.positions.iter().copied(), sway);
-        if let Some(d) = rec.branch_dimming {
-            let c: Vec<[f32; 4]> = g.positions.iter().map(|p| dim_colour(g.brightness(d, p[2]))).collect();
-            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, c);
-        }
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, g.positions.clone());
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, g.normals.clone());
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, g.uvs.clone());
-        mesh.insert_indices(bevy::mesh::Indices::U32(g.indices.clone()));
+        let mesh_of = |wood: &fnv_spt::Geometry| {
+            let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
+            if let Some(d) = rec.branch_dimming {
+                let c: Vec<[f32; 4]> = wood.positions.iter().map(|p| dim_colour(g.brightness(d, p[2]))).collect();
+                mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, c);
+            }
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, wood.positions.clone());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, wood.normals.clone());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, wood.uvs.clone());
+            mesh.insert_indices(bevy::mesh::Indices::U32(wood.indices.clone()));
+            mesh
+        };
         let mat = bark_materials.add(BarkMaterial {
             base: StandardMaterial {
                 base_color: if image.is_some() { Color::WHITE } else { Color::srgb(0.3, 0.25, 0.2) },
@@ -441,7 +452,10 @@ fn build(
             },
             extension: BarkWind { wind },
         });
-        parts.push(TreePart { mesh: models.meshes.add(mesh), material: PartMaterial::Bark(mat), aabb, leaf_orders: None });
+        // Wood of 3-sided branches hardly gets lighter: only a third fewer triangles are worth a
+        // second mesh.
+        let coarse = coarse.filter(|c| !c.indices.is_empty() && 3 * c.indices.len() <= 2 * g.indices.len()).map(|c| models.meshes.add(mesh_of(&c)));
+        parts.push(TreePart { mesh: models.meshes.add(mesh_of(&g)), material: PartMaterial::Bark(mat), aabb, leaf_orders: None, coarse });
     }
 
     if !g.leaves.is_empty() {
@@ -552,7 +566,7 @@ fn build(
             },
             extension: LeafCards { wind: WindParams { crown, ..wind } },
         });
-        parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)) });
+        parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)), coarse: None });
     }
     (!parts.is_empty()).then_some(TreeVisual { parts, scale })
 }
@@ -639,7 +653,10 @@ pub fn spawn(commands: &mut Commands, parent: Entity, v: &TreeVisual, rt: Mat4, 
         let common = (Mesh3d(p.mesh.clone()), t, p.aabb, NoAutoAabb, extra.clone(), crate::shadow_rate::TreePart);
         match &p.material {
             PartMaterial::Bark(m) => {
-                commands.entity(parent).with_child((common, MeshMaterial3d(m.clone())));
+                let mut bark = commands.spawn((common, MeshMaterial3d(m.clone()), ChildOf(parent)));
+                if let Some(coarse) = &p.coarse {
+                    bark.insert(far_plants::BarkDetail::new(p.mesh.clone(), coarse.clone()));
+                }
             }
             // Leaf cards cast shadows (onto the ground and other objects) but receive
             // none: in the shadow pass they face the light, in the main pass the camera,
