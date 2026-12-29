@@ -1,6 +1,8 @@
 //! WorldStreamingPlugin: load the cells around the camera and spawn their terrain and
 //! references; unload cells that fall out of range.
 
+pub(crate) mod travel_ahead;
+
 use fnv_extender::traits::*;
 use crate::fade::CellFade;
 use crate::place_layers::{self, Layered, PlaceRoot, PlaceSlots, Slot};
@@ -1435,7 +1437,7 @@ fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[Str
 fn read_ahead(world: &WorldData, streamer: &mut Streamer, centre: (i32, i32), (near, ring): (i32, i32), tile: f32, models: &mut ModelCtx) {
     let Streamer { ahead, loaded, spawning, hide, model_overrides, .. } = streamer;
     let area = AheadArea { centre, inner: 0, ring, near, give_up: true, start: true, deadline: None };
-    read_ahead_cells_with(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, Some(model_overrides), loaded_models, tile, models);
+    read_ahead_cells_with(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, Some(model_overrides), loaded_models, tile, models, None);
 }
 
 /// [design, #5771] [`read_ahead`] for interior `id`, whose one cell a staged place spawns
@@ -1455,7 +1457,7 @@ pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: 
             if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                 waters.push(w);
             }
-            let warm = warm_cell_textures(warmer, lo, schema, None, waters, ReadPriority::NOW);
+            let warm = warm_cell_textures(warmer, lo, schema, None, waters, ReadPriority::NOW, None);
             POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             CellAhead { models: ahead_keys(models), terrain: None, ready: false, warm }
         });
@@ -1522,7 +1524,7 @@ fn read_ahead_order(centre: (i32, i32), inner: i32, ring: i32) -> Vec<(i32, i32)
 /// prepared; forget cells far beyond the ring.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: AheadArea, skip: impl Fn(&(i32, i32)) -> bool, hide: &[String], filter: ModelFilter, tile: f32, models: &mut ModelCtx) {
-    read_ahead_cells_with(world, ahead, area, skip, hide, None, filter, tile, models);
+    read_ahead_cells_with(world, ahead, area, skip, hide, None, filter, tile, models, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1536,6 +1538,7 @@ fn read_ahead_cells_with(
     filter: ModelFilter,
     tile: f32,
     models: &mut ModelCtx,
+    prediction: Option<&std::sync::Arc<travel_ahead::Listing>>,
 ) {
     let AheadArea { centre, inner, ring, near, give_up, start, deadline } = area;
     let late = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
@@ -1587,20 +1590,33 @@ fn read_ahead_cells_with(
             let cell_water = cell.has_water().then(|| cell.water_type.or(world.index.worldspaces.get(&world.world).and_then(|w| w.water))).flatten();
             let warmer = warmer.get_or_insert_with(|| models.texture_warmer()).clone();
             let cell_overrides = shared_overrides.get_or_insert_with(|| overrides.filter(|m| !m.is_empty()).map(|m| std::sync::Arc::new(m.clone()))).clone();
-            let priority = cell_priority(c, centre, near);
+            let priority = prediction.map_or_else(|| cell_priority(c, centre, near), |_| ReadPriority::PREDICTION);
+            let report = prediction.cloned();
             // Its ticket kept with it: a cell the streamer comes to wait on moves its listing up
             // (`cell_ready`).
             let listing = nvf_assets::read_pool::spawn_at(priority, async move {
-                let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), filter);
+                let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), |lo, p, base| {
+                    if let Some(report) = &report {
+                        if matches!(&base.sig, b"NPC_" | b"CREA") {
+                            report.actor(base.form_id);
+                        }
+                    }
+                    filter(lo, p, base)
+                });
                 if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                     waters.push(w);
                 }
                 let terrain = land.and_then(|l| prepare_terrain(lo, schema, l, c, tile, around, spec, draw));
-                let warm = warm_cell_textures(warmer, lo, schema, terrain.as_ref(), waters, priority);
+                let warm = warm_cell_textures(warmer, lo, schema, terrain.as_ref(), waters, priority, report);
                 POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 CellAhead { models: ahead_keys(models), terrain, ready: false, warm }
             });
             ahead.listing.insert(c, listing);
+            // [design] One new listing per menu frame. Model requests are
+            // sliced separately, as a single busy cell can have hundreds.
+            if prediction.is_some() {
+                break;
+            }
         }
     }
     let mut done = Vec::new();
@@ -1614,7 +1630,7 @@ fn read_ahead_cells_with(
     done.sort_by_key(|(c, _)| steps(c) * 1000 + (c.0 - centre.0).abs() + (c.1 - centre.1).abs());
     for (c, mut a) in done {
         // Past the deadline its models are asked for when the cell is (`cell_ready`).
-        if !late() {
+        if prediction.is_none() && !late() {
             a.ready = models.models_ready_keyed_at(&a.models, cell_priority(c, centre, near));
         }
         ahead.listed.insert(c, a);
@@ -1674,26 +1690,42 @@ fn warm_cell_textures(
     terrain: Option<&TerrainPrep>,
     waters: Vec<u32>,
     priority: ReadPriority,
+    report: Option<std::sync::Arc<travel_ahead::Listing>>,
 ) -> Option<(Task<()>, ReadTicket)> {
     let land = terrain.map(|t| t.textures(lo, schema)).unwrap_or_default();
     if land.is_empty() && waters.is_empty() {
         return None;
     }
-    Some(nvf_assets::read_pool::spawn_at(priority, async move {
+    if let Some(r) = &report {
+        r.textures(land.iter().map(|(_, n)| 1 + usize::from(n.is_some())).sum::<usize>() + waters.len());
+    }
+    let tickets = report.clone();
+    let job = nvf_assets::read_pool::spawn_at(priority, async move {
+        let decoded = |ready: bool| {
+            if let Some(r) = &report {
+                r.decoded(ready);
+            }
+        };
         for (diffuse, normal) in &land {
-            warmer.colour(diffuse);
+            decoded(warmer.colour(diffuse));
             if let Some(n) = normal.as_deref() {
-                warmer.normal(n);
+                decoded(warmer.normal(n));
             }
             warmer.terrain_heights(diffuse);
         }
         for wid in waters {
             if let Some(noise) = fnv_world::sky::water(lo, schema, wid).and_then(|w| w.noise_texture) {
-                warmer.linear(&noise);
+                decoded(warmer.linear(&noise));
+            } else if let Some(r) = &report {
+                r.no_noise();
             }
         }
         POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }))
+    });
+    if let Some(r) = tickets {
+        r.warm(job.1);
+    }
+    Some(job)
 }
 
 /// The distinct models (path, alternate textures) and placed-water (`PWAT`) water types the
@@ -1707,7 +1739,7 @@ fn cell_plan(
     refs: &[u32],
     hide: &[String],
     overrides: Option<&HashMap<u32, String>>,
-    filter: ModelFilter,
+    filter: impl Fn(&LoadOrder, &Placement, &BaseObject) -> bool,
 ) -> (Vec<(String, Vec<AltTexture>)>, Vec<u32>) {
     let mut seen = HashSet::new();
     let mut out = Vec::new();

@@ -1155,6 +1155,37 @@ impl ModelCache {
         self.fetching.len() + self.fetched.len()
     }
 
+    /// [design] Only requests still owned by the map. An ordinary cell that
+    /// has asked since has already raised its ticket and keeps it.
+    pub fn finish_prediction(&mut self, approved: bool) {
+        self.tickets.retain(|key, (ticket, priority)| {
+            if *priority == ReadPriority::PREDICTION {
+                if approved {
+                    ticket.raise(ReadPriority::NOW);
+                    *priority = ReadPriority::NOW;
+                } else if ticket.cancel() {
+                    self.fetching.remove(key);
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    /// An already prepared model, without starting a read.
+    pub fn prepared_for(&self, key: &ReadyKey) -> Option<&Arc<PreparedModel>> {
+        self.map.get(&key.key)?.as_ref()
+    }
+
+    fn claim_prediction(&mut self, key: &str) {
+        if let Some((ticket, last)) = self.tickets.get_mut(key) {
+            if *last == ReadPriority::PREDICTION {
+                *last = ReadPriority::default();
+                ticket.raise(*last);
+            }
+        }
+    }
+
     /// [design] Give up the models of `gone` (the cells the streamer let go of) still waiting
     /// for a read-pool thread, unless `kept` (the cells it still reads ahead) asks for them
     /// too: their work is dropped without running. One begun runs to its end and is taken in
@@ -2044,6 +2075,7 @@ impl ModelCtx<'_> {
             }
             ready = false;
             if self.cache.fetching.contains_key(&key) || self.cache.fetched.contains_key(&key) {
+                self.cache.claim_prediction(&key);
                 continue;
             }
             self.fetch(key, path, false, swaps.to_vec(), &mut shared, ReadPriority::default());
@@ -2074,6 +2106,9 @@ impl ModelCtx<'_> {
             }
             ready = false;
             if self.cache.fetching.contains_key(&k.key) {
+                if priority.is_none() {
+                    self.cache.claim_prediction(&k.key);
+                }
                 // Only a priority before the last one asked goes to the queue: a cell waited
                 // on asks every frame.
                 if let Some((p, (ticket, last))) = priority.zip(self.cache.tickets.get_mut(&k.key)) {
