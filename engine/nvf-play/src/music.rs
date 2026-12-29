@@ -79,6 +79,7 @@ use crate::{Location, PlayState, PlayWorld};
 use bevy::audio::{AudioSinkPlayback, ChannelCount, Decodable, Sample, SampleRate, Source};
 use crate::audio_out::{AddAudioSource, SoundCategory};
 use bevy::prelude::*;
+use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
 use fnv_combat::rng::SplitMix;
 use fnv_sim::FormId;
 use fnv_world::audio::{self, AudioForms, AudioMarker, MediaSetKind, SoundMarker};
@@ -134,7 +135,7 @@ pub fn game_hour(sim: &SimState) -> f32 {
     sim.world.calendar().map_or(12.0, |c| c.hour).rem_euclid(24.0)
 }
 
-type Stem = rodio::Decoder<Cursor<Arc<[u8]>>>;
+pub(crate) type Stem = rodio::Decoder<Cursor<Arc<[u8]>>>;
 type OpenStems = Vec<(usize, Option<Stem>)>;
 
 /// A panic opening a broken file (a WAV of rate 0) is that file's failure, not the game's
@@ -145,6 +146,22 @@ fn open(bytes: &Arc<[u8]>) -> Option<Stem> {
         .ok()
         .flatten()
         .filter(|d| crate::sfx::format_ok(d.channels().get(), d.sample_rate().get()).is_ok())
+}
+
+/// A file's decoder being opened on the IO pool.
+pub(crate) struct Opening(Task<Option<Stem>>);
+
+impl Opening {
+    pub(crate) fn start(bytes: &Arc<[u8]>) -> Opening {
+        let bytes = bytes.clone();
+        Opening(IoTaskPool::get_or_init(TaskPool::default).spawn(async move { open(&bytes) }))
+    }
+
+    /// The decoder once it is open (`Some(None)`: the file is not decoded); it is handed
+    /// over once.
+    pub(crate) fn ready(&mut self) -> Option<Option<Stem>> {
+        check_ready(&mut self.0)
+    }
 }
 
 /// Up to three music files of one format played in step, each at its own level, which
@@ -176,10 +193,15 @@ impl LayeredMusic {
     /// (the first of the three); `None` when it is not decoded.
     pub fn single(bytes: Arc<[u8]>, looping: bool) -> Option<(LayeredMusic, Arc<[AtomicU32; 3]>)> {
         let d = open(&bytes)?;
+        Some(LayeredMusic::opened(bytes, d, looping))
+    }
+
+    /// [`LayeredMusic::single`] of a file whose decoder is open already ([`Opening`]).
+    pub(crate) fn opened(bytes: Arc<[u8]>, d: Stem, looping: bool) -> (LayeredMusic, Arc<[AtomicU32; 3]>) {
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
         let (channels, rate) = (d.channels(), d.sample_rate());
         let first = Arc::new(Mutex::new(Some(vec![(0, Some(d))])));
-        Some((LayeredMusic { stems: vec![(0, bytes)], first, levels: levels.clone(), channels, rate, looping, start: 0.0, shared: None }, levels))
+        (LayeredMusic { stems: vec![(0, bytes)], first, levels: levels.clone(), channels, rate, looping, start: 0.0, shared: None }, levels)
     }
 
     /// Start the first playing `part` (0 to 1) of the way into the first file.
