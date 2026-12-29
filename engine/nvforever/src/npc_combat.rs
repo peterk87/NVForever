@@ -1299,6 +1299,8 @@ struct Stats {
     /// fiend_facing].
     shot_offs: Vec<f32>,
     seen_offs: Vec<f32>,
+    /// How many of `seen_offs` are over 10°.
+    seen_far_off: usize,
     /// Crouching (§14.2): times crouched to fire, behind low cover; stood up, for a
     /// close-combat enemy; shifts.
     crouches: usize,
@@ -2269,7 +2271,7 @@ fn embedded_gun(c: &Combat, g: &fnv_game::Game, me: FormId, names: &[Option<Stri
     };
     let world = &g.world;
     let equipped = world.equipment(me).unwrap_or_default();
-    let carried: Vec<FormId> = world.peek(me).and_then(|s| s.inventory.as_ref()).map(|inv| inv.iter().map(|(id, _)| id).collect()).unwrap_or_default();
+    let carried = world.peek(me).and_then(|s| s.inventory.as_ref()).into_iter().flat_map(|inv| inv.iter().map(|(id, _)| id));
     let guns: Vec<FormId> = equipped.into_iter().chain(carried).filter(usable).collect();
     // SetPreventWeaponSwitch: the gun in use stays (`Game::prevent_weapon_switch`).
     if let Some(gun) = current.filter(|w| guns.contains(w) && g.prevent_weapon_switch(me)) {
@@ -2428,6 +2430,32 @@ fn settle_for_use(ranged: Option<&mut RangedAttack>) {
     }
 }
 
+/// Whether [`fight`] leaves out what cannot change a fight: the whole table of who is where
+/// while nobody fights, and going through every fighter's state again for each fighter.
+/// `NVF_FIGHT_LEAN=0` works all of it out as before; the fights are the same.
+fn lean_fight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_FIGHT_LEAN").is_none_or(|v| v != "0"))
+}
+
+/// What the other fighters ask of one: its target, whether it fights with a gun, and
+/// whether it has fired it ([`Fighter::opened_fire`]). A few bytes each, side by side,
+/// instead of a walk through all of every [`Fighter`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Seat {
+    id: u32,
+    target: FormId,
+    gun: bool,
+    opened: bool,
+}
+
+/// Everyone's [`Seat`] in the order `fighters` gives them. Written again whenever a fighter
+/// is added or changes its target or arm; `opened` is the one thing that changes besides.
+fn seat(fighters: &HashMap<u32, Fighter>, seats: &mut Vec<Seat>) {
+    seats.clear();
+    seats.extend(fighters.iter().map(|(id, x)| Seat { id: *id, target: x.target, gun: matches!(x.arm, Arm::Gun(_)), opened: x.opened_fire }));
+}
+
 /// One frame of every fight (module notes).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fight(
@@ -2457,6 +2485,10 @@ pub(crate) fn fight(
     }
     // Blows blocked since last frame (docs/design/combat-ai.md §14.3).
     let blocked_blows: Vec<BlockedBlow> = std::mem::take(&mut combat.blocked_blows);
+    let lean = lean_fight();
+    // Nobody fights, and nobody's fight is left to end: only an actor in Combat gets past
+    // `use_hold` below, so nothing is asked of the tables made here.
+    let quiet = lean && fighters.fighters.is_empty() && fighters.block_hits.is_empty() && blocked_blows.is_empty() && !rt.game.awareness.actors.values().any(|a| a.state == State::Combat);
     // Whom blows pushed back since last frame (`Push`).
     let knocked: HashMap<u32, Knockback> = knocks.as_mut().map(|r| r.read().map(|k| (k.form_id, *k)).collect()).unwrap_or_default();
     // Who is crouched to fire: their eyes are lower (§14.2).
@@ -2465,7 +2497,7 @@ pub(crate) fn fight(
     let c = &*combat;
     // The weapon drawn on each actor: its model's, or a creature's body weapon in use
     // (`body_weapons.rs`).
-    let weapons: HashMap<u32, FormId> = held.iter().map(|h| (h.reference, h.weapon)).chain(body.iter().map(|b| (b.reference, b.weapon))).collect();
+    let weapons: HashMap<u32, FormId> = if quiet { HashMap::default() } else { held.iter().map(|h| (h.reference, h.weapon)).chain(body.iter().map(|b| (b.reference, b.weapon))).collect() };
     // Creatures with a melee body arm: they strike a target too near rather than step
     // back from it (`body_weapons.rs`).
     let strikes_near: std::collections::HashSet<u32> = body_melee.iter().map(|(r, _)| r.reference).collect();
@@ -2474,10 +2506,10 @@ pub(crate) fn fight(
         body.iter().map(|b| b.reference).filter(|id| body_melee.iter().any(|(r, m)| m.own && r.reference == *id)).collect();
     // Creatures that have put their body weapons away: their own attack, no embedded gun.
     let guns_away: std::collections::HashSet<u32> = body_away.iter().map(|r| r.reference).collect();
-    let muzzle_at: HashMap<u32, V3> = muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())).collect();
+    let muzzle_at: HashMap<u32, V3> = if quiet { HashMap::default() } else { muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())).collect() };
     // A creature's embedded weapon shoots from the node its WEAP names (NNAM), where its
     // skeleton has it (module notes).
-    let rigs: HashMap<u32, &ActorRig> = actors.iter().map(|(_, rig, ..)| (rig.reference, rig)).collect();
+    let rigs: HashMap<u32, &ActorRig> = if quiet { HashMap::default() } else { actors.iter().map(|(_, rig, ..)| (rig.reference, rig)).collect() };
     let embedded_at = |id: u32, ws: &WeaponStats| -> Option<V3> {
         let node = ws.embedded_node.as_deref().filter(|_| ws.embedded)?;
         let rig = rigs.get(&id)?;
@@ -2489,6 +2521,9 @@ pub(crate) fn fight(
     // fought from here, as nobody in an unloaded place is.
     let mut places: HashMap<u32, (V3, V3, f32)> = HashMap::new();
     for (e, rig, g, vis, _, dying, corpse, ..) in &actors {
+        if quiet {
+            break;
+        }
         if vis.get() && !dying && !corpse && !crate::world::in_staged_place(&staged, e) {
             let feet = bevy_to_game(g.translation()).to_array();
             let scale = g.affine().transform_vector3(Vec3::Z).length().max(0.1);
@@ -2499,8 +2534,11 @@ pub(crate) fn fight(
     if let Some(p) = player.as_deref() {
         places.insert(FormId::PLAYER_REF.0, (p.feet, p.eye(), 1.0));
     }
+    // Everyone's place again, chests and nothing else, for each gunman's line of fire: in
+    // the same order, as the first one found in the way is the one it steps aside from.
+    let chests: Vec<(u32, V3)> = if lean { places.iter().map(|(k, p)| (*k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST])).collect() } else { Vec::new() };
     // The gap between an actor's body and its target's, when both are known.
-    let bodies = CombatBodies::new(phys.as_deref(), blocks.as_deref());
+    let bodies = if quiet { CombatBodies::new(None, None) } else { CombatBodies::new(phys.as_deref(), blocks.as_deref()) };
     let gap = |me: u32, target: u32, feet: V3, tfeet: V3| bodies.gap_at(me, target, feet, tfeet);
     let bodies_near = &bodies;
     // The two bodies' radii summed, which a melee reach is counted beyond (`melee_spacing`).
@@ -2548,7 +2586,7 @@ pub(crate) fn fight(
     // `locomotion.rs`): an opponent staggering counts for the combat style's Recoil/Stagger
     // Bonus as one recoiling does [documented: GECK wiki Combat Style] (#7379).
     let staggering_now: std::collections::HashSet<u32> =
-        actors.iter().filter(|(.., flinch, _, _)| flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))).map(|(_, rig, ..)| rig.reference).collect();
+        actors.iter().filter(|_| !quiet).filter(|(.., flinch, _, _)| flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))).map(|(_, rig, ..)| rig.reference).collect();
     let player_staggering = c.player_flinching() || c.player_recoiling();
     with_world(rt, &mut sim, |rt| {
         // Each actor's factions, read by every comrade and hostility check below, are kept
@@ -2585,7 +2623,14 @@ pub(crate) fn fight(
         }
         // No use is taken over until the fight says so again this frame.
         g.weapon_uses_untaken();
+        let mut seats: Vec<Seat> = Vec::new();
+        if lean {
+            seat(&f.fighters, &mut seats);
+        }
         for (_, rig, global, _, hold, _, _, flinch, idle, loco) in &actors {
+            if quiet {
+                break;
+            }
             let id = rig.reference;
             let me = FormId(id);
             let Some(&(feet, eyes, scale)) = places.get(&id) else { continue };
@@ -2734,12 +2779,18 @@ pub(crate) fn fight(
             battle.fought(clock);
             // The other gunmen on this target; with those of its group it takes flank places
             // (`mates` below; whether two are comrades takes longer to say than the rest).
-            let gunmen: Vec<u32> = f
-                .fighters
-                .iter()
-                .filter(|(k, x)| **k != id && x.target == target && matches!(x.arm, Arm::Gun(_)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
-                .map(|(k, _)| *k)
-                .collect();
+            let gunmen: Vec<u32> = if !lean {
+                f.fighters
+                    .iter()
+                    .filter(|(k, x)| **k != id && x.target == target && matches!(x.arm, Arm::Gun(_)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
+                    .map(|(k, _)| *k)
+                    .collect()
+            } else if matches!(arm, Arm::Gun(_)) {
+                seats.iter().filter(|s| s.gun && s.target == target && s.id != id && !g.awareness.tactics.flights.contains_key(&FormId(s.id))).map(|s| s.id).collect()
+            } else {
+                // Only a gunman takes a flank place.
+                Vec::new()
+            };
             // Its opponent: blows begun, in a blow, blocking, recoiling, and when its blow on
             // the way lands (seconds).
             let (opp_blows, opp_attacking, opp_blocking, opp_recoiling, opp_hit_in) = if target == FormId::PLAYER_REF {
@@ -2752,14 +2803,20 @@ pub(crate) fn fight(
             };
             // Gunmen in a fight, where they are: a melee person may guard one of its group
             // (§14.4).
-            let gunners: Vec<(u32, V3)> = if person && matches!(arm, Arm::Melee(_)) {
+            let gunners: Vec<(u32, V3)> = if !person || !matches!(arm, Arm::Melee(_)) {
+                Vec::new()
+            } else if lean {
+                seats
+                    .iter()
+                    .filter(|s| s.gun && s.id != id && !g.awareness.tactics.flights.contains_key(&FormId(s.id)))
+                    .filter_map(|s| places.get(&s.id).map(|p| (s.id, p.0)))
+                    .collect()
+            } else {
                 f.fighters
                     .iter()
                     .filter(|(k, x)| **k != id && matches!(x.arm, Arm::Gun(_)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
                     .filter_map(|(k, _)| places.get(k).map(|p| (*k, p.0)))
                     .collect()
-            } else {
-                Vec::new()
             };
             let fresh = f.fighters.get(&id).is_none_or(|x| x.target != target || x.arm != arm);
             // Taking turns with its body guns, each has a magazine (#2739).
@@ -2871,17 +2928,27 @@ pub(crate) fn fight(
                 let x = f.fighters.get_mut(&id).expect("inserted");
                 x.confidence_mod = if threshold > 0.0 { lo + (hi - lo) * u1 as f64 } else { 0.0 };
                 x.flee_check_in = update * u2;
+                if lean {
+                    seat(&f.fighters, &mut seats);
+                }
             }
             // Its opponent is in the middle of a blow (the melee decision).
             let under_attack = opp_attacking;
             // Enemy gunmen firing at it, with their chests: it takes cover from them first
             // (combat_tactics, §12.6.1).
-            let shooters: Vec<(u32, V3)> = f
-                .fighters
-                .iter()
-                .filter(|(k, x)| **k != id && x.target == me && x.opened_fire && matches!(x.arm, Arm::Gun(_)))
-                .filter_map(|(k, _)| places.get(k).map(|p| (*k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST])))
-                .collect();
+            let chest_of = |k: u32| places.get(&k).map(|p| (k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST]));
+            let shooters: Vec<(u32, V3)> = if !lean {
+                f.fighters
+                    .iter()
+                    .filter(|(k, x)| **k != id && x.target == me && x.opened_fire && matches!(x.arm, Arm::Gun(_)))
+                    .filter_map(|(k, _)| chest_of(*k))
+                    .collect()
+            } else if matches!(arm, Arm::Gun(_)) {
+                seats.iter().filter(|s| s.gun && s.opened && s.target == me && s.id != id).filter_map(|s| chest_of(s.id)).collect()
+            } else {
+                // Only a gunman takes cover from them.
+                Vec::new()
+            };
             let fighter = f.fighters.get_mut(&id).expect("inserted");
             let temper = fighter.temper;
             // A dodge or a run from a grenade the AI found no way to ends (§17.1, §17.7).
@@ -3452,11 +3519,15 @@ pub(crate) fn fight(
                 }
                 // The line of fire: a comrade (or the player, when not its target) in the way;
                 // for the player's teammate, anyone who would not attack the player (#6310).
-                let blocker = places
-                    .iter()
-                    .filter(|(k, _)| **k != id && **k != target.0)
-                    .map(|(k, p)| (*k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST]))
-                    .find(|(k, p)| tactics::in_line_of_fire(eyes, tchest, *p, tactics::LINE_OF_FIRE_WIDTH) && g.holds_fire_for(me, FormId(*k)));
+                let in_the_way = |k: u32, p: V3| k != id && k != target.0 && tactics::in_line_of_fire(eyes, tchest, p, tactics::LINE_OF_FIRE_WIDTH);
+                let blocker = if lean {
+                    chests.iter().copied().find(|&(k, p)| in_the_way(k, p) && g.holds_fire_for(me, FormId(k)))
+                } else {
+                    places
+                        .iter()
+                        .map(|(k, p)| (*k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST]))
+                        .find(|&(k, p)| in_the_way(k, p) && g.holds_fire_for(me, FormId(k)))
+                };
                 match blocker {
                     Some((k, p)) => {
                         hold_fire = true;
@@ -3774,7 +3845,13 @@ pub(crate) fn fight(
                 };
                 if settled {
                     f.stats.seen_offs.push(off.to_degrees());
-                    if off.to_degrees() > 10.0 && f.stats.seen_offs.iter().filter(|o| **o > 10.0).count() <= 40 {
+                    if off.to_degrees() > 10.0 {
+                        f.stats.seen_far_off += 1;
+                    }
+                    // The first 40 are logged. Counted as they come: every frame of every
+                    // fight since the start is in `seen_offs`.
+                    let logged = |s: &Stats| if lean { s.seen_far_off } else { s.seen_offs.iter().filter(|o| **o > 10.0).count() };
+                    if off.to_degrees() > 10.0 && logged(&f.stats) <= 40 {
                         info!(
                             "npc combat facing: {me_name} {:.1}° off {target_name} at {away:.0} units, seen {:.2} s{}{}{}{}{}",
                             off.to_degrees(),
@@ -4201,6 +4278,9 @@ pub(crate) fn fight(
                                 let (origin, aim) = gun_shot(eyes, aim_at, ballistics);
                                 if !fighter.opened_fire {
                                     fighter.opened_fire = true;
+                                    if let Some(s) = seats.iter_mut().find(|s| s.id == id) {
+                                        s.opened = true;
+                                    }
                                     let node = embedded.and(ws.embedded_node.as_deref()).map_or(String::new(), |n| format!(", shooting from its embedded weapon's node {n}"));
                                     info!("npc combat: {me_name} opens fire on {target_name} from {shot_distance:.0} units (reach {:.0}){node}", gun.and_then(|r| r.reach).unwrap_or(f32::INFINITY), me_name = tactics::who(g, me), target_name = tactics::who(g, target));
                                     // What its body does in the frame of its first shot (#10252).
@@ -4430,7 +4510,8 @@ pub(crate) fn fight(
                     // reach, by the time its clip takes to reach the `Hit` key: a forward
                     // power attack (a lunge) where it has the clip, else an ordinary blow
                     // (`lunge_band`). Rolled once a band, by its style's chances.
-                    let lame = g.is_crippled(me, fnv_game::combat::LEFT_MOBILITY) || g.is_crippled(me, fnv_game::combat::RIGHT_MOBILITY);
+                    // (A person makes no such lunge: its legs are not asked about here.)
+                    let lame = (!lean || matches!(arm, Arm::Creature(..))) && (g.is_crippled(me, fnv_game::combat::LEFT_MOBILITY) || g.is_crippled(me, fnv_game::combat::RIGHT_MOBILITY));
                     // (the lunges it may make, whether only a lunge goes)
                     let opponent = Opponent { attacking: under_attack, recoiling: opp_recoiling, blocking: opp_blocking, unconscious: g.is_out_cold(target) };
                     let mut early: Option<(Vec<(Power, f32)>, bool)> = None;
@@ -6463,16 +6544,11 @@ mod tests {
         assert_eq!(shot_gait(None), ShotGait::default());
     }
 
-    /// #3224: a fighter whose target briefly leaves the drawn area (e.g. through a load
-    /// door) or slips into `State::Lost` keeps its `Fighter` state and tactical timers
-    /// within [`TARGET_ABSENT_GRACE`] instead of dropping and re-planning from scratch;
-    /// past the grace window, on target death/removal, or back in `State::Normal` it drops.
-    #[test]
-    fn fighter_keeps_combat_plan_across_brief_target_absence_and_drops_past_grace() {
-        let tactic = Tactic { cover_roll_in: 7.5, flank_in: 4.25, use_cover: true, ..Tactic::default() };
-        let mut x = Fighter {
-            target: FormId(0xD6F51),
-            arm: Arm::Gun(FormId(0x100)),
+    /// A fighter in the middle of its fight.
+    fn a_fighter(target: FormId, arm: Arm, tactic: Tactic) -> Fighter {
+        Fighter {
+            target,
+            arm,
             seen_for: 3.0,
             firing_for: 1.0,
             ranged: None,
@@ -6535,7 +6611,71 @@ mod tests {
             blast_held: None,
             urgent_posted: None,
             target_absent_since: None,
+        }
+    }
+
+    /// What each fighter asks of the others (who else is a gunman on its target, who fires at
+    /// it) comes out the same from the seats as from the fighters themselves, in the same
+    /// order, and still so after one takes a new target and opens fire.
+    #[test]
+    fn the_seats_say_what_the_fighters_do() {
+        fn asked(f: &HashMap<u32, Fighter>, me: u32, target: FormId) -> [Vec<u32>; 3] {
+            let gun = |x: &Fighter| matches!(x.arm, Arm::Gun(_));
+            [
+                f.iter().filter(|(k, x)| **k != me && x.target == target && gun(x)).map(|(k, _)| *k).collect(),
+                f.iter().filter(|(k, x)| **k != me && gun(x)).map(|(k, _)| *k).collect(),
+                f.iter().filter(|(k, x)| **k != me && x.target == FormId(me) && x.opened_fire && gun(x)).map(|(k, _)| *k).collect(),
+            ]
+        }
+        fn read(seats: &[Seat], me: u32, target: FormId) -> [Vec<u32>; 3] {
+            [
+                seats.iter().filter(|s| s.gun && s.target == target && s.id != me).map(|s| s.id).collect(),
+                seats.iter().filter(|s| s.gun && s.id != me).map(|s| s.id).collect(),
+                seats.iter().filter(|s| s.gun && s.opened && s.target == FormId(me) && s.id != me).map(|s| s.id).collect(),
+            ]
+        }
+        let ids: Vec<u32> = (0..40).map(|i| 0x100 + i * 7).collect();
+        let mut f: HashMap<u32, Fighter> = HashMap::default();
+        for (i, &id) in ids.iter().enumerate() {
+            let arm = match i % 3 {
+                0 => Arm::Melee(None),
+                1 => Arm::Gun(FormId(0x900)),
+                _ => Arm::Gun(FormId(0x901)),
+            };
+            let mut x = a_fighter(FormId(ids[(i * 5 + 1) % 8]), arm, Tactic::default());
+            x.opened_fire = i % 4 != 0;
+            f.insert(id, x);
+        }
+        let mut seats = Vec::new();
+        seat(&f, &mut seats);
+        let same = |f: &HashMap<u32, Fighter>, seats: &[Seat]| {
+            for &me in &ids {
+                assert_eq!(read(seats, me, f[&me].target), asked(f, me, f[&me].target), "asked by {me:#x}");
+            }
         };
+        same(&f, &seats);
+        assert!(ids.iter().any(|&me| !read(&seats, me, f[&me].target)[2].is_empty()), "somebody is fired at");
+        // A fight begun anew, as `fight` does it: taken out and put in again.
+        let mut x = f.remove(&ids[4]).expect("a gunman");
+        x.target = FormId(ids[0]);
+        x.opened_fire = false;
+        f.insert(ids[4], x);
+        seat(&f, &mut seats);
+        same(&f, &seats);
+        // Its first shot.
+        f.get_mut(&ids[4]).expect("still in it").opened_fire = true;
+        seats.iter_mut().find(|s| s.id == ids[4]).expect("it has a seat").opened = true;
+        same(&f, &seats);
+    }
+
+    /// #3224: a fighter whose target briefly leaves the drawn area (e.g. through a load
+    /// door) or slips into `State::Lost` keeps its `Fighter` state and tactical timers
+    /// within [`TARGET_ABSENT_GRACE`] instead of dropping and re-planning from scratch;
+    /// past the grace window, on target death/removal, or back in `State::Normal` it drops.
+    #[test]
+    fn fighter_keeps_combat_plan_across_brief_target_absence_and_drops_past_grace() {
+        let tactic = Tactic { cover_roll_in: 7.5, flank_in: 4.25, use_cover: true, ..Tactic::default() };
+        let mut x = a_fighter(FormId(0xD6F51), Arm::Gun(FormId(0x100)), tactic);
         // Guard steps through door at t = 10.0s (still Combat, then Lost at t = 11.5s):
         // fighter stays alive in `f.fighters` and preserves its tactic timers & temper.
         assert!(keep_fighter_while_target_absent(&mut x, State::Combat, true, true, 10.0));

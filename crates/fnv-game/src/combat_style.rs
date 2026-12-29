@@ -88,6 +88,10 @@ impl<'a> Game<'a> {
 
     /// `actor`'s health now and its full health.
     pub fn health_now_and_full(&mut self, actor: FormId) -> (f64, f64) {
+        // The full health is worked out once for both.
+        if let Ok(both) = crate::functions::actor::current_and_permanent(self, actor, crate::actor_values::HEALTH) {
+            return both;
+        }
         let full = crate::functions::actor::actor_value_base(self, actor, crate::actor_values::HEALTH);
         let now = actor_value(self, actor, crate::actor_values::HEALTH).unwrap_or(full);
         (now, full)
@@ -109,16 +113,14 @@ impl<'a> Game<'a> {
     /// against 10.00 at full; docs/spec-notes/actor-values.md]. The threat ratios read the same scaled sum
     /// [design: damaged armour protects less].
     pub fn armour_rating(&mut self, actor: FormId) -> f64 {
-        let worn: Vec<(FormId, f32)> = self
-            .world
-            .get(actor)
-            .ok()
-            .and_then(|s| s.inventory.as_ref())
-            .map(|inv| inv.equipped().into_iter().map(|i| (i, inv.condition_in_use(i).unwrap_or(1.0))).collect())
-            .unwrap_or_default();
-        worn.into_iter()
-            .filter(|&(i, _)| self.world.resolve_item(i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Armor))
-            .filter_map(|(i, condition)| self.world.effective_armor_dr(i).map(|dr| f64::from(dr) * self.armor_condition_mult(condition)))
+        // The world makes its state first where nothing has touched it; then it is only read.
+        if self.world.get(actor).is_err() {
+            return 0.0;
+        }
+        let Some(inv) = self.world.peek(actor).and_then(|s| s.inventory.as_ref()) else { return 0.0 };
+        inv.equipped_iter()
+            .filter(|&i| self.world.resolve_item(i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Armor))
+            .filter_map(|i| self.world.effective_armor_dr(i).map(|dr| f64::from(dr) * self.armor_condition_mult(inv.condition_in_use(i).unwrap_or(1.0))))
             .sum()
     }
 

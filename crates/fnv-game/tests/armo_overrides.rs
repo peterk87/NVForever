@@ -555,6 +555,22 @@ fn worn_armour_counts_in_combat_strength() {
     assert!(armoured.health > bare.health && armoured.dps == bare.dps);
 }
 
+/// Its health now and its full health, worked out together, are what `GetActorValue` and
+/// `GetPermanentActorValue` say, hurt, with a modifier or set by a script.
+#[test]
+fn health_now_and_full_are_the_actor_values() {
+    let f = fixture();
+    let mut g = game(&f);
+    let p = FormId::PLAYER_REF;
+    for change in ["player.SetActorValue Health 80", "player.DamageActorValue Health 25", "player.ModActorValue Health 13", "player.RestoreActorValue Health 5"] {
+        q(&mut g, change);
+        let asked = (num(&mut g, "player.GetActorValue Health"), num(&mut g, "player.GetPermanentActorValue Health"));
+        assert_eq!(g.health_now_and_full(p), asked, "after {change}");
+    }
+    // Nobody by this ID: nothing to rate.
+    assert_eq!(g.armour_rating(FormId(0x00FF_FFF0)), 0.0);
+}
+
 #[test]
 fn get_armor_rating_counts_armour_condition_and_the_damage_resist_actor_value() {
     // #4331 (reported from the uncommitted probe `w6d6p3_10b_armor_rating_dr1000`): a DR
