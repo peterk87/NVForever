@@ -302,7 +302,7 @@ pub fn update_distant_trees(
         return;
     }
     let (Ok(root), Ok(cam)) = (root.single(), camera.single()) else { return };
-    let root = lod.land.under(&mut commands, root);
+    let root = lod.land.under(&mut commands, root, crate::lod::LAND);
     let g = bevy_to_game(cam.translation());
     let c = cell_of(g.x, g.y);
     if let Some(was) = trees.follow_reach(dist).filter(|was| *was > 0.0) {

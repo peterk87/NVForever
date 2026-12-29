@@ -61,7 +61,7 @@ pub fn connect() {
         finish_for_handoff,
         shed_one,
         held,
-        caches_pressed: crate::lod::remove_hidden,
+        caches_pressed: crate::kept_exterior::remove_hidden,
     });
 }
 

@@ -2864,11 +2864,13 @@ pub fn apply_place_swap(
     sky.set_interior(interior.and_then(|id| effective_cell_lighting(&world, game, id)));
     sky.interior_grade = interior.and_then(|id| crate::sky::SkyState::cell_grade(world.lo, world.schema, id));
     if interior.is_none() && !args.no_lod {
-        lod.show(&mut commands);
-    } else if budget.is_some_and(|b| b.pressed) {
-        lod.set_enabled(&mut commands, false);
+        lod.show(&mut commands, entered);
     } else {
         lod.hide(&mut commands);
+        if budget.is_some_and(|b| b.pressed) {
+            // The next check does not say it again (memory_budget.rs `watch_use`).
+            commands.queue(crate::kept_exterior::remove_hidden);
+        }
     }
     info!("seamless: {:?} drawn as the current place (slot {:?}), {:?} kept as the staged place (slot {:?})", swap.to, slots.current, swap.from, slots.staged);
 }
@@ -4906,7 +4908,7 @@ pub(crate) mod tests {
     }
 
     /// `WORLD` drawn, with a worldspace record of its own (the distant LOD looks it up).
-    fn world_data() -> WorldData {
+    pub(crate) fn world_data() -> WorldData {
         static INDEX: std::sync::LazyLock<WorldIndex> = std::sync::LazyLock::new(|| {
             let mut index = WorldIndex::default();
             index.worldspaces.insert(WORLD, Default::default());
@@ -5100,60 +5102,87 @@ pub(crate) mod tests {
         assert!(!w.resource::<crate::lod::LodState>().enabled, "indoors: the distant LOD off");
     }
 
+    /// The crossing back from the street into the shack.
+    fn into_the_shack() -> PlaceSwap {
+        PlaceSwap { from: OUTSIDE, to: Location { world: WORLD, interior: Some(SHACK) }, door: 0x11, partner: 0x10, cell: SHACK, feet: [0.0; 3], heading_deg: 0.0, mode: SwapMode::Cut }
+    }
+
+    /// Cross by `swap`, the frame it is sent.
+    fn cross(app: &mut App, swap: PlaceSwap) {
+        app.world_mut().write_message(swap);
+        app.update();
+    }
+
+    /// [`swapping`], out on the street with some distant land drawn. Returns the app, the
+    /// street's root, the entity the land hangs under and a chunk under that.
+    pub(crate) fn out_with_land() -> (App, Entity, Entity, Entity) {
+        let (mut app, [_, street_root, ..]) = swapping();
+        cross(&mut app, out_of_the_shack(SwapMode::Cut));
+        let w = app.world_mut();
+        let land = w.resource_scope(|w, mut lod: Mut<crate::lod::LodState>| lod.land.under(&mut w.commands(), street_root, crate::lod::LAND));
+        w.flush();
+        let chunk = w.spawn(ChildOf(land)).id();
+        (app, street_root, land, chunk)
+    }
+
     /// The distant land stays through a seamless door: hidden indoors with everything under
-    /// it still there, shown again outdoors. While memory is short, at the door or later
-    /// indoors, it is removed instead, and the way out turns distant LOD on as before.
+    /// it, not despawned, and drawn again outdoors with the chunks chosen before; a travel or
+    /// the LOD switched off removes it.
     #[test]
-    fn the_distant_land_is_kept_hidden_indoors_unless_memory_is_short() {
+    fn the_distant_land_is_hidden_indoors_and_kept() {
         use crate::lod::LodState;
-        use crate::memory_budget::MemoryBudget;
-        fn cross(app: &mut App, swap: PlaceSwap) {
-            app.world_mut().write_message(swap);
-            app.update();
-        }
-        let back_in = PlaceSwap { from: OUTSIDE, to: Location { world: WORLD, interior: Some(SHACK) }, door: 0x11, partner: 0x10, cell: SHACK, feet: [0.0; 3], heading_deg: 0.0, mode: SwapMode::Cut };
-        // Out on the street, some distant land drawn: its holder and a chunk under it.
-        let outdoors = || {
-            let (mut app, [_, street_root, ..]) = swapping();
-            app.init_resource::<MemoryBudget>();
-            cross(&mut app, out_of_the_shack(SwapMode::Cut));
-            let w = app.world_mut();
-            let land = w.resource_scope(|w, mut lod: Mut<LodState>| lod.land.under(&mut w.commands(), street_root));
-            w.flush();
-            let chunk = w.spawn(ChildOf(land)).id();
-            (app, land, chunk)
-        };
-        let (mut app, land, chunk) = outdoors();
+        let (mut app, street_root, land, chunk) = out_with_land();
+        app.world_mut().resource_mut::<LodState>().choose_for_test(vec![(4, 0, 0)]);
+        let choice = app.world().resource::<LodState>().choice();
         for _ in 0..2 {
-            cross(&mut app, back_in);
+            cross(&mut app, into_the_shack());
             let w = app.world();
-            assert!(w.resource::<LodState>().hidden() && !w.resource::<LodState>().enabled);
-            assert_eq!(w.get::<Visibility>(land), Some(&Visibility::Hidden));
+            let lod = w.resource::<LodState>();
+            assert!(lod.hidden() && !lod.enabled);
             assert!(w.get_entity(chunk).is_ok(), "nothing despawned");
+            assert_eq!(w.get::<Visibility>(land), Some(&Visibility::Hidden));
             cross(&mut app, out_of_the_shack(SwapMode::Cut));
             let w = app.world();
-            assert!(!w.resource::<LodState>().hidden() && w.resource::<LodState>().enabled);
+            let lod = w.resource::<LodState>();
+            assert!(lod.enabled && !lod.hidden());
+            assert_eq!((lod.chosen_chunks(), lod.choice()), (&[(4, 0, 0)][..], choice), "still as chosen");
             assert_eq!(w.get::<Visibility>(land), Some(&Visibility::Inherited));
-            assert!(w.get_entity(chunk).is_ok(), "nothing despawned");
+            assert_eq!(w.get::<ChildOf>(land).map(ChildOf::parent), Some(street_root), "under the street's root, not the shack's");
         }
-        let gone = |app: &mut App, land: Entity, chunk: Entity| {
+        cross(&mut app, into_the_shack());
+        let w = app.world_mut();
+        w.resource_scope(|w, mut lod: Mut<LodState>| lod.set_enabled(&mut w.commands(), false));
+        w.flush();
+        assert!(w.get_entity(chunk).is_err() && w.get_entity(land).is_err(), "switched off: gone");
+        assert!(!w.resource::<LodState>().hidden());
+    }
+
+
+    /// While memory is short, at the door or later indoors, the distant land is removed
+    /// instead of kept, and the way out turns the distant LOD on as after a loading screen.
+    /// What is drawn outdoors is left alone.
+    #[test]
+    fn the_distant_land_is_removed_indoors_when_memory_is_short() {
+        use crate::kept_exterior::remove_hidden;
+        use crate::lod::LodState;
+        for at_the_door in [false, true] {
+            let (mut app, _, land, chunk) = out_with_land();
+            remove_hidden(app.world_mut());
+            assert!(app.world().get_entity(chunk).is_ok(), "outdoors: drawn, not kept");
+            app.init_resource::<crate::memory_budget::MemoryBudget>();
+            app.world_mut().resource_mut::<crate::memory_budget::MemoryBudget>().pressed = at_the_door;
+            cross(&mut app, into_the_shack());
+            if !at_the_door {
+                assert!(app.world().get_entity(chunk).is_ok(), "room for it");
+                remove_hidden(app.world_mut());
+            }
             let w = app.world();
             assert!(w.get_entity(land).is_err() && w.get_entity(chunk).is_err());
-            assert!(!w.resource::<LodState>().hidden() && !w.resource::<LodState>().enabled);
-            cross(app, out_of_the_shack(SwapMode::Cut));
+            let lod = w.resource::<LodState>();
+            assert!(!lod.hidden() && !lod.enabled && lod.chosen_chunks().is_empty());
+            cross(&mut app, out_of_the_shack(SwapMode::Cut));
             assert!(app.world().resource::<LodState>().enabled);
-        };
-        // Memory runs short indoors.
-        crate::lod::remove_hidden(app.world_mut());
-        assert!(app.world().get_entity(chunk).is_ok(), "drawn outdoors: left alone");
-        cross(&mut app, back_in);
-        crate::lod::remove_hidden(app.world_mut());
-        gone(&mut app, land, chunk);
-        // It is short at the door.
-        let (mut app, land, chunk) = outdoors();
-        app.world_mut().resource_mut::<MemoryBudget>().pressed = true;
-        cross(&mut app, back_in);
-        gone(&mut app, land, chunk);
+        }
     }
 
     /// #5771: behind a held crossing's black, the exterior entered is waited for around the

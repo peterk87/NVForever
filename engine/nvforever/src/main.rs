@@ -268,6 +268,7 @@ mod armwrestle_free_arm;
 mod armwrestle_view;
 // The drinking contest's win shot: one camera on the dancing winner, lit (drink_stage.rs).
 mod drink_stage;
+mod kept_exterior;
 mod lod;
 mod locomotion;
 mod combat_face;

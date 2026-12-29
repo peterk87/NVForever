@@ -40,7 +40,7 @@
 //! has under 10 % of its RAM free, the sweep keeps [`PRESSED`] (unused entries go after
 //! 30 s, at most 128 per cache, the longest unused first) until the GPU use is under 75 % and
 //! over 20 % of the RAM is free. Pressing the caches also removes the distant land kept
-//! hidden indoors behind a seamless door (nvforever `lod::remove_hidden`). Each change is logged. Each
+//! hidden indoors behind a seamless door (nvforever `kept_exterior::remove_hidden`). Each change is logged. Each
 //! check's figures stay on [`MemoryBudget`] (`vram_use_mb`, `ram_share`) for the performance
 //! overlay's VRAM and RAM rows (`perf_overlay`, issue #1868), which do not read them again.
 //!
