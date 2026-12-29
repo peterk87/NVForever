@@ -1242,10 +1242,14 @@ impl PhysWorld {
     /// volume (#2346) [design]. None for a placed object's ragdoll, or none at all.
     pub fn ragdoll_bounds(&self, form_id: u32) -> Option<([f32; 3], f32)> {
         let r = self.ragdolls.get(&form_id).filter(|r| !r.object)?;
-        let center = *self.ragdoll_body_centers(form_id).first()?;
+        let bodies: Vec<(f32, Vector, Vector)> =
+            r.bodies.iter().zip(&r.data.bodies).filter_map(|(b, d)| self.body_extent((*b)?).map(|(lo, hi)| (d.object.mass, lo, hi))).collect();
+        // The first of `ragdoll_body_centers`, without the sort: the first of the heaviest.
+        let &(_, lo, hi) = bodies.iter().reduce(|x, y| if y.0.total_cmp(&x.0).is_gt() { y } else { x })?;
+        let center = arr3((lo + hi) * 0.5 / self.k);
         let c = vec3(center) * self.k;
         let mut reach = 0.0f32;
-        for (lo, hi) in r.bodies.iter().flatten().filter_map(|&b| self.body_extent(b)) {
+        for &(_, lo, hi) in &bodies {
             reach = reach.max(((lo + hi) * 0.5 - c).length() + ((hi - lo) * 0.5).length());
         }
         Some((center, reach / self.k))
