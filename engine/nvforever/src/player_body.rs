@@ -6904,6 +6904,24 @@ fn aim_layers_settled(a: &Animator) -> bool {
     a.layers.iter().any(|l| aim(l.tag)) && a.layers.iter().filter(|l| aim(l.tag)).all(|l| !l.is_leaving() && l.ease >= 1.0)
 }
 
+/// Combat supplies these names only when play resumes. Read the timing
+/// clips for the weapon already on the body, without equipping it or
+/// feeding the predicted names to the animator.
+fn covered_timing_keys(m: &mut Motion, stance: Stance, sights: bool, weapon: &fnv_combat::data::WeaponStats) -> Vec<ClipKey> {
+    let prefix = m.prefix;
+    let attack = m.intern(attack_stem(weapon.attack_anim.as_deref()));
+    let mut keys = vec![ClipKey::Attack(stance, prefix, attack, sights)];
+    if let Some(reload) = &weapon.reload_anim {
+        let name = m.intern(reload.clone());
+        keys.push(ClipKey::Reload(stance, prefix, name));
+        keys.push(ClipKey::ReloadOpen(stance, prefix, name));
+        if let Some(jam) = nvf_play::combat::jam_anim(reload) {
+            keys.push(ClipKey::Reload(stance, prefix, m.intern(jam)));
+        }
+    }
+    keys
+}
+
 /// The game clock, and the real one (the player's aim runs on it while VATS mode marks).
 type TimeAndReal<'w> = (Res<'w, Time>, Option<Res<'w, Time<Real>>>);
 
@@ -6911,7 +6929,7 @@ type TimeAndReal<'w> = (Res<'w, Time>, Option<Res<'w, Time<Real>>>);
 fn drive_body(
     mut commands: Commands,
     (time, play_clock, paused, turbo, sim, mut told_scale, sequences, mut trace, stance_motion, mouse): (TimeAndReal, Option<Res<nvf_play::pause::PlayClock>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::script::PlayerTimeScale>>, Option<Res<nvf_play::sim::SimState>>, Local<Option<f32>>, Res<crate::script_sequences::PlayerSequences>, Local<MotionTrace>, Option<Res<nvf_play::stance::StanceMotion>>, Option<Res<bevy::input::mouse::AccumulatedMouseMotion>>),
-    d: Res<PlayWorld>,
+    (d, loading, mut prepared): (Res<PlayWorld>, Option<Res<nvf_play::loading::Loading>>, Local<Option<(FormId, u8)>>),
     intent: Res<MoveIntent>,
     control: Res<PlayerControl>,
     mut phys: ResMut<PhysState>,
@@ -7286,6 +7304,25 @@ fn drive_body(
             None
         }
     };
+
+    // The background reader can still be working through the third-person
+    // files when a short load ends. Resolve this rig's few timing keys now.
+    if loading.as_deref().is_some_and(nvf_play::loading::Loading::settling) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if let Some(id) = m.weapon.filter(|&id| *prepared != Some((id, m.weapon_mods))) {
+            if let Some(w) = combat.as_deref().and_then(|c| c.forms.weapons.get(&id)) {
+                *prepared = Some((id, m.weapon_mods));
+                if *ON.get_or_init(|| !std::env::var("NVF_LOAD_WEAPON_TIMING").is_ok_and(|v| v.trim() == "0")) {
+                    let weapon = w.modded(m.weapon_mods);
+                    for key in covered_timing_keys(m, stance, timing_rig.sights_clips(control.aiming), &weapon) {
+                        let _ = timing_rig.clip(&mut ctx, key);
+                    }
+                }
+            }
+        }
+    } else {
+        *prepared = None;
+    }
 
     // Attacks and reloads (combat): the clips of the weapon, their timing in the rig in
     // view, and whether combat started one since the last frame.
@@ -8208,6 +8245,20 @@ fn can_use_true_sights(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covered_timing_uses_the_equipped_attack_reload_open_and_jam() {
+        let mut m = Motion { prefix: "2hr", ..default() };
+        let weapon = fnv_combat::data::WeaponStats { attack_anim: Some("AttackLeft".into()), reload_anim: Some("ReloadX".into()), ..default() };
+        let s = Stance::Sneak;
+        assert_eq!(covered_timing_keys(&mut m, s, false, &weapon), [
+            ClipKey::Attack(s, "2hr", "attackleft", false),
+            ClipKey::Reload(s, "2hr", "ReloadX"),
+            ClipKey::ReloadOpen(s, "2hr", "ReloadX"),
+            ClipKey::Reload(s, "2hr", "JamX"),
+        ]);
+        assert_eq!(covered_timing_keys(&mut m, s, true, &default()), [ClipKey::Attack(s, "2hr", "attackright", true)]);
+    }
 
     /// An idle whose clip switches the `Weapon` node off takes the whole weapon model out
     /// of the hand while it says so, and the weapon is back when it says so or is gone

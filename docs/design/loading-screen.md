@@ -320,6 +320,10 @@ defers construction until the HUD is requested.
 - Read once and kept (`loading_look::Look`): the emblem, its textures, the band and the font.
 - The original's picture stage, objective, stats and level bar are not built (spec note §4).
 
+[design] While settling, the player's current rig reads the equipped weapon's
+timing clips. `NVF_LOAD_WEAPON_TIMING=0` leaves them to normal playback and
+background reads.
+
 ## 4. Scope and open points
 
 - [design: `engine/nvf-play/src/graphics_resume.rs`, `pause.rs`;

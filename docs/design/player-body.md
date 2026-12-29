@@ -72,6 +72,11 @@ Mouse look uses the game's `fMouseSensitivity` (0.002 radians per count) and
 
 ### 1.3 Animation
 
+[design] During loading settle the rig in view resolves attack, reload, opening
+and jam clips from the drawn equipment record and mod flags. Combat still
+chooses the weapon and supplies timing names in play. Normal override changes
+clear the rig's choices. `NVF_LOAD_WEAPON_TIMING=0` skips the extra lookups.
+
 Both rigs play layered clips (`nvf_assets::anim_blend`) chosen by
 `fnv_actor::player_clips`, each from its own folder: an idle, movement, sneaking, swimming,
 jumping and landing, turning on the spot, and the weapon drawn (equip clip; at its
