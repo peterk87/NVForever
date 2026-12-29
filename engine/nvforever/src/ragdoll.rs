@@ -1504,14 +1504,15 @@ pub(crate) fn pose(
             Woken::Fresh if crowded => MAX_AWAKE_CROWDED,
             Woken::Fresh => MAX_AWAKE,
         };
-        let limit = if phys.world.ragdoll_in_water(id) { limit.max(MAX_AWAKE_IN_WATER) } else { limit };
-        let last_window = ragdolls.calm.get(&id).map_or((0.0, 0.0), |m| (m.speed, m.spin));
-        let (moving, quiet) = ragdolls.calm.get(&id).map_or((false, true), |m| (m.moving, m.quiet));
-        let spinner = ragdolls.calm.get(&id).map_or_else(String::new, |m| m.spinner.clone());
+        let asleep = phys.world.ragdoll_asleep(id);
+        // One asleep needs no limit (the probe tells it): whether each body lies in water was
+        // most of what a corpse at rest cost in every frame.
+        let limit = if (!asleep || probe_on) && phys.world.ragdoll_in_water(id) { limit.max(MAX_AWAKE_IN_WATER) } else { limit };
+        let (last_window, moving, quiet) = ragdolls.calm.get(&id).map_or(((0.0, 0.0), false, true), |m| ((m.speed, m.spin), m.moving, m.quiet));
         let (awake, calm_for) = (c.awake, c.calm);
         // How it is set at rest this frame, if it is (#2083's probe logs it first).
         let mut rest_how: Option<&'static str> = None;
-        if phys.world.ragdoll_asleep(id) {
+        if asleep {
             // The physics engine put every body to sleep: nothing moves.
             rest_how = Some("slept");
         } else if slowed {
@@ -1552,6 +1553,7 @@ pub(crate) fn pose(
                 if !s.calm && moving {
                     ragdolls.held += 1;
                     ragdolls.held_crowded += usize::from(s.crowded);
+                    let spinner = ragdolls.calm.get(&id).map_or("", |m| m.spinner.as_str());
                     info!(
                         "ragdoll: actor {id:08X} held at rest still moving after {:.1} s{} (calm for {:.2} s), settled over {:.2} s from {:.1} units/s and {:.2} rad/s to {:.1} units/s and {:.2} rad/s ({} turning fastest)",
                         awake,
@@ -1562,7 +1564,7 @@ pub(crate) fn pose(
                         s.from.1,
                         last_window.0,
                         last_window.1,
-                        if spinner.is_empty() { "no body" } else { spinner.as_str() }
+                        if spinner.is_empty() { "no body" } else { spinner }
                     );
                 }
             }
