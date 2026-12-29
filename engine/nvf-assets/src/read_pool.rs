@@ -30,12 +30,16 @@
 //! soon they are needed ([`ReadPriority`]) instead of first come, first served, and one
 //! given up before its turn never runs ([`ReadTicket::cancel`], or dropping its task). Work
 //! spawned on [`read_pool`] directly keeps the pool's own order.
+//!
+//! While a loading screen is up nothing moves that a second reader could make stutter, and
+//! the screen waits for these reads: more threads work on the same queue then
+//! ([`under_cover`]).
 
 use bevy::tasks::{available_parallelism, Task, TaskPool, TaskPoolBuilder};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -54,6 +58,105 @@ pub fn read_pool() -> &'static TaskPool {
 /// the `logical` threads, rounded as Bevy rounds, from 1 to 4.
 fn thread_count(aid: Option<&str>, logical: usize) -> usize {
     aid.and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(((logical + 2) / 4).clamp(1, 4))
+}
+
+// The pool's own size is fixed when it is made. Bevy lets a thread that waits for something
+// work on a pool's tasks meanwhile [documented: bevy_tasks 0.20.1 `TaskPool::
+// scope_with_executor`, `tick_task_pool_executor`]; the hands here wait for the end of the
+// screen that way.
+
+/// The threads the work for the frame keeps beside the readers under a loading screen: the
+/// one that streams what has been read into the world and draws the picture [design].
+const KEPT_UNDER_COVER: usize = 1;
+/// The most readers under a loading screen, the pool's own included [design: what they make
+/// goes through one main thread, which has enough to take in from that many].
+const MOST_UNDER_COVER: usize = 8;
+
+/// How many threads join a pool of `own` threads under a loading screen on `logical`
+/// threads: `NVF_COVER_HANDS`'s number (0 for none), else all but [`KEPT_UNDER_COVER`].
+fn cover_hands(aid: Option<&str>, own: usize, logical: usize) -> usize {
+    let all = logical.saturating_sub(KEPT_UNDER_COVER).min(MOST_UNDER_COVER);
+    aid.and_then(|v| v.trim().parse().ok()).unwrap_or(all.saturating_sub(own)).min(MOST_UNDER_COVER)
+}
+
+/// The end of a loading screen, which its hands wait for.
+#[derive(Default)]
+struct CoverEnd(Mutex<(bool, Vec<Waker>)>);
+
+impl CoverEnd {
+    fn lock(&self) -> MutexGuard<'_, (bool, Vec<Waker>)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets every hand go once the job it works on is done.
+    fn end(&self) {
+        let wake = {
+            let mut held = self.lock();
+            held.0 = true;
+            std::mem::take(&mut held.1)
+        };
+        wake_all(wake);
+    }
+
+    /// Ready once [`Self::end`] was called.
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut held = self.lock();
+        if held.0 {
+            return Poll::Ready(());
+        }
+        if !held.1.iter().any(|w| w.will_wake(cx.waker())) {
+            held.1.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+/// Starts up to `hands` threads that work on `pool`'s tasks until `end`; how many started.
+fn lend_hands(pool: &'static TaskPool, hands: usize, end: &Arc<CoverEnd>) -> usize {
+    if cfg!(target_arch = "wasm32") {
+        return 0;
+    }
+    (0..hands)
+        .take_while(|_| {
+            let end = end.clone();
+            let work = move || {
+                pool.scope_with_executor(true, None, |scope| scope.spawn_on_scope(std::future::poll_fn(move |cx| end.poll(cx))));
+            };
+            // Without one the pool reads with the threads it has.
+            std::thread::Builder::new().name("NVF Read Cover".to_string()).spawn(work).is_ok()
+        })
+        .count()
+}
+
+/// Whether a loading screen is up (or the black of a door, which waits for the same): called
+/// every frame. As one comes up, more threads begin to work for [`read_pool`], and as many
+/// more jobs have their turn at once; as it goes, they end with the job they are at.
+/// `NVF_COVER_HANDS=<n>` sets how many, 0 for none.
+pub fn under_cover(up: bool) {
+    static COVER: Mutex<Option<Arc<CoverEnd>>> = Mutex::new(None);
+    let mut cover = COVER.lock().unwrap_or_else(PoisonError::into_inner);
+    if up == cover.is_some() {
+        return;
+    }
+    let own = read_pool().thread_num();
+    let hands = match cover.take() {
+        Some(end) => {
+            end.end();
+            0
+        }
+        None => {
+            let end = cover.insert(Arc::default()).clone();
+            let aid = std::env::var("NVF_COVER_HANDS").ok();
+            lend_hands(read_pool(), cover_hands(aid.as_deref(), own, available_parallelism()), &end)
+        }
+    };
+    drop(cover);
+    let wake = {
+        let mut q = queue();
+        q.limit = (own + hands).max(1);
+        q.grant(Instant::now())
+    };
+    wake_all(wake);
 }
 
 // Counting how long work waits before a worker begins it [design: measurement only]: the
@@ -176,7 +279,7 @@ impl Waiting {
 /// The turns of the measured jobs (the notes above), with what they counted since the last
 /// [`take_stats`]. Plain bookkeeping, no thread or clock of its own, so it is tested alone.
 struct Queue {
-    /// Turns out at once at most: the pool's threads.
+    /// Turns out at once at most: the pool's threads, and those lent to it ([`under_cover`]).
     limit: usize,
     /// Turns out now: given and not yet begun, or begun and not yet ended.
     out: usize,
@@ -515,6 +618,11 @@ impl ReadPoolStats {
     }
 }
 
+/// Streaming reads that wait for their turn right now.
+pub fn queued_now() -> u32 {
+    QUEUED_NOW.load(Ordering::Relaxed)
+}
+
 /// Reads the window's counters and opens a new one [design: measurement only]: the peak, the
 /// totals and the worst wait go back to zero, and the queue right now carries on untouched.
 pub fn take_stats() -> ReadPoolStats {
@@ -616,6 +724,74 @@ mod tests {
         assert_eq!(thread_count(Some("16"), 4), 16);
         assert_eq!(thread_count(Some("0"), 32), 4);
         assert_eq!(thread_count(Some("many"), 8), 2);
+    }
+
+    #[test]
+    fn all_but_one_thread_read_under_a_loading_screen() {
+        // (logical threads, the pool's own, hands)
+        for (logical, own, hands) in [(1, 1, 0), (2, 1, 0), (3, 1, 1), (4, 1, 2), (8, 2, 5), (16, 4, 4), (64, 4, 4)] {
+            assert_eq!(cover_hands(None, own, logical), hands, "{logical} logical threads");
+        }
+        assert_eq!(cover_hands(Some("0"), 1, 4), 0);
+        assert_eq!(cover_hands(Some("1"), 1, 4), 1);
+        assert_eq!(cover_hands(Some("lots"), 1, 4), 2);
+    }
+
+    /// Two jobs that each wait for the other to have begun: one thread alone never ends them.
+    #[test]
+    fn hands_work_on_the_pools_tasks_until_the_cover_ends() {
+        let pool: &'static TaskPool = Box::leak(Box::new(TaskPoolBuilder::new().num_threads(1).build()));
+        let two = || {
+            let met = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let jobs: Vec<_> = (0..2)
+                .map(|_| {
+                    let met = met.clone();
+                    pool.spawn(async move {
+                        met.fetch_add(1, Ordering::SeqCst);
+                        let begun = Instant::now();
+                        while met.load(Ordering::SeqCst) < 2 {
+                            if begun.elapsed() > Duration::from_millis(500) {
+                                return false;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        true
+                    })
+                })
+                .collect();
+            jobs.into_iter().all(block_on)
+        };
+        assert!(!two(), "one thread runs one job at a time");
+        let end = Arc::new(CoverEnd::default());
+        assert_eq!(lend_hands(pool, 1, &end), 1);
+        assert!(two(), "the hand runs the other");
+        end.end();
+        // The hand lets go of the end as it leaves.
+        let begun = Instant::now();
+        while Arc::strong_count(&end) > 1 {
+            assert!(begun.elapsed() < Duration::from_secs(10), "the hand stayed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!two(), "one thread again");
+    }
+
+    #[test]
+    fn a_wider_queue_gives_the_waiting_their_turn_and_a_narrower_one_takes_none_back() {
+        let now = Instant::now();
+        let mut q = Queue::new(1);
+        let ids: Vec<u64> = (0..4).map(|_| q.submit(ReadPriority::default(), now)).collect();
+        assert_eq!(q.take_next(now).map(|(id, _)| id), Some(ids[0]));
+        assert!(q.take_next(now).is_none());
+        q.limit = 3;
+        assert_eq!(q.take_next(now).map(|(id, _)| id), Some(ids[1]));
+        assert_eq!(q.take_next(now).map(|(id, _)| id), Some(ids[2]));
+        assert!(q.take_next(now).is_none());
+        q.limit = 1;
+        q.finish();
+        q.finish();
+        assert!(q.take_next(now).is_none(), "one is still at work");
+        q.finish();
+        assert_eq!(q.take_next(now).map(|(id, _)| id), Some(ids[3]));
     }
 
     /// One test for the counters: they are the process's, so two tests would read each

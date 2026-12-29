@@ -2291,6 +2291,9 @@ fn loading_gate_with(
     is_android: bool,
 ) {
     let screen_up = loading.starting() || loading.travelling();
+    // Unit tests share one global pool and run several independent screens.
+    #[cfg(not(test))]
+    nvf_assets::read_pool::under_cover(screen_up && !loading.settling());
     // macOS: the render thread spreads pipeline creates over a loading screen's frames
     // (vendored bevy_render `nvf_set_loading_screen`), so the screen keeps drawing.
     if cfg!(target_os = "macos") {
