@@ -367,6 +367,63 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+// Read only positions, headings and eligibility here. Keep the order of
+// pairs_within (lower index first, then the reverse) even across workers.
+// The player's distant targets still come last, for GetLineOfSight
+// [observed: 6,682 units, capture detection-1 det2].
+fn phase_pairs(
+    feet: &[[f32; 3]],
+    active: &[bool],
+    spaces: &[Option<FormId>],
+    reach: f32,
+    player_unseen: bool,
+    in_cone: impl Fn(usize, usize) -> bool + Sync,
+    shared: bool,
+) -> Vec<(usize, usize, f32, bool)> {
+    let apart = |i: usize, j: usize| matches!((spaces[i], spaces[j]), (Some(a), Some(b)) if a != b);
+    let near = |j: usize| distance(feet[0], feet[j]) <= reach;
+    let far = (1..feet.len()).filter(|&j| !near(j)).map(|j| (0, j));
+    if !shared {
+        return fnv_game::sight::pairs_within(feet, reach).into_iter()
+            .flat_map(|(a, b)| [(a, b), (b, a)])
+            .chain(far)
+            .filter(|&(i, j)| (j != 0 || !player_unseen) && active[i] && !apart(i, j))
+            .map(|(i, j)| (i, j, distance(feet[i], feet[j]), in_cone(i, j)))
+            .collect();
+    }
+
+    let rows: Vec<usize> = (0..feet.len()).collect();
+    let parts = rows.par_chunk_map(ComputeTaskPool::get(), 16, |_, rows| {
+        let mut pairs = Vec::new();
+        for &i in rows {
+            for j in i + 1..feet.len() {
+                let reverse = active[j] && (i != 0 || !player_unseen);
+                if (!active[i] && !reverse) || apart(i, j) {
+                    continue;
+                }
+                let d = distance(feet[i], feet[j]);
+                if d <= reach {
+                    if active[i] {
+                        pairs.push((i, j, d, in_cone(i, j)));
+                    }
+                    if reverse {
+                        pairs.push((j, i, d, in_cone(j, i)));
+                    }
+                }
+            }
+        }
+        pairs
+    });
+    let mut ordered = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for part in parts {
+        ordered.extend(part);
+    }
+    if active.first() == Some(&true) {
+        ordered.extend(far.filter(|&(i, j)| !apart(i, j)).map(|(i, j)| (i, j, distance(feet[i], feet[j]), in_cone(i, j))));
+    }
+    ordered
+}
+
 /// A light's strength for the light level: its brightest channel, 0–1 (the original's
 /// light level at an actor follows it: detection.md §3).
 fn strength(c: [f32; 3]) -> f32 {
@@ -1277,12 +1334,6 @@ fn measure(
         // Every two within reach of each other, both ways; the player detects too.
         let feet: Vec<[f32; 3]> = people.iter().map(|p| p.feet).collect();
         let near_player: Vec<bool> = feet.iter().map(|f| distance(*f, player.feet) <= reach).collect();
-        let within = fnv_game::sight::pairs_within(&feet, reach);
-        // The player sees every drawn actor, whatever the distance (out of reach it is
-        // hidden): player.GetLineOfSight Ringo read 1 at 6,682 units [observed: capture
-        // detection-1 det2, 2026-10-17].
-        let beyond: Vec<(usize, usize)> = (1..people.len()).filter(|&j| !near_player[j]).map(|j| (0, j)).collect();
-        let ordered = within.into_iter().flat_map(|(a, b)| [(a, b), (b, a)]).chain(beyond);
         // SetAllVisible this frame: NPCs skip the line-of-sight rays and see what they
         // look at [documented: GECK wiki SetAllVisible]; the player's sight is the
         // camera's and keeps its rays [hypothesis].
@@ -1292,12 +1343,14 @@ fn measure(
         // (`Game::begin_detection_round`).
         g.begin_detection_round();
         let player_unseen = unseen() || g.toggles.detection_off;
-        let ai_off: Vec<bool> = people.iter().enumerate().map(|(i, p)| i != 0 && g.ai_off(FormId(p.id))).collect();
+        let active: Vec<_> = people.iter().enumerate().map(|(i, p)| i == 0 || !g.ai_off(FormId(p.id))).collect();
         // Two in different spaces are in no pair: one was moved this frame and its body is
         // still drawn where it was (`Game::apart`, #8204).
         let spaces: Vec<Option<FormId>> = people.iter().map(|p| g.space_of(FormId(p.id))).collect();
-        let apart = |i: usize, j: usize| matches!((spaces[i], spaces[j]), (Some(a), Some(b)) if a != b);
-        let ordered: Vec<(usize, usize)> = ordered.filter(|&(i, j)| !(j == 0 && player_unseen) && !ai_off[i] && !apart(i, j)).collect();
+        static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let shared = people.len() >= 96 && *SHARED.get_or_init(|| std::env::var("NVF_DETECTION_ROWS").map_or(true, |v| v.trim() != "0"));
+        let in_cone = |i: usize, j: usize| in_view(people[i].view, people[i].forward, people[j].chest(), half_field);
+        let ordered = phase_pairs(&feet, &active, &spaces, reach, player_unseen, in_cone, shared);
         // Who would attack whom, for every pair an NPC measures, worked out at once on the
         // compute pool and kept for the round (`Game::round_hostility`): nothing the pairs
         // do below changes what it reads, so each pair gets the answer it would have
@@ -1306,7 +1359,7 @@ fn measure(
             let _span = info_span!("detection::hostility").entered();
             let ids: Vec<FormId> = people.iter().map(|p| FormId(p.id)).collect();
             g.prepare_round_hostility(&ids);
-            let asks: Vec<(FormId, FormId)> = ordered.iter().filter(|&&(i, _)| i != 0).map(|&(i, j)| (FormId(people[i].id), FormId(people[j].id))).collect();
+            let asks: Vec<(FormId, FormId)> = ordered.iter().filter(|&&(i, ..)| i != 0).map(|&(i, j, ..)| (FormId(people[i].id), FormId(people[j].id))).collect();
             let answers = hostilities(g, &asks);
             g.keep_round_hostility(answers);
         }
@@ -1324,7 +1377,7 @@ fn measure(
                 None => [None, None],
             })
             .collect();
-        let first: Vec<bool> = ordered.iter().map(|&(i, j)| uncapped(i, j, &ids, &fights)).collect();
+        let first: Vec<bool> = ordered.iter().map(|&(i, j, ..)| uncapped(i, j, &ids, &fights)).collect();
         let mut budget = SIGHT_BUDGET;
         let mut look = |asked: Vec<(usize, [f32; 3], bool)>, answers: &mut Vec<bool>| {
             let mut cast = Vec::new();
@@ -1392,19 +1445,17 @@ fn measure(
         // The bodies the camera sees: player.GetLineOfSight on a dead actor (#3232).
         let seen = bodies_seen(people[0].camera, half_field, &bodies, |asks| sights(phys.as_deref_mut(), land, world, exterior, asks, &mut counts));
         g.set_camera_sights(seen);
-        for (k, &(i, j)) in ordered.iter().enumerate() {
+        for (k, &(i, j, dist, in_view)) in ordered.iter().enumerate() {
             let (d, t) = (&people[i], &people[j]);
             let by_player = i == 0;
             let aware = g.awareness.get(FormId(d.id));
             let alert = aware.is_some_and(|a| a.state.in_combat());
             let in_combat_with_someone_else = in_combat_with_someone_else(aware, FormId(t.id));
-            let dist = distance(d.feet, t.feet);
-            let target = t.chest();
             let sit = Situation {
                 distance: dist as f64,
                 exterior,
                 line_of_sight: eye_sight[k],
-                in_view: in_view(d.view, d.forward, target, half_field),
+                in_view,
                 light: light[j],
                 moving: t.moving,
                 running: t.running,
@@ -1474,7 +1525,7 @@ fn measure(
         for (e, ev) in evs.iter().enumerate() {
             for (i, d) in people.iter().enumerate().skip(1) {
                 let dist = distance(d.feet, ev.at);
-                if !ai_off[i] && FormId(d.id) != ev.owner && dist <= reach {
+                if active[i] && FormId(d.id) != ev.owner && dist <= reach {
                     let pair = g.detection_pair(FormId(d.id), ev.owner);
                     if g.may_act_on_event(FormId(d.id), ev.owner) {
                         hearers.push((e, i, dist, pair));
@@ -1488,7 +1539,7 @@ fn measure(
         for (l, &(at, by)) in landings.iter().enumerate().filter(|(_, l)| !(player_unseen && l.1 == FormId::PLAYER_REF.0)) {
             for (i, d) in people.iter().enumerate().skip(1) {
                 let dist = distance(d.feet, at).min(distance(d.chest(), at));
-                if !ai_off[i] && d.id != by && dist <= SHOT_LANDS_BESIDE {
+                if active[i] && d.id != by && dist <= SHOT_LANDS_BESIDE {
                     beside.push((l, i, dist));
                 }
             }
@@ -1846,6 +1897,26 @@ fn report(mut exit: MessageReader<AppExit>, state: Res<DetectionState>) {
 mod tests {
     use super::*;
     use fnv_game::sight::HALF_FIELD_OF_VIEW;
+
+    #[test]
+
+    fn shared_rows_keep_the_pair_order_space_rules_and_distant_player_sights() {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let feet: Vec<_> = (0..132).map(|i| [(i * 10) as f32, 0.0, 0.0]).collect();
+        let spaces: Vec<_> = (0..132).map(|i| match i % 3 {
+            0 => None,
+            n => Some(FormId(n)),
+        }).collect();
+        for phases in [1, 4] {
+            for sub in 0..phases {
+                let active: Vec<_> = (0..132).map(|i| i % phases == sub && i != 5).collect();
+                for hidden in [false, true] {
+                    let pairs = |shared| phase_pairs(&feet, &active, &spaces, 200.0, hidden, |i, j| j > i, shared);
+                    assert_eq!(pairs(true), pairs(false));
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_first_fighter_is_one_the_run_placed() {

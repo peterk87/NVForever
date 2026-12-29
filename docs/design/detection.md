@@ -139,6 +139,13 @@ off) all read 100 [observed, same job], but which of them stood under its canopy
 known, so this neither confirms nor rules out shade. Next: a spot whose roof is known
 (an interior-like overhang checked by a frame).
 
+[design] In a crowd the main thread and compute workers each search a range
+of lower actor indices, testing only pairs with an active detector. They
+work from fixed positions and headings. The main thread joins the ranges in
+index order before asking about hostility. Both directions stay together
+where both are measured, then the player checks distant actors as before.
+NVF_DETECTION_ROWS=0 selects the serial all-pairs search.
+
 ## 4. `fnvtool actor detect`
 
 ```
