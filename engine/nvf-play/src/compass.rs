@@ -471,6 +471,14 @@ pub(crate) fn markers_near(markers: &[(u32, [f32; 3], bool)], here: [f32; 2], ra
         .collect()
 }
 
+/// Only the links between placed doors are fixed. Locks, destroyed doors
+/// and the route itself still belong to the live compass poll.
+fn prepare_doors(graph: &mut Option<DoorGraph>, refs: &fnv_sim::RefTable, loading: Option<&crate::loading::Loading>, enabled: bool) {
+    if enabled && graph.is_none() && loading.is_some_and(crate::loading::Loading::settling) {
+        *graph = Some(DoorGraph::build(refs));
+    }
+}
+
 /// Who and what is near, ten times a second.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // a Bevy system: its parameters
 fn gather(
@@ -486,11 +494,16 @@ fn gather(
     mut poll: Local<f32>,
     mut near: ResMut<CompassNear>,
     mut logged: Local<[usize; 6]>,
-    mut graph: Local<Option<DoorGraph>>,
+    (mut graph, loading): (Local<Option<DoorGraph>>, Option<Res<crate::loading::Loading>>),
     mut logged_quest: Local<Option<(usize, usize)>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     (mut dead_seen, target, mut door_cache, mut logged_places, mut logged_range, mut quest_door_cache, p2c1, p2c, coop_off): (Local<DeadSeen>, Option<Res<crate::activate::Target>>, Local<DoorCache>, Local<PlacesLogged>, Local<RangeLogged>, Local<QuestDoorCache>, Option<Res<crate::codemod_p2c1::Phase2c1Bridge>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<CoopOffCompass>>),
 ) {
+    if graph.is_none() {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ON.get_or_init(|| !std::env::var("NVF_LOAD_COMPASS_DOORS").is_ok_and(|v| v.trim() == "0"));
+        prepare_doors(&mut graph, sim.refs, loading.as_deref(), enabled);
+    }
     // The player's tweak leaves hostile actors off the compass [design: docs/design/tweaks.md].
     let hide_foes = tweaks.as_ref().is_some_and(|t| t.hide_enemy_markers);
     let quest_reach = tweaks.as_ref().map_or(0.0, |t| t.quest_marker_reach);
@@ -1385,6 +1398,23 @@ pub(crate) mod tests {
         let forms: &'static FormStore = Box::leak(Box::default());
         let refs: &'static RefTable = Box::leak(Box::new(table));
         SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) }
+    }
+
+    #[test]
+    fn settling_prepares_the_compass_links_before_the_first_poll() {
+        use crate::loading::Loading;
+
+        let sim = sim_with_a_door([0.0; 3], [0.0; 3], None, [0.0; 3]);
+        let mut graph = None;
+        prepare_doors(&mut graph, sim.refs, Some(&Loading::starting_for_test(false)), true);
+        prepare_doors(&mut graph, sim.refs, Some(&Loading::starting_for_test(true)), false);
+        assert!(graph.is_none());
+        let screen = Loading::starting_for_test(true);
+        prepare_doors(&mut graph, sim.refs, Some(&screen), true);
+        // A second settling frame must keep the existing graph.
+        prepare_doors(&mut graph, &fnv_sim::RefTable::default(), Some(&screen), true);
+        let door = graph.unwrap().first_door(&sim.world, &Default::default(), QuestPlace::World(FormId(0x40)), QuestPlace::Interior(FormId(0x21)), false);
+        assert_eq!(door, Some(FormId(0x10)));
     }
 
     /// The mark of the target behind that door, whose model's bounds are `bounds`.
