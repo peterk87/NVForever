@@ -70,7 +70,10 @@ fn water_above(
         // plane, just as indoors. Do not infer a volume from interior XCLW.
         let placed_water = phys.and_then(|phys| {
             let p = cam_game.to_array();
-            let placed = phys.world.placed_water().filter(|w| w.holds_below(p)).max_by(|a, b| a.surface.total_cmp(&b.surface))?;
+            // The water without waiting for a physics step under way, which does not change
+            // it (`nvf_play::phys::deferred`): this runs in every frame, after `Update`.
+            let volumes = phys.world.placed_water_now();
+            let placed = volumes.iter().filter(|w| w.holds_below(p)).max_by(|a, b| a.surface.total_cmp(&b.surface))?;
             let wid = *placed_types.entry(placed.form_id).or_insert_with(|| {
                 let base = sim?.refs.get(FormId(placed.form_id))?.base;
                 fnv_world::sky::placeable_water_type(world.lo, world.schema, base.0)
@@ -85,10 +88,10 @@ fn water_above(
     let ws_water = world.index.worldspaces.get(&world.world).and_then(|ws| ws.water);
     let p = cam_game.to_array();
     let pw = &phys?.world;
-    let h = pw.water_surface_for(p)?;
+    let h = pw.water_surface_for_now(p)?;
     // The placed volume that gave the surface (the highest one holding the camera, as
     // `water_surface_for` picks), and its base PWAT's water type.
-    let placed = pw.placed_water().filter(|w| w.holds_below(p) && w.surface == h).map(|w| w.form_id).next().and_then(|r| {
+    let placed = pw.placed_water_now().iter().filter(|w| w.holds_below(p) && w.surface == h).map(|w| w.form_id).next().and_then(|r| {
         *placed_types.entry(r).or_insert_with(|| {
             let base = sim?.refs.get(FormId(r))?.base;
             fnv_world::sky::placeable_water_type(world.lo, world.schema, base.0)

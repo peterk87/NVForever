@@ -1152,7 +1152,9 @@ impl PhysState {
     /// bodies (`fnv_phys::drawn`, [`PhysState::drawn_ref_pose`]), nvforever's corpses, gore,
     /// wrecks and swing traps. Worked out in one place, `fnv_phys::Stepper::alpha`.
     pub fn draw_alpha(&self) -> f32 {
-        self.stepper.alpha(self.world.params.dt)
+        // The step's length without waiting for a step under way (`deferred`): the step does
+        // not change it, and every frame's drawing asks for this.
+        self.stepper.alpha(self.world.step_len())
     }
 
     /// The reference pose (position, row-major rotation) to draw reference `id` at this
@@ -3566,6 +3568,9 @@ impl PhysState {
     /// holding the player is the caller's to let go (`crate::furniture::PlayerSeat::travelled`)
     /// [design, #5771].
     pub fn swap_place(&mut self, staged: &mut PhysState, a: SwapArrival) -> [f32; 3] {
+        // A last step this frame left owed to its end (`deferred`) is the place's being left:
+        // taken now, so it does not wait there for a crossing back.
+        self.world.settle_owed();
         std::mem::swap(self, staged);
         std::mem::swap(&mut self.stepper, &mut staged.stepper);
         std::mem::swap(&mut self.player_sink, &mut staged.player_sink);
@@ -3656,6 +3661,9 @@ impl Plugin for PhysPlugin {
                 Update,
                 (stage_events, travel, ref_changed, destruction_models, stream, stream_staged, sync_land_friction, step_staged, pose_doors, pose_groups).chain().in_set(PhysSystems).in_set(crate::PlaySet::Physics),
             )
+            // The frame's last step, when the player's step left it owed, begins once `Update`
+            // is over and runs beside the rest of the frame (`deferred`, `NVF_STEP_BESIDE`).
+            .add_systems(bevy::app::SpawnScene, deferred::begin_owed_step)
             .add_systems(PostUpdate, trace::trace);
         // The physics rate, the slow clock's pace and the cost guard (`crate::phys_rate`).
         crate::phys_rate::setup(app);

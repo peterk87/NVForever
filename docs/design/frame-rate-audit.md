@@ -540,6 +540,61 @@ Measured on the bench machine (i9-14900K), `battle-50`, profile builds; logs pri
      the world at once, so the step is waited for almost straight away; the row logs, every
      10 s of steps, the step's time, the time the frame went on beside it, the wait and
      the code that waited first, which is the next reader to move (point 2).
+  5. **Point 2, built: the last step beside the frame's end** (`NVF_STEP_BESIDE`,
+     `engine/nvf-play/src/phys/deferred.rs`) [design]. Most readers of the world in a
+     frame sits between the player's step and the end of `Update` (rays for detection,
+     residents, combat and the crosshair, the settle write-back, the hit volumes, the
+     ragdolls' poses), so a step handed off in the player's step is waited for at once,
+     and a copy of the query structures for them would cost more than it frees. What comes
+     after `Update` mostly leaves the world alone: scenes, transforms, visibility, the frame's
+     last systems, the extraction, and the next frame's input. So the step moves there:
+     - The player's step runs every step of the frame but the last in place, does the
+       last tick's character moves, and leaves the last world step **owed**.
+       `begin_owed_step`, the one system of `SpawnScene` (the schedule right after
+       `Update`), begins it on the step thread. The next frame's first way into the world
+       waits for the rest of it: in the game that is the physics rate's pace
+       (`phys_rate::pace`) or the cell streaming, right before the next step's moves.
+     - **What changes.** The systems of `Update` after the player's step see the world
+       before the frame's last step, and what they change in it (a shove, a new body, a
+       hit volume's place) enters that step, where today it enters the next frame's
+       first. Characters are moved before the world step: the player's view and body and
+       the actors' drawn feet are as today. A character's own capsule in the world and
+       the loose bodies (ragdolls, clutter, dropped items, gore, wrecks, a grabbed
+       object) are one step (16.7 ms at 60 steps) behind where the frame's rays and
+       picture have them today; the hit volumes shots meet follow the drawn bones and are
+       as today. The steps themselves are the same steps in the same order on the same
+       world; a step begun at the frame's end leaves the world bit for bit as the step
+       taken in place at that point (the wrapper's tests).
+     - **When.** Only while a step is dear (its running mean at 1.5 ms or more, back
+       under 1.0 ms) and each of the last 60 frames stepped. A cheap step has nothing to
+       gain from waking a thread. A frame without a step draws the loose bodies at their
+       newest poses, so it ends the mode: the bodies then move one step more in that
+       frame, once, and one step less in the frame the mode begins. A frame in which the
+       player's step takes no part in this (a menu, the ground underfoot not loaded, the
+       player held by furniture or moved through everything) ends it in the same way: as
+       a menu opens in such a fight the loose bodies move one step on, once, and nothing
+       moves back when it closes. A quicksave made in a frame of this mode stores the
+       world before that frame's last step: after loading it the loose bodies are one
+       step younger than the step clock. `NVF_STEP_BESIDE=0`
+       keeps every step in the player's step; `=2` leaves the last step owed in every
+       frame that steps (to time it; with frames that do not step the loose bodies then
+       jump a step back and forth).
+     - **A step thread that is late.** A reader that finds the step handed off and not
+       begun runs it itself, as the step in place would have run; the step thread then
+       finds it taken. Only a step already running on its thread is waited for.
+     - **Who still waits after `Update`** (each waits for the whole step and sees the
+       world after it, as today): a ragdoll's start and a shove on a corpse
+       (`ragdoll::start`, on the frames that have one), the weather's surface rays while
+       it rains (`surface_weather::update`), the sound occlusion's rays when that setting
+       is on, the kill camera, the scene cube's sight ray, the physics trace. The
+       under-water check asks in every frame and is told the water as of the hand-off,
+       which a step does not change (`DeferredWorld::water_surface_for_now`). So are the
+       shadows of large actors (§17, `large_actor_cascades`), of the hit volumes
+       (`DeferredWorld::hit_volumes_now`), and what is drawn between steps, of the step's
+       length.
+     - **Measured**: not yet. The row's report line (`physics: step off the chain: …`)
+       counts these steps too: the time the frame went on beside the step, the wait, how
+       many the reader ran itself, and the three places that read first.
 - **Re-shot corpses move for 1 s (2026-11-08)** [observed, battle-50, profile builds,
   quiet CPU, 2 runs each]. A corpse at rest roused by a hit's shove is held again after
   1 s instead of 3 s (`MAX_AWAKE_SHOVED`, owner-review item 51). Seconds corpses spent
