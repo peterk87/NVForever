@@ -135,10 +135,8 @@ pub struct Triggers {
     /// rescales gets them built again at its new pose (#1091), one whose primitive a
     /// script adds or resizes (AddPrimitive, SetPrimitiveBound) with its new bounds (#7547).
     shapes: HashMap<FormId, (Pose, ScriptPrim, Vec<TriggerShape>)>,
-    /// Scripts with a trigger block, by SCPT.
-    has_blocks: HashMap<FormId, bool>,
-    /// Scripts with an OnHit / OnHitWith block, by SCPT (#3662).
-    has_hit_blocks: HashMap<FormId, bool>,
+    /// Each cell's candidates, once listed.
+    candidates_by_cell: HashMap<FormId, Candidates>,
     /// Actor references (ACHR, ACRE) placed in each cell, once listed.
     actors_by_cell: HashMap<FormId, Vec<FormId>>,
     /// (trigger, actor) pairs touching after the last frame.
@@ -206,6 +204,37 @@ struct TriggerScratch {
     ids: BTreeSet<FormId>,
     here: Vec<FormId>,
     who: Vec<(FormId, Capsule)>,
+}
+
+/// The scripted references placed in a cell that [`update`] looks at while it is loaded.
+#[derive(Debug, PartialEq)]
+struct Candidates {
+    /// Those whose script has a trigger block.
+    triggers: Vec<FormId>,
+    /// The non-actors whose script has an OnHit / OnHitWith block (#3662).
+    hits: Vec<FormId>,
+}
+
+impl Candidates {
+    /// `cell`'s, in `scripted_by_cell`'s order. All it reads (placements, their bases, the
+    /// scripts) is the load order's and stays as it is while the game runs, so a cell is
+    /// listed once; whether a reference is still there, and where, is asked each frame.
+    fn of(data: &fnv_game::GameData, placed: &fnv_sim::RefTable, cell: FormId) -> Self {
+        let mut listed = Self { triggers: Vec::new(), hits: Vec::new() };
+        for &r in data.scripted_by_cell.get(&cell).map_or(&[][..], |v| v.as_slice()) {
+            let Some(p) = placed.get(r) else { continue };
+            let Some(script) = data.script_of_base(p.base).and_then(|s| data.script(s)) else { continue };
+            if TRIGGER_BLOCKS.iter().any(|&b| script.has_block(b)) {
+                listed.triggers.push(r);
+            }
+            // Only non-actor references (`REFR`) can carry `XPRM` primitives; skip
+            // `ACHR`/`ACRE` up front so moving scripted actors are never probed (#3662).
+            if !is_actor(&p.sig) && HIT_BLOCKS.iter().any(|&b| script.has_block(b)) {
+                listed.hits.push(r);
+            }
+        }
+        listed
+    }
 }
 
 /// Cached Projectile Zone (`XTRI 23`) lookup state for a scripted non-actor reference (#3662).
@@ -784,23 +813,11 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
     scratch.hit_candidates.clear();
     scratch.shapes.clear();
     scratch.who.clear();
-    for c in &rt.game.loaded_cells {
-        for &r in data.scripted_by_cell.get(c).map_or(&[][..], |v| v.as_slice()) {
-            let Some(placed) = rt.game.world.placed.get(r) else { continue };
-            let Some(script) = data.script_of_base(placed.base) else { continue };
-            let has = *rt.triggers.has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
-            if has {
-                scratch.candidates.push(r);
-            }
-            // Only non-actor references (`REFR`) can carry `XPRM` primitives; skip
-            // `ACHR`/`ACRE` up front so moving scripted actors are never probed (#3662).
-            if !is_actor(&placed.sig) {
-                let has_hit = *rt.triggers.has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
-                if has_hit {
-                    scratch.hit_candidates.push(r);
-                }
-            }
-        }
+    let placed = rt.game.world.placed;
+    for &c in &rt.game.loaded_cells {
+        let listed = rt.triggers.candidates_by_cell.entry(c).or_insert_with(|| Candidates::of(data, placed, c));
+        scratch.candidates.extend_from_slice(&listed.triggers);
+        scratch.hit_candidates.extend_from_slice(&listed.hits);
     }
     for &r in &scratch.candidates {
         if !rt.game.present(r) {
@@ -1578,6 +1595,32 @@ mod tests {
                 with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false, &[]));
             }
             assert_eq!(rt.triggers.projectile_zone_decodes, 3, "pose changes on actors and non-layer-23 REFRs must not re-decode XPRM");
+        }
+
+        /// A cell's candidates are listed the first time it is loaded, by their scripts'
+        /// blocks (a scripted actor with a hit block is none), and stay listed: back in the
+        /// cell, its trigger works on.
+        #[test]
+        fn a_cells_candidates_are_listed_once_and_serve_its_return() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            let go = |rt: &mut Runtime, sim: &mut SimState, cell: FormId| {
+                with_world(rt, sim, |rt| {
+                    rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(cell);
+                    rt.game.player_entered(Some(cell));
+                });
+            };
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+            let in_a = Candidates { triggers: vec![TRIG_REF, NAMED_REF], hits: vec![ZONE_REF, OTHER_LAYER_REF, PLAIN_REFR] };
+            assert_eq!(rt.triggers.candidates_by_cell.get(&CELL_A), Some(&in_a));
+            assert!(!rt.triggers.candidates_by_cell.contains_key(&CELL_B), "not loaded yet");
+            go(rt, &mut sim, CELL_B);
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+            assert_eq!(rt.triggers.candidates_by_cell.get(&CELL_B), Some(&Candidates { triggers: Vec::new(), hits: Vec::new() }));
+            assert_eq!(rt.triggers.candidates_by_cell.get(&CELL_A), Some(&in_a), "kept while its cell is away");
+            sim.world.get(TRIG_REF).unwrap().pos = still_player().feet;
+            go(rt, &mut sim, CELL_A);
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (1, 0), "the player enters the trigger, moved meanwhile");
         }
 
         /// #9861: an NPC without a script, placed in a cell that is not loaded, enters a
