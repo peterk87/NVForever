@@ -2367,11 +2367,115 @@ impl Stepper {
     }
 }
 
+/// Most probes ignore only their owner, sometimes under several kinds of
+/// key. Longer lists (for example every walking character) stay unbounded.
+#[derive(Debug, Clone)]
+pub struct Exclusions(Storage);
+
+#[derive(Debug, Clone)]
+enum Storage {
+    Short { keys: [Key; 3], len: u8 },
+    Many(Vec<Key>),
+}
+
+impl Default for Exclusions {
+    fn default() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::new(*ON.get_or_init(|| std::env::var_os("NVF_FILTER_INLINE").is_none_or(|v| v != "0")))
+    }
+}
+
+impl Exclusions {
+    fn new(inline: bool) -> Self {
+        Self(if inline {
+            Storage::Short { keys: [Key::Ref(0); 3], len: 0 }
+        } else {
+            Storage::Many(Vec::new())
+        })
+    }
+
+    pub fn push(&mut self, key: Key) {
+        match &mut self.0 {
+            Storage::Short { keys, len } if usize::from(*len) < keys.len() => {
+                keys[usize::from(*len)] = key;
+                *len += 1;
+            }
+            Storage::Short { keys, .. } => self.0 = Storage::Many(vec![keys[0], keys[1], keys[2], key]),
+            Storage::Many(v) => v.push(key),
+        }
+    }
+}
+
+impl std::ops::Deref for Exclusions {
+    type Target = [Key];
+
+    fn deref(&self) -> &[Key] {
+        match &self.0 {
+            Storage::Short { keys, len } => &keys[..usize::from(*len)],
+            Storage::Many(v) => v,
+        }
+    }
+}
+
+impl PartialEq for Exclusions {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+impl Extend<Key> for Exclusions {
+    fn extend<T: IntoIterator<Item = Key>>(&mut self, keys: T) {
+        let keys = keys.into_iter();
+        let at_least = keys.size_hint().0;
+        if matches!(self.0, Storage::Short { .. }) && at_least > 3 - self.len() {
+            let mut v = Vec::with_capacity(self.len() + at_least);
+            v.extend_from_slice(self);
+            self.0 = Storage::Many(v);
+        }
+        if let Storage::Many(v) = &mut self.0 {
+            v.extend(keys);
+        } else {
+            for key in keys {
+                self.push(key);
+            }
+        }
+    }
+}
+
+impl FromIterator<Key> for Exclusions {
+    fn from_iter<T: IntoIterator<Item = Key>>(keys: T) -> Self {
+        let mut result = Self::default();
+        result.extend(keys);
+        result
+    }
+}
+
+impl<const N: usize> From<[Key; N]> for Exclusions {
+    fn from(keys: [Key; N]) -> Self {
+        keys.into_iter().collect()
+    }
+}
+
+#[test]
+fn short_filters_keep_the_same_keys_through_a_spill() {
+    let mut short = Exclusions::new(true);
+    let mut heap = Exclusions::new(false);
+    for key in [Key::Ref(5), Key::Actor(5), Key::Character(5), Key::Ref(5)] {
+        short.push(key);
+        heap.push(key);
+        assert_eq!(short, heap);
+        assert_eq!(matches!(short.0, Storage::Short { .. }), heap.len() <= 3);
+    }
+    let mut batch = Exclusions::new(true);
+    batch.extend(heap.iter().copied());
+    assert_eq!(batch, short);
+}
+
 /// Which colliders a query considers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filter {
     /// Entities to ignore (e.g. the character casting the ray).
-    pub exclude: Vec<Key>,
+    pub exclude: Exclusions,
     /// Ignore terrain.
     pub no_terrain: bool,
     /// Ignore dynamic bodies.
@@ -2386,7 +2490,7 @@ pub struct Filter {
 
 impl Filter {
     pub fn excluding(key: Key) -> Filter {
-        Filter { exclude: vec![key], ..Default::default() }
+        Filter { exclude: [key].into(), ..Default::default() }
     }
 
     /// Whether a query with this filter leaves every actor hit volume out (`no_actors`, or
@@ -2702,7 +2806,7 @@ impl Queries<'_> {
     pub fn character_overlap(&self, c: &crate::character::Character, feet: [f32; 3]) -> Vec<Owner> {
         let k = self.world.k;
         let pose = Pose::from_translation((vec3(feet) + Vector::Z * (c.params.height / 2.0)) * k);
-        let filter = Filter { exclude: vec![c.key()], exclude_layers: c.ignore_layers, ..Default::default() };
+        let filter = Filter { exclude: [c.key()].into(), exclude_layers: c.ignore_layers, ..Default::default() };
         let w = &self.world.w;
         let blocks = |co: &Collider| co.parent().and_then(|b| w.bodies.get(b)).is_none_or(|b| !b.is_dynamic() || b.mass() > crate::character::PUSH_MAX_MASS);
         let mut out: Vec<Owner> = self.with_filter(&filter, |f| {

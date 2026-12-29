@@ -2188,6 +2188,10 @@ street's mesh) before it asked. Each triangle's contacts are worked out by thems
 the answer is the same (`crates/fnv-phys/tests/ground_first.rs`, and
 `controller_reference.rs` for whole moves). `NVF_WALK_GROUND=0` gives the published check.
 
+[design] Filter exclusions keep up to three keys in the filter. The fourth
+spills to a vector, preserving order and duplicates. NVF_FILTER_INLINE=0
+starts with a vector. Array literals convert with `.into()`.
+
 ### 6.4.2 Running down slopes: staying on the ground (playtest list 4 item 8, 2026-10-13)
 
 The owner's report: running down a steep road south of (-64168, -8679) the player played

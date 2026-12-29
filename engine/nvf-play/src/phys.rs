@@ -1415,7 +1415,7 @@ impl PhysState {
             return Err(ClampMiss::NotLoaded);
         }
         let filter = Filter {
-            exclude: vec![fnv_phys::Key::Ref(id), fnv_phys::Key::Character(id), fnv_phys::Key::Actor(id)],
+            exclude: [fnv_phys::Key::Ref(id), fnv_phys::Key::Character(id), fnv_phys::Key::Actor(id)].into(),
             exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
             ..Default::default()
         };
@@ -2618,7 +2618,7 @@ impl PhysState {
         let dir = [dx / len, dy / len, 0.0];
         // How far the box reaches past its middle along the way.
         let reach = ((hi[0] - lo[0]) * dir[0].abs() + (hi[1] - lo[1]) * dir[1].abs()) / 2.0;
-        let filter = Filter { exclude: vec![fnv_phys::Key::Ref(id)], no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
+        let filter = Filter { exclude: [fnv_phys::Key::Ref(id)].into(), no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
         let Some(hit) = self.ray([from[0], from[1], mid[2]], dir, len + reach + DROP_WALL_CLEARANCE, filter) else { return false };
         let to = (hit.distance - hit.shell - DROP_WALL_CLEARANCE - reach).clamp(0.0, len);
         let back = len - to;
@@ -2649,7 +2649,7 @@ impl PhysState {
     fn lift_onto_support(&mut self, id: u32) {
         let Some(low) = self.world.ref_lowest_z(id) else { return };
         let Some(c) = self.world.ref_center(id) else { return };
-        let filter = Filter { exclude: vec![fnv_phys::Key::Ref(id)], no_actors: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
+        let filter = Filter { exclude: [fnv_phys::Key::Ref(id)].into(), no_actors: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
         let Some(hit) = self.ray([c[0], c[1], c[2] + 100.0], [0.0, 0.0, -1.0], 100.0 + (c[2] - low) + LIFT_ONTO_SUPPORT_MOST + 10.0, filter) else { return };
         let rest = hit.point[2] + hit.shell;
         let reach = rest - low;
@@ -2671,7 +2671,7 @@ impl PhysState {
     /// below, past actors, ragdolls, loose bodies and the layers a character passes
     /// through. `None` when nothing is found there, or the ray starts inside something.
     pub(crate) fn pile_on_ground(&mut self, id: u32, pos: [f32; 3], rot: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
-        let filter = Filter { exclude: vec![fnv_phys::Key::Ref(id)], no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
+        let filter = Filter { exclude: [fnv_phys::Key::Ref(id)].into(), no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
         let hit = self.ray([pos[0], pos[1], pos[2] + PILE_GROUND_ABOVE], [0.0, 0.0, -1.0], PILE_GROUND_ABOVE + PILE_GROUND_BELOW, filter)?;
         if hit.distance < 1e-3 {
             return None;

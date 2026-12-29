@@ -601,7 +601,7 @@ fn probe(b: &mut Built, params: CharacterParams, (x, y, z): (f32, f32, Option<f3
             height_at(h, x - gx as f32 * CELL_SIZE, y - gy as f32 * CELL_SIZE)
         });
     let mut c = world.add_character(0, params, start);
-    let solid = Filter { exclude: vec![c.key()], exclude_layers: layers::character_ignores(), ..Default::default() };
+    let solid = Filter { exclude: [c.key()].into(), exclude_layers: layers::character_ignores(), ..Default::default() };
     let steps = (seconds / world.params.dt).round().max(1.0) as usize;
     let mut landed: Option<(f32, f32)> = None;
     let mut last = None;

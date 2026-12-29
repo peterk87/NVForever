@@ -1640,7 +1640,7 @@ fn character_rests_on_contact_shells() {
     // Dropped from above, the controller ends where the arrival rule puts the feet.
     let mut c = w.add_character(1, p, [0.0, 0.0, 60.0]);
     let s = settle(&mut w, &mut c, 90);
-    let a = w.arrival([0.0, 0.0, 60.0], &p, &Filter { exclude: vec![c.key()], ..f.clone() });
+    let a = w.arrival([0.0, 0.0, 60.0], &p, &Filter { exclude: [c.key()].into(), ..f.clone() });
     assert!(s.grounded && (s.feet[2] - TERRAIN_SHELL).abs() < 0.02, "{:?}", s.feet);
     assert!((s.feet[2] - a.feet[2]).abs() < 0.02 && s.gap == TERRAIN_SHELL);
     // Standing still, it stays there.

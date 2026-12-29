@@ -65,6 +65,7 @@ use fnv_actor::anim_sounds::{
     Gait, Side, armour_foley, armour_step, clip_gait, footstep_candidates, footstep_family, foley_for, land_texture_material, normalize_sound_path, parse, parse_script_line, passed, worn_foley, ArmourStep, FoleySound, KeySound,
 };
 use fnv_combat::rng::SplitMix;
+use fnv_phys::world::Exclusions;
 use fnv_phys::{layers, Filter, Key, Owner};
 use fnv_sim::FormId;
 use fnv_world::grass::Coverage;
@@ -309,7 +310,7 @@ fn keys_of<'a>(last: &HashMap<Playing, f32>, seen: &mut Vec<(Playing, f32)>, pla
 
 /// What is underfoot at `feet` (game space): the footstep family, stairs, and a name for
 /// the report.
-fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, feet: [f32; 3], exclude: Vec<Key>) -> (&'static str, bool) {
+fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, feet: [f32; 3], exclude: Exclusions) -> (&'static str, bool) {
     // Wading: the feet under a water surface.
     if phys.world.water_surface_for(feet).is_some_and(|w| w > feet[2] + WADE_DEPTH) {
         return ("Water", false);
@@ -392,7 +393,7 @@ fn sound_heard(
     h: Heard,
     at: Option<[f32; 3]>,
     feet: [f32; 3],
-    exclude: Vec<Key>,
+    exclude: Exclusions,
     worn: &(Vec<FoleySound>, Option<ArmourStep>),
     swimming: bool,
     source: FormId,
@@ -524,7 +525,7 @@ fn player_keys(
     s.last.retain(|(w, _, _), _| !matches!(w, Who::Player(_)));
     s.last.extend(seen.drain(..));
     let swimming = phys.as_deref().and_then(|p| p.player.as_ref()).is_some_and(|c| c.swimming);
-    let exclude: Vec<Key> = phys.as_deref().and_then(|p| p.player.as_ref()).map(|c| c.key()).into_iter().collect();
+    let exclude: Exclusions = phys.as_deref().and_then(|p| p.player.as_ref()).map(|c| c.key()).into_iter().collect();
     let mut stepped = HashSet::new();
     // A footfall due marks its time ([`AnimSounds::step_due`]): a new mark is a step.
     let last_step = s.steps.get(&(who, FOOT)).copied();
@@ -848,7 +849,7 @@ fn actor_keys(
                 .clone(),
             _ => Arc::new((Vec::new(), None)),
         };
-        let exclude: Vec<Key> = reference.map(|r| vec![Key::Actor(r), Key::Character(r)]).unwrap_or_default();
+        let exclude: Exclusions = reference.map(|r| [Key::Actor(r), Key::Character(r)].into()).unwrap_or_default();
         let swimming = reference.and_then(|r| phys.as_deref().and_then(|p| p.npcs.get(&r))).is_some_and(|n| n.ch.swimming);
         let quiet_team = reference.is_some_and(|r| script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quiet_teammate_steps && rt.game.is_teammate(fnv_sim::FormId(r))));
         let mut stepped = HashSet::new();
@@ -975,7 +976,7 @@ fn jumps_and_landings(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, ph
     if swimming {
         return;
     }
-    let Some(family) = jump_sound(s, out, None, p, d, world, player.feet, vec![key], landing, None) else { return };
+    let Some(family) = jump_sound(s, out, None, p, d, world, player.feet, [key].into(), landing, None) else { return };
     if landing {
         s.counts.landings += 1;
     } else {
@@ -987,7 +988,7 @@ fn jumps_and_landings(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, ph
 /// The ground's `FST…Jump` (`landing` false) or `FST…Land` sound under `feet`, played
 /// `at` (`None`: at the listener); the ground's family, `None` when no record is found.
 #[allow(clippy::too_many_arguments)]
-fn jump_sound(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, actor: Option<&mut MessageWriter<ActorSound>>, p: &mut PhysState, d: &PlayWorld, world: u32, feet: [f32; 3], exclude: Vec<Key>, landing: bool, at: Option<[f32; 3]>) -> Option<&'static str> {
+fn jump_sound(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, actor: Option<&mut MessageWriter<ActorSound>>, p: &mut PhysState, d: &PlayWorld, world: u32, feet: [f32; 3], exclude: Exclusions, landing: bool, at: Option<[f32; 3]>) -> Option<&'static str> {
     let what = if landing { "Land" } else { "Jump" };
     let (family, _) = ground(s, p, d, world, feet, exclude);
     let sound = s.first_of(&[format!("FST{family}{what}"), format!("FSTDirt{what}")])?;
@@ -1037,7 +1038,7 @@ fn actor_jumps(
         if creature_list(s, &d, actor_world.as_deref(), rig).is_some_and(|l| !l.is_empty()) {
             continue;
         }
-        let exclude = vec![Key::Actor(m.reference), Key::Character(m.reference)];
+        let exclude = [Key::Actor(m.reference), Key::Character(m.reference)].into();
         let Some(family) = jump_sound(s, &mut out, Some(&mut by_actors), p, &d, location.world, m.feet, exclude, landing, Some(m.feet)) else { continue };
         if landing {
             s.counts.actor_landings += 1;
@@ -1242,7 +1243,7 @@ mod tests {
             let keys = keys_of(&s.last, &mut seen, playing, (&clip, &clip.text_keys), now, true);
             s.last.extend(seen);
             for key in keys.into_iter().filter_map(parse) {
-                sound_heard(&mut s, &mut out, None, &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip, key }, None, [0.0; 3], Vec::new(), &(Vec::new(), None), false, source);
+                sound_heard(&mut s, &mut out, None, &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip, key }, None, [0.0; 3], Exclusions::default(), &(Vec::new(), None), false, source);
             }
         };
         let sample = app.world_mut().register_system(sample);
@@ -1270,7 +1271,7 @@ mod tests {
                 for key in [KeySound::Sound("TestKey"), KeySound::Foot(Side::Left), KeySound::Foley { armor: true, gait: Gait::Walk }] {
                     let (who, actor, at) = if player { (Who::Player(false), None, None) } else { (Who::Actor(Entity::PLACEHOLDER), Some(&mut actors), Some(AT)) };
                     let source = if player { FormId::PLAYER_REF } else { FormId(7) };
-                    sound_heard(&mut s, &mut out, actor, &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip, key }, at, AT, Vec::new(), &worn, false, source);
+                    sound_heard(&mut s, &mut out, actor, &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip, key }, at, AT, Exclusions::default(), &worn, false, source);
                 }
             }
         };
@@ -1547,7 +1548,7 @@ mod tests {
                         let actor_out = matches!(who, Who::Actor(_)).then_some(&mut actors);
                         let mut actor_out = actor_out;
                         for key in passed(&clip_copy.text_keys, clip_copy.start, None, 1.0).filter_map(parse) {
-                            sound_heard(&mut s, &mut out, actor_out.as_deref_mut(), &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip_copy, key }, at, feet, Vec::new(), &(Vec::new(), None), false, source);
+                            sound_heard(&mut s, &mut out, actor_out.as_deref_mut(), &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip_copy, key }, at, feet, Exclusions::default(), &(Vec::new(), None), false, source);
                         }
                     },
                 )
