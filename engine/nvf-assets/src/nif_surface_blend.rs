@@ -752,6 +752,10 @@ fn blend_interface(descriptor: &mut RenderPipelineDescriptor, layout: HeightLayo
         if !prepass {
             fragment.shader_defs.push("MESH_TERRAIN_BLEND".into());
             fragment.shader_defs.extend(blend_shader_defs(layout));
+            static KEEP_TAPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *KEEP_TAPS.get_or_init(|| !std::env::var("NVF_MTBLEND_KEEP_TAPS").is_ok_and(|v| v.trim() == "0")) {
+                fragment.shader_defs.push("NVF_MTBLEND_KEEP_TAPS".into());
+            }
         }
     }
 }

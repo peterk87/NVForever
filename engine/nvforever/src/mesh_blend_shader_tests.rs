@@ -501,6 +501,40 @@ pub(crate) fn nif_defs(bindless: bool, blend: bool, prepass: bool, soft_edges: b
 }
 
 #[test]
+fn mesh_colour_can_use_the_exact_taps_it_validated() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut modules = vendored_modules();
+    let root = manifest.join("../nvf-assets/src");
+    sources(&root, "nvf_assets", &root, &mut modules);
+    // The detail's height blending functions (#2550) live in this crate.
+    modules.push(("embedded://nvforever/terrain_weights.wesl".into(), include_str!("terrain_weights.wesl").into()));
+    // #2149/#2661: the blend's forward pass at the stored layout and at the 4 x 4 surface's.
+    use nvf_assets::nif_surface_blend::HeightLayout;
+    for layout in [HeightLayout::STORED, HeightLayout::new(4)] {
+        for keep in [false, true] {
+            let mut defs = nif_defs(true, true, false, false, layout);
+            if keep {
+                defs.push("NVF_MTBLEND_KEEP_TAPS".into());
+            }
+            let shader = compose(&modules, "embedded://nvf_assets/nif_material.wesl", &defs);
+            let lookup = shader.split_once("mesh_terrain_lookup(instance_index:").unwrap().1;
+            let lookup = lookup.split_once("\n}").unwrap().0;
+            let (check, read) = lookup.split_once("if r.weight > 0.0 {").unwrap();
+            assert_eq!(check.contains("terrain_colour_footprint("), !keep);
+            assert_eq!(read.contains("terrain_colour_mips("), !keep);
+            if keep {
+                assert_eq!(check.matches("terrain_colour_taps(").count(), 2);
+                assert!(check.contains("if colour_valid && use_high {"));
+                let (_, colour) = read.split_once("if colour_valid && r.detail < 1.0 {").unwrap();
+                assert!(colour.contains("terrain_colour_from_taps(instance_index, low_taps, levels.low)"));
+                assert!(colour.contains("terrain_colour_from_taps(instance_index, high_taps, levels.high)"));
+                assert!(!read.contains("terrain_colour_taps("));
+            }
+        }
+    }
+}
+
+#[test]
 fn complete_nif_forward_and_prepass_compose_with_both_interfaces() {
     // [design] Use the real WESL compiler through Bevy's CPU ShaderCache, replacing
     // only its GPU-module creation callback with naga parsing and validation.

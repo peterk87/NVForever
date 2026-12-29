@@ -1993,6 +1993,10 @@ the log and the row decides. Omitted parts take the row's look.
 | shading | `albedo` (colour only), `full` | `full` |
 | flat,steep | hybrid's widths, `flat <= band <= steep`; only with `hybrid` | `band / 16`, `6 band` |
 
+[design] The mesh terrain blend keeps the bilinear taps it validated at each
+contributing mip level. It still reads colour only for positive weight and
+a nonzero cache share. `NVF_MTBLEND_KEEP_TAPS=0` recomputes the taps on read.
+
 Old short forms keep working with these defaults (`24:status` is band 24, `height`, 512,
 full). `NVF_PLAY_TEST_MESH_BLEND_DETAIL=colour` (round 10a) keeps the colour cache alone for
 comparisons (any other value is refused in the log). Log lines: `mesh terrain blend: start
