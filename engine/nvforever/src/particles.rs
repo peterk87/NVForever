@@ -1269,11 +1269,37 @@ type ModelEmitterItem = (
 /// render layer, and optional local space root (e.g. a camera overlay holder).
 type EmitSource = (Entity, Key, f32, Option<u32>, Option<Drive>, Option<HashMap<String, Option<f32>>>, (f32, bool, bool), Option<RenderLayers>, Option<Entity>);
 
+fn reuse_emit_paths() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_REUSE_EMIT_PATHS").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn emit_path(paths: &mut Vec<String>, path: &str) -> String {
+    let Some(mut old) = paths.pop() else { return path.to_owned() };
+    if old != path {
+        old.clear();
+        old.push_str(path);
+    }
+    old
+}
+
+#[cfg(test)]
+#[test]
+fn reclaimed_emitter_paths_take_the_current_name() {
+    let mut paths = vec![String::from("old_model.nif")];
+    let storage = paths[0].as_ptr();
+    let path = emit_path(&mut paths, "new.nif");
+    assert_eq!(path, "new.nif");
+    assert_eq!(path.as_ptr(), storage);
+    assert_eq!(emit_path(&mut paths, "next.nif"), "next.nif");
+}
+
 /// [`emit`]'s per-frame lists, kept across frames so their memory is reused.
 /// Each is cleared before it is filled; none carries anything between frames.
 #[derive(Default)]
 struct EmitScratch {
     sources: Vec<EmitSource>,
+    paths: Vec<String>,
     present: HashSet<Entity>,
     hidden_now: HashSet<Entity>,
     places: Vec<Affine3A>,
@@ -1321,8 +1347,20 @@ fn emit(
     for live in p.systems.values_mut().flatten().flatten() {
         live.served = 0;
     }
-    let EmitScratch { sources, present, hidden_now, places, order } = &mut *scratch;
-    sources.clear();
+    let EmitScratch { sources, paths, present, hidden_now, places, order } = &mut *scratch;
+    paths.clear();
+    let reuse = reuse_emit_paths();
+    if reuse {
+        // Reclaim the strings, never the association with an entity. A model
+        // may change path or disappear between two visits to the same slot.
+        paths.extend(sources.drain(..).filter_map(|(_, key, ..)| match key.source {
+            Source::Model(path) => Some(path),
+            Source::Addon(_) => None,
+        }));
+        paths.reverse();
+    } else {
+        sources.clear();
+    }
     // Placed model instances whose emitter still exists (hidden or not), and those of
     // them hidden this frame.
     present.clear();
@@ -1390,7 +1428,7 @@ fn emit(
         // A held model whose clips switch nothing on costs nothing.
         let idle = em.driven.as_ref().is_some_and(HashMap::is_empty);
         if part_seen(part) && !hidden(em.age, v) && !idle && !(em.space_root.is_none() && staged(e)) {
-            sources.push((e, Key::new(Source::Model(em.path.clone()), instance, em.effect), em.age, em.placed, drive, em.driven.clone(), (em.size.max(0.0), em.scale_radius_with_holder, em.once), em.layer.clone(), em.space_root));
+            sources.push((e, Key::new(Source::Model(emit_path(paths, &em.path)), instance, em.effect), em.age, em.placed, drive, em.driven.clone(), (em.size.max(0.0), em.scale_radius_with_holder, em.once), em.layer.clone(), em.space_root));
         }
         em.age += dt;
     }
