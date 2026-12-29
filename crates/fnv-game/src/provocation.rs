@@ -744,6 +744,12 @@ impl Game<'_> {
         // a 50-a-side battle's measurement: ~12,000 asks for ~2,500 pairs [observed
         // 2026-11-07, #1799].
         let mut attacks: HashMap<(FormId, FormId), bool> = HashMap::new();
+        // Of all the fights' foes, those a helper could still take up a fight with, whoever
+        // their victim is; kept as long as `attacks`. In a battle that goes on, nearly
+        // everybody fights all of them already: with none left, a helper need not be led
+        // past every foe again for every comrade it sees.
+        let all_foes: BTreeSet<FormId> = fights.iter().flat_map(|(_, foes)| foes).map(|f| f.0).collect();
+        let mut open_foes: HashMap<FormId, Vec<FormId>> = HashMap::new();
         for (victim, mut foes) in fights {
             // Nor before it has the target a script's StartCombat gave it (#10064).
             foes.retain(|&(foe, _)| !self.allies_stay_out(victim, foe) && !self.awaits_target(victim));
@@ -775,6 +781,26 @@ impl Game<'_> {
                         h
                     }
                 };
+                // [design] A stored fight only recruits help against a foe in
+                // the loaded space, as for the player's teammates.
+                let space = self.space_of(helper);
+                // A coward joins nobody, but that it stays out of this fight is noted below.
+                if !cowardly {
+                    let open = open_foes.entry(helper).or_insert_with(|| {
+                        // What the loop over the foes below asks of each of them.
+                        let could_join = |&foe: &FormId| {
+                            foe != helper
+                                && !self.provocations.holds(helper, foe)
+                                && self.present_in_loaded_space(foe, space)
+                                && !*attacks.entry((helper, foe)).or_insert_with(|| self.would_attack(helper, foe))
+                                && !matches!(self.reaction_to(helper, foe), ALLY | FRIEND)
+                        };
+                        all_foes.iter().copied().filter(could_join).collect()
+                    });
+                    if !foes.iter().any(|f| open.contains(&f.0)) {
+                        continue;
+                    }
+                }
                 if !helps(assistance, self.help_reaction(helper, victim)) {
                     continue;
                 }
@@ -782,9 +808,6 @@ impl Game<'_> {
                     self.note_stays_out(helper, victim);
                     continue;
                 }
-                // [design] A stored fight only recruits help against a foe in
-                // the loaded space, as for the player's teammates.
-                let space = self.space_of(helper);
                 for &(attacker, at) in &foes {
                     if attacker == helper || self.provocations.holds(helper, attacker) || !self.present_in_loaded_space(attacker, space) {
                         continue;
@@ -815,6 +838,7 @@ impl Game<'_> {
                     let now = self.time;
                     self.provocations.grudges.insert((helper, attacker), Grudge { why: Why::Assist { victim }, since: now });
                     attacks.clear();
+                    open_foes.clear();
                     self.provocations.notes.push(Note::Assists { helper, victim, attacker });
                     let t = self.awareness.timers.unwrap_or_default();
                     self.awareness.actors.entry(helper).or_default().alarm(attacker, at, 0.0, Cause::Ally, now, &t);

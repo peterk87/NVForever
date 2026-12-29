@@ -696,13 +696,134 @@ fn an_ally_that_sees_a_fight_helps() {
     assert!(!g.would_attack(helper, FormId(SPAWN_HIGH_REF)));
 }
 
+/// Random fights among `actors` and with the player, with grudges, teammates, the dead,
+/// cowards and frenzied actors among them, and who detects whom.
+fn random_battle<'f>(f: &'f Fixture, seed: u64, actors: &[u32]) -> Game<'f> {
+    const SET_AV: u16 = 0x100F;
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) % n
+    };
+    let mut g = game(f);
+    for &r in actors {
+        // Mostly aggressive, now and then frenzied; every Assistance; cowards too.
+        let aggression = [0, 1, 1, 2, 2, 3][below(6) as usize];
+        for (code, v) in [(av::AGGRESSION, aggression), (av::ASSISTANCE, below(3)), (av::CONFIDENCE, below(4))] {
+            call(&mut g, SET_AV, r, &[ArgValue::Enum(code), ArgValue::Value(Value::Num(v as f64))]);
+        }
+        match below(16) {
+            0 => g.extra.entry(FormId(r)).or_default().teammate = true,
+            1 => g.extra.entry(FormId(r)).or_default().dead = true,
+            _ => {}
+        }
+    }
+    let n = actors.len() as u64;
+    let any = |i: u64| actors.get(i as usize).copied().unwrap_or(PLAYER);
+    for _ in 0..8 {
+        let (a, b) = (any(below(n)), any(below(n + 1)));
+        if a != b {
+            fighting(&mut g, a, b);
+        }
+    }
+    for _ in 0..3 {
+        let (a, b) = (any(below(n)), any(below(n + 1)));
+        g.provocations.grudges.insert((FormId(a), FormId(b)), Grudge { why: Why::Assault, since: g.time });
+    }
+    for &a in actors {
+        for b in actors.iter().copied().chain([PLAYER]) {
+            if a != b && below(3) > 0 {
+                g.detection.pairs.insert((FormId(a), FormId(b)), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+            }
+        }
+    }
+    g.provocations.take_notes();
+    g
+}
+
+/// The rule by which allies take up fights (Assistance), asked in full: every victim,
+/// everybody who detects it, each of its foes. For [`random_battle`]s of people: it leaves
+/// out what only creatures, scripts and wounds bring in. Returns how many joined.
+fn allies_by_the_plain_rule(g: &mut Game) -> usize {
+    use fnv_game::functions::actor::actor_value;
+    use fnv_game::provocation::{helps, ALLY, FRIEND};
+    let player = FormId::PLAYER_REF;
+    let mut fights: Vec<(FormId, Vec<FormId>)> = g.awareness.actors.iter().map(|(id, a)| (*id, a.targets.keys().copied().collect())).collect();
+    let on_the_player = fights.iter().filter(|(id, foes)| foes.contains(&player) && !g.is_teammate(*id)).map(|f| f.0).collect();
+    fights.push((player, on_the_player));
+    let mut joined = 0;
+    for (victim, foes) in fights {
+        let watchers: Vec<FormId> = g.detection.pairs.keys().filter(|(_, seen)| *seen == victim).map(|pair| pair.0).collect();
+        for helper in watchers {
+            if g.is_dead(helper) {
+                continue;
+            }
+            let after_the_player = g.would_attack(helper, player) || g.awareness.get(helper).is_some_and(|a| a.targets.contains_key(&player));
+            if victim == player && (g.is_teammate(helper) || after_the_player) {
+                continue;
+            }
+            let assistance = actor_value(g, helper, av::ASSISTANCE).unwrap() as i64;
+            if !helps(assistance, g.help_reaction(helper, victim)) {
+                continue;
+            }
+            if actor_value(g, helper, av::CONFIDENCE).unwrap() == 0.0 {
+                if g.provocations.stayed_out.insert((helper, victim)) {
+                    g.provocations.notes.push(Note::StaysOut { helper, victim });
+                }
+                continue;
+            }
+            for &attacker in &foes {
+                if attacker == helper
+                    || !g.present_in_loaded_space(attacker, g.space_of(helper))
+                    || g.would_attack(helper, attacker)
+                    || g.provocations.holds(helper, attacker)
+                    || matches!(g.reaction_to(helper, attacker), ALLY | FRIEND)
+                {
+                    continue;
+                }
+                let now = g.time;
+                g.provocations.grudges.insert((helper, attacker), Grudge { why: Why::Assist { victim }, since: now });
+                g.provocations.notes.push(Note::Assists { helper, victim, attacker });
+                g.awareness.actors.entry(helper).or_default().alarm(attacker, [0.0; 3], 0.0, Cause::Ally, now, &Timers::default());
+                joined += 1;
+            }
+        }
+    }
+    joined
+}
+
+/// `Game::call_allies` leaves out early whoever fights every foe there is already. Who
+/// joins whom, in what order, and who is noted as staying out must be what the rule asked
+/// in full says; run after that, the step finds nobody more by this rule.
+#[test]
+fn allies_join_as_the_rule_asked_of_every_foe_says() {
+    // People alone: the relay rule for creatures (#3459) is not in the plain rule above.
+    const PEOPLE: [u32; 10] = [LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF];
+    let f = fixture();
+    let (mut joins, mut stayed_out) = (0, 0);
+    for seed in 0..300u64 {
+        let (mut stepped, mut plain) = (random_battle(&f, seed, &PEOPLE), random_battle(&f, seed, &PEOPLE));
+        let joined = stepped.call_allies();
+        let by_rule = allies_by_the_plain_rule(&mut plain);
+        // Then the step's other rules (a danger to itself, the player's teammates), which
+        // go by what has been taken up.
+        assert_eq!(joined, by_rule + plain.call_allies(), "seed {seed}");
+        let after = |g: &mut Game| (g.provocations.take_notes(), g.provocations.grudges.clone(), g.awareness.actors.clone());
+        assert_eq!(after(&mut stepped), after(&mut plain), "seed {seed}");
+        joins += by_rule;
+        stayed_out += plain.provocations.stayed_out.len();
+    }
+    assert!(joins > 100 && stayed_out > 20, "too little happened: {joins} joins, {stayed_out} stayed out");
+}
+
 /// A detection round keeps each actor's Aggression and kinship facts while allies take up
 /// fights (`Game::call_allies`); outside a round each is read afresh. Random fights among
 /// the fixture's actors, with grudges, teammates, cowards and frenzied actors among them:
 /// who joins, in what order, and everything noted is the same.
 #[test]
 fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
-    const SET_AV: u16 = 0x100F;
     const ACTORS: [u32; 16] = [
         LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, SPAWN_REF, SPAWN_HIGH_REF, LIST_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF, COWARD_REF, LURKER_REF,
         HOUND_REF,
@@ -711,45 +832,7 @@ fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
     let (mut joins, mut cowards, mut dangers) = (0, 0, 0);
     for seed in 0..300u64 {
         let run = |in_round: bool| {
-            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-            let mut below = |n: u64| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state >> 16) % n
-            };
-            let mut g = game(&f);
-            for r in ACTORS {
-                // Mostly aggressive, now and then frenzied; every Assistance; cowards too.
-                let aggression = [0, 1, 1, 2, 2, 3][below(6) as usize];
-                for (code, v) in [(av::AGGRESSION, aggression), (av::ASSISTANCE, below(3)), (av::CONFIDENCE, below(4))] {
-                    call(&mut g, SET_AV, r, &[ArgValue::Enum(code), ArgValue::Value(Value::Num(v as f64))]);
-                }
-                match below(16) {
-                    0 => g.extra.entry(FormId(r)).or_default().teammate = true,
-                    1 => g.extra.entry(FormId(r)).or_default().dead = true,
-                    _ => {}
-                }
-            }
-            let any = |n: u64| if n == 16 { PLAYER } else { ACTORS[n as usize] };
-            for _ in 0..8 {
-                let (a, b) = (any(below(16)), any(below(17)));
-                if a != b {
-                    fighting(&mut g, a, b);
-                }
-            }
-            for _ in 0..3 {
-                let (a, b) = (any(below(16)), any(below(17)));
-                g.provocations.grudges.insert((FormId(a), FormId(b)), Grudge { why: Why::Assault, since: g.time });
-            }
-            for a in ACTORS {
-                for b in ACTORS.into_iter().chain([PLAYER]) {
-                    if a != b && below(3) > 0 {
-                        g.detection.pairs.insert((FormId(a), FormId(b)), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
-                    }
-                }
-            }
-            g.provocations.take_notes();
+            let mut g = random_battle(&f, seed, &ACTORS);
             let mut joined = Vec::new();
             // The second time finds the grudges of the first.
             for _ in 0..2 {
