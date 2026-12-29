@@ -69,8 +69,10 @@ fn hitvol_only_dirty_skips_character_refresh_but_flushes_for_casts() {
     let mut ch = w.add_character(1, CharacterParams::default(), [0.0, 0.0, 0.5]);
     w.step();
     let before = w.refresh_stats();
+    let colliders = w.w.colliders.len();
     // Moving an actor hit volume marks only HitVolume dirty.
     w.set_actor_volume(200, HitVolume { feet: [200.0, 0.0, 0.0], radius: 22.0, height: 120.0, dead: false });
+    assert_eq!((w.w.colliders.len(), w.own_volumes()), (colliders, 1), "kept beside the world, not in it");
     let _ = w.move_character(&mut ch, CharacterInput { velocity: [100.0, 0.0], ..Default::default() });
     let after_move = w.refresh_stats();
     assert_eq!(after_move.refreshes, before.refreshes, "character move must skip HitVolume-only broad-phase refresh");

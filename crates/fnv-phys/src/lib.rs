@@ -57,6 +57,7 @@ mod tapered_cylinder;
 pub mod terrain;
 pub mod trap_zones;
 pub mod vehicles;
+mod volumes;
 pub mod water;
 pub mod world;
 

@@ -270,12 +270,12 @@ pub fn play_params() -> PhysParams {
 }
 
 /// Switch back (any value but empty or `0`, e.g. `1`): actor hit volumes are attached to
-/// their bodies again, the representation before 2026-11-03, instead of standalone colliders
-/// (`PhysWorld::set_standalone_hit_volumes`, `fnv_phys::actors`: the cost of a write;
+/// their bodies again, the representation before 2026-11-03, instead of kept beside the
+/// physics world (`PhysWorld::set_standalone_hit_volumes`, `fnv_phys::volumes`;
 /// physics.md §5.1). For comparing; not a test aid: it does not make the run unattended.
 pub const HITVOL_ATTACHED_VAR: &str = "NVF_PHYS_HITVOL_ATTACHED";
 
-/// The physics world of play: [`play_params`], hit volumes standalone unless
+/// The physics world of play: [`play_params`], hit volumes beside it unless
 /// [`HITVOL_ATTACHED_VAR`] is set.
 fn play_world() -> PhysWorld {
     let mut w = PhysWorld::new(play_params());
@@ -283,7 +283,7 @@ fn play_world() -> PhysWorld {
     if attached {
         info!("actor hit volumes: attached to their bodies ({HITVOL_ATTACHED_VAR})");
     } else {
-        info!("actor hit volumes: standalone colliders ({HITVOL_ATTACHED_VAR}=1 attaches them)");
+        info!("actor hit volumes: beside the physics world ({HITVOL_ATTACHED_VAR}=1 attaches them)");
     }
     w.set_standalone_hit_volumes(!attached);
     w

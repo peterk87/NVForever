@@ -12,7 +12,7 @@
 use crate::convert::{self, arr3, vec3, ConvertError, Leaf};
 use fnv_collide::{CollisionObject, Iso, Motion, Shape};
 use rapier3d::math::{Pose, Vector};
-use rapier3d::parry::query::ShapeCastOptions;
+use rapier3d::parry::query::{QueryDispatcher, ShapeCastOptions};
 use rapier3d::parry::shape::TypedCompositeShape;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -518,14 +518,14 @@ pub struct PhysWorld {
     pub(crate) water: crate::water::Waters,
     /// The body held by the player's grab (`crate::grab`), driven before every step.
     pub(crate) grip: Option<crate::grab::Grip>,
-    /// New actors' hit volumes get colliders of no body (`crate::actors`; on by default).
+    /// New actors' hit volumes are kept beside the colliders (`crate::volumes`; on by default).
     pub(crate) standalone_hit_volumes: bool,
-    /// Hit-volume colliders inserted or removed since the last full broad-phase
-    /// registration (`detect`/`step`), requiring a full pass before fast `set_aabb`
-    /// updates may run [design].
+    /// Hit-volume capsules added or replaced since the last full broad-phase registration
+    /// (`detect`/`step`), requiring a full pass before fast `set_aabb` updates may run
+    /// [design].
     pub(crate) hitvol_colliders_changed: bool,
-    /// Hit-volume colliders written since the last refresh or step: (collider, actor body,
-    /// pose on the body), placed by `flush_hit_volumes` / `flush_hit_volumes_fast`.
+    /// Attached hit-volume colliders written since the last refresh or step: (collider, actor
+    /// body, pose on the body), placed by `flush_hit_volumes_fast` or by rapier.
     pub(crate) hitvol_pending: Vec<(ColliderHandle, RigidBodyHandle, Pose)>,
     /// [`Stats::solver_us`], milliseconds.
     pub(crate) solver_ms: [f64; 6],
@@ -1808,9 +1808,8 @@ impl PhysWorld {
 
     /// Advance one fixed step.
     pub fn step(&mut self) {
-        // Standalone hit volumes written since the last refresh, placed as rapier's step
-        // would place attached ones (`crate::actors`).
-        self.flush_hit_volumes();
+        // rapier places the attached hit volumes itself, from their `PARENT` flag.
+        self.hitvol_pending.clear();
         if !self.pending_sleep.is_empty() {
             // Find the contacts of bodies added asleep first (`update_queries`).
             self.mark_dirty(DirtyBy::Other);
@@ -1911,9 +1910,10 @@ impl PhysWorld {
             }
             // Only when there is work: this is called before every query.
             let _span = tracing::info_span!("phys::query_refresh").entered();
-            // Hit-volume-only dirty marks (`NO_CONTACTS` capsules, standalone or attached)
-            // can update their BVH leaves directly via `BroadPhaseBvh::set_aabb` without
-            // running a full zero-dt narrow-phase and island repair pass [design].
+            // Hit-volume-only dirty marks need no full zero-dt narrow-phase and island
+            // repair pass: attached `NO_CONTACTS` capsules can update their BVH leaves
+            // directly via `BroadPhaseBvh::set_aabb`, those kept beside the world (the
+            // default) need nothing at all [design].
             if self.dirty_by == HITVOL
                 && self.new_bodies.is_empty()
                 && self.pending_sleep.is_empty()
@@ -1926,8 +1926,8 @@ impl PhysWorld {
                 return;
             }
             self.count_refresh(by);
-            // Standalone hit volumes written since the last refresh (`crate::actors`).
-            self.flush_hit_volumes();
+            // rapier places the attached hit volumes itself, from their `PARENT` flag.
+            self.hitvol_pending.clear();
             let pending_sleep = !self.pending_sleep.is_empty();
             let awake_before: HashSet<RigidBodyHandle> = if pending_sleep {
                 self.w
@@ -2132,6 +2132,11 @@ impl PhysWorld {
             // A hull with large faces (`crate::hull`) counts as the hull it is.
             let t = if c.shape().as_shape::<crate::hull::Hull>().is_some() { ShapeType::ConvexPolyhedron } else { c.shape().shape_type() };
             *s.colliders.entry(shape_name(t)).or_default() += 1;
+        }
+        // Counted as the colliders they would be, attached (`crate::volumes`).
+        let volumes = self.own_volumes();
+        if volumes > 0 {
+            *s.colliders.entry(shape_name(ShapeType::Capsule)).or_default() += volumes;
         }
         s.bodies_awake = self.w.islands.num_active_bodies();
         // A sleeping pair keeps its last solver contacts: rapier count-clears the pair's
@@ -2464,37 +2469,60 @@ impl Queries<'_> {
         f(QueryFilter::default().exclude_sensors().predicate(&pred))
     }
 
+    /// The actors' own capsules (`crate::volumes`) a query with `filter` may meet, of those
+    /// whose boxes are `near`.
+    fn volumes<'a>(&'a self, filter: &'a Filter, near: impl Fn(&Aabb) -> bool + Copy + 'a) -> impl Iterator<Item = crate::volumes::Met<'a>> + 'a {
+        (!self.skip_hit_volumes).then(|| self.world.volumes_near(filter, near)).into_iter().flatten()
+    }
+
     /// First hit along the ray from `origin` in `direction` (normalised here) within
     /// `max_distance`. Activation targeting casts this from the eye along the view.
     pub fn ray(&self, origin: [f32; 3], direction: [f32; 3], max_distance: f32, filter: &Filter) -> Option<RayHit> {
         let dir = vec3(direction).try_normalize()?;
         let ray = Ray::new(vec3(origin) * self.world.k, dir);
         let w = &self.world.w;
-        let (c, hit) = self.with_filter(filter, |f| {
+        let max = max_distance * self.world.k;
+        let order = |a: &RayIntersection, b: &RayIntersection| a.normal.to_array().map(f32::to_bits).cmp(&b.normal.to_array().map(f32::to_bits)).then(a.subshape.cmp(&b.subshape));
+        let mut first = self.with_filter(filter, |f| {
             let qp = w.query_pipeline_with_filter(f);
             let found = first_hit(
                 qp.bvh,
-                max_distance * self.world.k,
+                max,
                 |node, bound| node.cast_ray(&ray, bound),
                 // `bound` lets a candidate tied with the best so far through (`first_hit`).
                 |id, bound| qp.map_typed_part_at(id, |pose, part, _| part.cast_ray_and_get_normal(pose.expect("a collider has a pose"), &ray, bound, true).map(|h| (h.time_of_impact, h)))?,
-                |a, ha, b, hb| tie_key(qp.colliders, a).cmp(&tie_key(qp.colliders, b)).then_with(|| ha.normal.to_array().map(f32::to_bits).cmp(&hb.normal.to_array().map(f32::to_bits))).then(ha.subshape.cmp(&hb.subshape)).is_lt(),
+                |a, ha, b, hb| tie_key(qp.colliders, a).cmp(&tie_key(qp.colliders, b)).then_with(|| order(ha, hb)).is_lt(),
             )?;
-            Some((qp.colliders.get_unknown_gen(found.0)?.1, found.1))
-        })?;
-        Some(self.ray_hit(c, &ray, hit))
+            Some((tie_key(qp.colliders, found.0), Some(qp.colliders.get_unknown_gen(found.0)?.1), found.1))
+        });
+        // Then the actors' own capsules, by the same rule (`first_hit`).
+        let reach = first.as_ref().map_or(max, |f| f.2.time_of_impact);
+        for m in self.volumes(filter, |b| b.intersects_local_ray(&ray, reach)) {
+            let bound = first.as_ref().map_or(max, |f| f.2.time_of_impact.next_up());
+            let Some(hit) = m.volume.shape.cast_ray_and_get_normal(&m.volume.pose, &ray, bound, true) else { continue };
+            let key = (Some(m.owner), m.segment);
+            let take = match &first {
+                None => hit.time_of_impact < max,
+                Some((k, _, h)) => sooner(hit.time_of_impact, h.time_of_impact, || key.cmp(k).then_with(|| order(&hit, h)).is_lt()),
+            };
+            if take {
+                first = Some((key, None, hit));
+            }
+        }
+        let ((owner, _), c, hit) = first?;
+        Some(self.ray_hit(owner.expect("every collider has an owner"), c, &ray, hit))
     }
 
-    fn ray_hit(&self, c: ColliderHandle, ray: &Ray, hit: RayIntersection) -> RayHit {
-        let owner = Owner::decode(self.world.w.colliders[c].user_data).expect("every collider has an owner");
+    /// `c`: the collider hit, none for a capsule of an actor's own.
+    fn ray_hit(&self, owner: Owner, c: Option<ColliderHandle>, ray: &Ray, hit: RayIntersection) -> RayHit {
         let k = self.world.k;
         RayHit {
             owner,
             distance: hit.time_of_impact / k,
             point: arr3(ray.point_at(hit.time_of_impact) / k),
             normal: arr3(hit.normal),
-            material: self.world.material_of(c, hit.subshape),
-            shell: self.world.shell_of(c),
+            material: c.and_then(|c| self.world.material_of(c, hit.subshape)),
+            shell: c.map_or(0.0, |c| self.world.shell_of(c)),
         }
     }
 
@@ -2504,9 +2532,16 @@ impl Queries<'_> {
         let ray = Ray::new(vec3(origin) * self.world.k, dir);
         let w = &self.world.w;
         // Ties as in `ray` (`first_hit`): owner, segment, then the hit's normal and subshape.
+        let max = max_distance * self.world.k;
         let mut hits: Vec<(RayHit, u16, u32)> = self.with_filter(filter, |f| {
-            w.intersect_ray(ray, max_distance * self.world.k, true, f).map(|(c, co, hit)| (self.ray_hit(c, &ray, hit), Owner::segment(co.user_data), hit.subshape)).collect()
+            w.intersect_ray(ray, max, true, f)
+                .map(|(c, co, hit)| (self.ray_hit(Owner::decode(co.user_data).expect("every collider has an owner"), Some(c), &ray, hit), Owner::segment(co.user_data), hit.subshape))
+                .collect()
         });
+        hits.extend(self.volumes(filter, |b| b.intersects_local_ray(&ray, max)).filter_map(|m| {
+            let hit = m.volume.shape.cast_ray_and_get_normal(&m.volume.pose, &ray, max, true)?;
+            Some((self.ray_hit(m.owner, None, &ray, hit), m.segment, hit.subshape))
+        }));
         hits.sort_by(|(a, sa, ta), (b, sb, tb)| {
             a.distance.total_cmp(&b.distance).then(a.owner.cmp(&b.owner)).then(sa.cmp(sb)).then_with(|| a.normal.map(f32::to_bits).cmp(&b.normal.map(f32::to_bits))).then(ta.cmp(tb))
         });
@@ -2518,51 +2553,65 @@ impl Queries<'_> {
         Ok(self.sweep_with_collider(shape, from, motion, filter)?.map(|(_, hit)| hit))
     }
 
+    /// With the collider hit, none for a capsule of an actor's own.
     fn sweep_with_collider(
         &self,
         shape: &Shape,
         from: &Iso,
         motion: [f32; 3],
         filter: &Filter,
-    ) -> Result<Option<(ColliderHandle, SweepHit)>, ConvertError> {
+    ) -> Result<Option<(Option<ColliderHandle>, SweepHit)>, ConvertError> {
         let k = self.world.k;
         let (pose, shape) = probe(shape, from, k)?;
         let w = &self.world.w;
         let opts = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: true, ..Default::default() };
         let vel = vec3(motion) * k;
-        let hit = self.with_filter(filter, |f| {
+        // As parry's composite shape cast does it [design: parry3d 0.31.1
+        // `query/shape_cast/shape_cast_composite_shape_shape.rs:15-60`]: a node's bound is
+        // where the motion meets the node's box grown by the shape's box; each collider
+        // is cast with the full options (every leaf answers as it did before #1459).
+        let ls_aabb = shape.compute_aabb(&pose);
+        let ray = Ray::new(Vector::ZERO, vel);
+        let (shift, margin) = (-ls_aabb.center(), ls_aabb.half_extents() + Vector::splat(opts.target_distance));
+        let enters = |mins: Vector, maxs: Vector, bound: f32| Aabb { mins: mins + shift - margin, maxs: maxs + shift + margin }.cast_local_ray(&ray, bound, true);
+        let cast = |dispatcher: &dyn QueryDispatcher, at: &Pose, part: &dyn rapier3d::parry::shape::Shape| {
+            let hit = dispatcher.cast_shapes(&at.inv_mul(&pose), at.rotation.inverse() * vel, part, shape.as_ref(), opts).ok()??.transform1_by(at);
+            Some((hit.time_of_impact, hit))
+        };
+        let order = |a: &ShapeCastHit, b: &ShapeCastHit| {
+            let geom = |h: &ShapeCastHit| (h.witness1.to_array().map(f32::to_bits), h.normal1.to_array().map(f32::to_bits));
+            geom(a).cmp(&geom(b))
+        };
+        let mut first = self.with_filter(filter, |f| {
             let qp = w.query_pipeline_with_filter(f);
-            // As parry's composite shape cast does it [design: parry3d 0.31.1
-            // `query/shape_cast/shape_cast_composite_shape_shape.rs:15-60`]: a node's bound is
-            // where the motion meets the node's box grown by the shape's box; each collider
-            // is cast with the full options (every leaf answers as it did before #1459).
-            let ls_aabb = shape.compute_aabb(&pose);
-            let ray = Ray::new(Vector::ZERO, vel);
-            let (shift, margin) = (-ls_aabb.center(), ls_aabb.half_extents() + Vector::splat(opts.target_distance));
             let found = first_hit(
                 qp.bvh,
                 opts.max_time_of_impact,
-                |node, bound| Aabb { mins: node.mins() + shift - margin, maxs: node.maxs() + shift + margin }.cast_local_ray(&ray, bound, true).unwrap_or(f32::MAX),
-                |id, _| {
-                    qp.map_untyped_part_at(id, |part_pose, part, _| {
-                        let part_pose = part_pose.expect("a collider has a pose");
-                        let hit = qp.dispatcher.cast_shapes(&part_pose.inv_mul(&pose), part_pose.rotation.inverse() * vel, part, shape.as_ref(), opts).ok()??.transform1_by(part_pose);
-                        Some((hit.time_of_impact, hit))
-                    })?
-                },
-                |a, ha, b, hb| {
-                    let geom = |h: &ShapeCastHit| (h.witness1.to_array().map(f32::to_bits), h.normal1.to_array().map(f32::to_bits));
-                    tie_key(qp.colliders, a).cmp(&tie_key(qp.colliders, b)).then_with(|| geom(ha).cmp(&geom(hb))).is_lt()
-                },
+                |node, bound| enters(node.mins(), node.maxs(), bound).unwrap_or(f32::MAX),
+                |id, _| qp.map_untyped_part_at(id, |at, part, _| cast(qp.dispatcher, at.expect("a collider has a pose"), part))?,
+                |a, ha, b, hb| tie_key(qp.colliders, a).cmp(&tie_key(qp.colliders, b)).then_with(|| order(ha, hb)).is_lt(),
             )?;
-            Some((qp.colliders.get_unknown_gen(found.0)?.1, found.1))
+            Some((tie_key(qp.colliders, found.0), Some(qp.colliders.get_unknown_gen(found.0)?.1), found.1))
         });
-        Ok(hit.map(|(c, hit)| {
-            let co = &self.world.w.colliders[c];
+        // Then the actors' own capsules, by the same rule (`first_hit`).
+        let reach = first.as_ref().map_or(opts.max_time_of_impact, |f| f.2.time_of_impact);
+        let dispatcher = w.query_pipeline_with_filter(QueryFilter::default()).dispatcher;
+        for m in self.volumes(filter, |b| enters(b.mins, b.maxs, reach).is_some()) {
+            let Some((toi, hit)) = cast(dispatcher, &m.volume.pose, &m.volume.shape) else { continue };
+            let key = (Some(m.owner), m.segment);
+            let take = match &first {
+                None => toi < opts.max_time_of_impact,
+                Some((k, _, h)) => sooner(toi, h.time_of_impact, || key.cmp(k).then_with(|| order(&hit, h)).is_lt()),
+            };
+            if take {
+                first = Some((key, None, hit));
+            }
+        }
+        Ok(first.map(|((owner, _), c, hit)| {
             (
                 c,
                 SweepHit {
-                    owner: Owner::decode(co.user_data).expect("every collider has an owner"),
+                    owner: owner.expect("every collider has an owner"),
                     fraction: hit.time_of_impact,
                     // The hit collider's side of the hit is `witness1`/`normal1`, in world space.
                     point: arr3(hit.witness1 / k),
@@ -2610,7 +2659,7 @@ impl Queries<'_> {
             rotation: Iso::IDENTITY.rotation,
         };
         let (handle, hit) = self.sweep_with_collider(&shape, &center_from, motion, filter).ok()??;
-        let material = self.world.collider_surface_material(handle, hit.point).or_else(|| {
+        let material = handle.and_then(|c| self.world.collider_surface_material(c, hit.point)).or_else(|| {
             // Narrow surface follow-up along inward hit normal when hit point sits on a multi-material trimesh.
             let n = hit.normal;
             let nlen = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
@@ -2636,6 +2685,16 @@ impl Queries<'_> {
         })
     }
 
+    /// The actors' own capsules a shape at `pose` overlaps.
+    fn volumes_in(&self, pose: &Pose, shape: &dyn rapier3d::parry::shape::Shape, filter: &Filter) -> Vec<Owner> {
+        let bounds = shape.compute_aabb(pose);
+        let dispatcher = self.world.w.query_pipeline_with_filter(QueryFilter::default()).dispatcher;
+        self.volumes(filter, |b| b.intersects(&bounds))
+            .filter(|m| dispatcher.intersection_test(&pose.inv_mul(&m.volume.pose), shape, &m.volume.shape).is_ok_and(|hit| hit.intersecting))
+            .map(|m| m.owner)
+            .collect()
+    }
+
     /// What would keep `c` from standing with its feet at `feet`, sorted: whatever its
     /// shape (the controller's own, not a capsule's stand-in) overlaps there, but for what
     /// the controller passes through or pushes aside (its own body, its ignored layers,
@@ -2649,6 +2708,7 @@ impl Queries<'_> {
         let mut out: Vec<Owner> = self.with_filter(&filter, |f| {
             w.intersect_shape(pose, c.shape.as_ref(), f).filter(|(_, co)| blocks(co)).filter_map(|(_, co)| Owner::decode(co.user_data)).collect()
         });
+        out.extend(self.volumes_in(&pose, c.shape.as_ref(), &filter));
         out.sort();
         out.dedup();
         out
@@ -2661,6 +2721,7 @@ impl Queries<'_> {
         let mut out: Vec<Owner> = self.with_filter(filter, |f| {
             w.intersect_shape(pose, shape.as_ref(), f).filter_map(|(_, c)| Owner::decode(c.user_data)).collect()
         });
+        out.extend(self.volumes_in(&pose, shape.as_ref(), filter));
         out.sort();
         out.dedup();
         Ok(out)
@@ -2695,7 +2756,7 @@ fn first_hit<T>(
         let mut best = best.borrow_mut();
         let take = match &*best {
             None => toi < max_cost,
-            Some((b, t, h)) => toi < *t || (toi == *t && before(id, &hit, *b, h)),
+            Some((b, t, h)) => sooner(toi, *t, || before(id, &hit, *b, h)),
         };
         if !take {
             return None;
@@ -2704,6 +2765,12 @@ fn first_hit<T>(
         Some(toi.next_up())
     });
     best.into_inner().map(|(id, _, hit)| (id, hit))
+}
+
+/// Whether a candidate with time of impact `toi` goes before the best so far, with `than`:
+/// an exact tie is decided by `tie`.
+fn sooner(toi: f32, than: f32, tie: impl FnOnce() -> bool) -> bool {
+    toi < than || (toi == than && tie())
 }
 
 /// What breaks an exact tie first, after the time of impact: the collider's owner (form id,
@@ -2748,6 +2815,8 @@ fn land_friction_updates_only_live_and_future_land() {
     assert_eq!(world.w.colliders[land].friction().to_bits(), original.to_bits());
     assert!(world.add_static_box(42, [0.0; 3], [1.0; 3]));
     world.w.insert_collider(ColliderBuilder::ball(1.0).friction(0.75), None);
+    // Attached, to be one of the colliders.
+    world.set_standalone_hit_volumes(false);
     world.set_actor_volume(7, crate::actors::HitVolume { feet: [0.0; 3], radius: 12.0, height: 80.0, dead: false });
     let others: Vec<_> = world.w.colliders.iter().filter(|(h, _)| *h != land).map(|(h, c)| (h, c.friction().to_bits())).collect();
     assert!(others.len() >= 3);
