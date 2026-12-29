@@ -41,6 +41,8 @@ pub mod deck;
 pub mod deferred;
 pub mod drawn;
 mod loader;
+mod ground;
+pub use ground::{keep_ground, FEW_SQUARES};
 pub mod prepare;
 pub mod sinking;
 pub mod step_lift;
@@ -1869,7 +1871,7 @@ impl PhysState {
     }
 
     /// The work of preparing `cell`, to run on any thread.
-    fn work(&self, ctx: &LoadCtx, cell: PhysCell) -> loader::Work {
+    fn work(&self, ctx: &LoadCtx, cell: PhysCell, own: bool) -> loader::Work {
         let job = with_poses(self.job(ctx.d, cell), ctx.sim);
         #[cfg(test)]
         if let Some(fake) = self.fake {
@@ -1877,6 +1879,7 @@ impl PhysState {
             return Box::new(move || prepare::guarded_cell(cell, || fake(&job)));
         }
         let src = self.source(ctx);
+        let at = ground::Wanted { world: self.worldspace, own };
         let created = self.created_models(ctx, cell);
         Box::new(move || {
             if let Some(data) = &src.data {
@@ -1885,7 +1888,7 @@ impl PhysState {
                     let _ = nvf_assets::guard::guarded(|| src.models.objects(data, path, &mut LoadTimes::default()));
                 }
             }
-            prepare::guarded_cell(cell, || prepare::cell(&src, &job))
+            prepare::guarded_cell(cell, || prepare::cell_with_ground(&src, &job, Some(at)))
         })
     }
 
@@ -1896,7 +1899,7 @@ impl PhysState {
             return;
         }
         self.loader.cancel(cell);
-        let p = self.work(ctx, cell)();
+        let p = self.work(ctx, cell, true)();
         self.insert(ctx, p);
     }
 
@@ -1909,12 +1912,12 @@ impl PhysState {
             return;
         };
         let start = Instant::now();
-        let work = cells::wanted((cx, cy)).into_iter().map(|(x, y)| self.work(ctx, PhysCell::Exterior(x, y))).collect();
+        let work = cells::wanted((cx, cy)).into_iter().map(|(x, y)| self.work(ctx, PhysCell::Exterior(x, y), (x, y) == (cx, cy))).collect();
         let ready = prepare::arrival(work);
         for cell in ready {
             self.insert(ctx, cell);
         }
-        debug!("physics: prepared and installed arrival collision in {:.1} ms", ms_since(start));
+        debug!("physics: prepared and installed arrival collision in {:.1} ms ({})", ms_since(start), ground::said());
     }
 
     /// Put a prepared cell into the world: water, terrain, then its references in the
@@ -3239,7 +3242,7 @@ impl PhysState {
         let own = self.cell_at(feet);
         for c in plan.load {
             if c != own || !underfoot_now {
-                let work = self.work(ctx, c);
+                let work = self.work(ctx, c, c == own);
                 if !self.loader.request(c, work) {
                     self.load(ctx, c);
                 }
