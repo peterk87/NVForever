@@ -2732,6 +2732,11 @@ heal; companions are treated as any NPC (the wheel's Use Stimpak gives the playe
 
 ## 22. NPCs re-arm: better weapons, their own dropped one, fists last (owner request 2026-10-25)
 
+[design] The created reference scan uses each live position to reject
+distant items before looking up their kind. The same horizontal and height
+checks apply at selection, in the same order of candidates.
+`NVF_REARM_CREATED=0` leaves the distance check until selection.
+
 The owner's report: a Viper Gunslinger fought with her fists. The audit found the records
 and both leveled-list resolutions sound (every Viper rolls a weapon from
 `LL2WastelanderVipersWeaponNV`; half of its level-1 entries are a tire iron or a knife

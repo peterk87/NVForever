@@ -109,6 +109,12 @@ fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+// Use the same rejection test for created references while we have their
+// positions and for the final choice. In particular keep both boundaries.
+fn outside_search(pos: [f32; 3], feet: [f32; 3], reach: f32) -> bool {
+    flat(pos, feet) > reach || (pos[2] - feet[2]).abs() > REACH_HEIGHT
+}
+
 /// Whether a weapon of rank `found` is worth a fetch over `held` (`None`: no usable
 /// weapon): above it, and for an armed actor by [`ARMED_GAIN`] within one class.
 pub fn worth_fetching(found: fnv_game::rearm::Rank, held: Option<fnv_game::rearm::Rank>) -> bool {
@@ -237,7 +243,23 @@ impl Ai {
             let changed = |t: &PlacedThing| game.world.peek(t.r).is_some_and(|s| Some(s.base) != t.base);
             out.extend(there.iter().filter(|t| if changed(t) { could_arm(game, t.r) } else { t.arms }).map(|t| t.r));
         }
-        out.extend(crate::errand::created_in(game, &cells).filter(|&r| could_arm(game, r)));
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("NVF_REARM_CREATED").map_or(true, |v| v.trim() != "0")) {
+            // Same order and cells as created_in. place_of_ref reads this
+            // position and base_of reads this base unless a temporary item
+            // takes precedence. Nothing moves during one weapon search.
+            for (r, s) in game.world.created() {
+                if !s.cell.is_some_and(|c| cells.contains(&c)) || s.deleted() || outside_search(s.pos, centre.pos, radius) {
+                    continue;
+                }
+                let base = game.temp_item(r).map_or(s.base, |(_, item)| item);
+                if arms_as(game, r, base) {
+                    out.push(r);
+                }
+            }
+        } else {
+            out.extend(crate::errand::created_in(game, &cells).filter(|&r| could_arm(game, r)));
+        }
         out
     }
 
@@ -275,7 +297,7 @@ impl Ai {
                 continue;
             }
             let Some(p) = goal::place_of_ref(game, r).filter(|p| p.space == feet.space) else { continue };
-            if flat(p.pos, feet.pos) > reach || (p.pos[2] - feet.pos[2]).abs() > REACH_HEIGHT {
+            if outside_search(p.pos, feet.pos, reach) {
                 continue;
             }
             match kind {
@@ -502,6 +524,17 @@ fn could_arm(game: &Game, r: FormId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_early_weapon_search_keeps_the_same_edges() {
+        let feet = [10.0, -20.0, 16.0];
+        for reach in [ARMED_REACH, UNARMED_REACH] {
+            assert!(!outside_search([10.0 - reach, -20.0, 16.0 + REACH_HEIGHT], feet, reach));
+            assert!(outside_search([10.0, reach - 19.0, 16.0], feet, reach));
+            assert!(outside_search([10.0, -20.0, 15.0 - REACH_HEIGHT], feet, reach));
+            assert!(!outside_search([f32::NAN, 0.0, 0.0], feet, reach));
+        }
+    }
 
     /// #9899: an actor held up beside the rock its item lies on takes it; one walking the
     /// long way round to it, getting on, does not take it through the wall.
