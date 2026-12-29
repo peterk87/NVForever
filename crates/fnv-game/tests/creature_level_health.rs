@@ -9,7 +9,7 @@ use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::game::{Game, GameConfig, RunCtx};
+use fnv_game::game::{CoopVitals, Game, GameConfig, RunCtx};
 use fnv_game::GameData;
 use fnv_script::vm::XVal;
 use fnv_script::FunctionTable;
@@ -142,6 +142,45 @@ fn damage_and_limbs_follow_the_new_maximum() {
     assert_eq!(g.max_health(SCALED_REF), 360.0);
     let (after, _) = g.damage_limb(SCALED_REF, hit, g.max_health(SCALED_REF));
     assert!((100.0 - at_10 - 2.0 * (at_10 - after)).abs() < 1e-9, "level 10 lost {}, level 20 {}", 100.0 - at_10, at_10 - after);
+}
+
+/// `Game::health_of` works out the health and its maximum with one base: they are what
+/// GetActorValue and GetPermanentActorValue read one after the other, through every part a
+/// Health has, for a level of the actor's own and for a co-op guest's figures too.
+#[test]
+fn health_and_its_maximum_read_together_are_those_read_apart() {
+    use fnv_game::actor_values::HEALTH;
+    use fnv_game::functions::actor::{actor_value, inspect_actor_value_base};
+    let f = fixture();
+    let mut g = game(&f);
+    g.player.level = Some(20);
+    let check = |g: &mut Game, r: FormId, what: &str| {
+        let modifier = g.extra.get(&r).and_then(|e| e.av_permanent.get(&HEALTH)).copied().unwrap_or(0.0);
+        let apart = (actor_value(g, r, HEALTH).unwrap(), inspect_actor_value_base(g, r, HEALTH).unwrap() + modifier);
+        assert_eq!(g.health_of(r), apart, "{r:?}, {what}");
+        apart
+    };
+    let everybody = [SCALED_REF, FIXED_REF, DEAD_REF, FormId::PLAYER_REF];
+    for r in everybody {
+        check(&mut g, r, "unhurt");
+        q_on(&mut g, r, "DamageAV Health 8\nSetFunctionValue 0");
+        check(&mut g, r, "hurt");
+        q_on(&mut g, r, "ModAV Health 30\nSetFunctionValue 0");
+        check(&mut g, r, "with a permanent modifier");
+        g.extra.entry(r).or_default().av_temporary.insert(HEALTH, 5.0);
+        check(&mut g, r, "with a temporary modifier");
+    }
+    // 18 a level at level 15, less 8, and 35 of modifiers, 30 of them permanent.
+    assert_eq!(g.health_of(SCALED_REF), (297.0, 300.0));
+    g.extra.entry(SCALED_REF).or_default().level = Some(12);
+    assert_eq!((g.actor_level(SCALED_REF), g.max_health(SCALED_REF)), (12.0, 216.0));
+    assert_eq!(check(&mut g, SCALED_REF, "with a level of its own"), (243.0, 246.0));
+    for r in everybody {
+        g.coop_vitals.insert(r, CoopVitals { health: 40.0, full: 90.0, dt: 0.0, dr: 0.0, fighting: false });
+        assert_eq!(check(&mut g, r, "by the host's word").0, 40.0);
+        q_on(&mut g, r, "SetAV Health 70\nSetFunctionValue 0");
+        check(&mut g, r, "with a base of its own");
+    }
 }
 
 #[test]

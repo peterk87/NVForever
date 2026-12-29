@@ -113,8 +113,8 @@ impl Game<'_> {
 
     /// `actor`'s health now and its maximum.
     pub fn health_of(&mut self, actor: FormId) -> (f64, f64) {
-        let max = fa::actor_value_base(self, actor, crate::actor_values::HEALTH);
-        (fa::actor_value(self, actor, crate::actor_values::HEALTH).unwrap_or(max), max)
+        // An actor's Health can always be read ([`Game::max_health`]).
+        fa::current_and_permanent(self, actor, crate::actor_values::HEALTH).unwrap_or_default()
     }
 
     /// Whether `actor` is using a stimpak now (the combat AI holds its fire).
@@ -133,7 +133,7 @@ impl Game<'_> {
             return None;
         }
         let now = self.time;
-        let health = fa::actor_value(self, actor, crate::actor_values::HEALTH).ok()?;
+        let (health, max) = fa::current_and_permanent(self, actor, crate::actor_values::HEALTH).ok()?;
         let seen = self.npc_stimpaks.seen.entry(actor).or_insert((health, None));
         if health < seen.0 {
             seen.1 = Some(now);
@@ -149,7 +149,6 @@ impl Game<'_> {
         if !(hurt_lately || self.awareness.state(actor).in_combat()) {
             return None;
         }
-        let max = fa::actor_value_base(self, actor, crate::actor_values::HEALTH);
         if health >= max {
             return None;
         }

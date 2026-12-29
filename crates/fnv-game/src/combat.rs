@@ -51,7 +51,7 @@
 //!   <Class>`; none when others did more than `100 − iXPDeathRewardHealthThreshold` % of
 //!   the damage.
 
-use crate::data::MagicEffectDef;
+use crate::data::{ActorDef, MagicEffectDef};
 use crate::functions::{actor, base_of};
 use crate::game::{event, Game};
 use fnv_script::vm::Value;
@@ -474,7 +474,13 @@ impl Game<'_> {
         if let Some(stats) = self.duplicated_npc_stats(r) {
             return stats.level;
         }
-        let Some((id, d)) = self.stats_source(r) else { return 1.0 };
+        self.level_from(self.stats_source(r))
+    }
+
+    /// The level the definition supplying an actor's stats gives it ([`Game::actor_level`]
+    /// of whoever is not the player and has no level of its own).
+    fn level_from(&self, stats: Option<(FormId, &ActorDef)>) -> f64 {
+        let Some((id, d)) = stats else { return 1.0 };
         if self.acbs_flag(id, d, crate::actor_values::acbs::PC_LEVEL_MULT, |d| d.pc_level_mult) {
             // The fraction is cut off, then the calculated bounds apply [observed: capture
             // jobs o47a_lv30/lv14/lv50_8386, 2026-12-20: ED-E, Rex and Lily (× 0.75) read
@@ -500,8 +506,14 @@ impl Game<'_> {
         if let Some(v) = self.coop_vitals.get(&r).filter(|v| v.full > 0.0) {
             return f64::from(v.full);
         }
-        let level = self.actor_level(r);
-        let Some((id, d)) = self.stats_source(r) else { return 100.0 };
+        // One look for who supplies the stats: the level and the Health come from the same.
+        let stats = self.stats_source(r);
+        let level = match self.extra.get(&r).and_then(|e| e.level) {
+            _ if r == FormId::PLAYER_REF => self.player_level(),
+            Some(l) => l as f64,
+            None => self.duplicated_npc_stats(r).map_or_else(|| self.level_from(stats), |s| s.level),
+        };
+        let Some((id, d)) = stats else { return 100.0 };
         let permanent_end = || actor::inspect_permanent_actor_value(self, r, ENDURANCE);
         if r == FormId::PLAYER_REF {
             return setting(self, "fAVDHealthEnduranceOffset", 0.0)

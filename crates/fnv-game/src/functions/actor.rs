@@ -403,7 +403,19 @@ fn underlying_current(g: &mut Game, actor: FormId, code: u16) -> Result<f64, Str
     current_value(g, actor, code, false)
 }
 
+/// The current and the permanent value ([`actor_value`], [`permanent_value`]), the base
+/// worked out once for both.
+pub(crate) fn current_and_permanent(g: &mut Game, actor: FormId, code: u16) -> Result<(f64, f64), String> {
+    let permanent = permanent(g, actor, code)?;
+    Ok((current_value_of(g, actor, code, true, Some(permanent))?, permanent))
+}
+
 fn current_value(g: &mut Game, actor: FormId, code: u16, include_codemods: bool) -> Result<f64, String> {
+    current_value_of(g, actor, code, include_codemods, None)
+}
+
+/// `known`: the permanent value, where the caller has asked for it already.
+fn current_value_of(g: &mut Game, actor: FormId, code: u16, include_codemods: bool, known: Option<f64>) -> Result<f64, String> {
     if let Some(v) = acting_value(g, actor, code) {
         return Ok(v);
     }
@@ -416,7 +428,10 @@ fn current_value(g: &mut Game, actor: FormId, code: u16, include_codemods: bool)
     if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
         return Ok(g.player.xp);
     }
-    let permanent = permanent(g, actor, code)?;
+    let permanent = match known {
+        Some(p) => p,
+        None => permanent(g, actor, code)?,
+    };
     let temp = if include_codemods {
         temporary(g, actor, code)
     } else {
