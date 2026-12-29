@@ -890,8 +890,8 @@ pub const REPOSE_SETTLE: f64 = 0.25;
 /// [engineering choice].
 pub const MOVED_ROTATION: f32 = 0.02;
 
-/// A dynamic created reference that falls this far below where its collision was added
-/// has fallen through the world [engineering choice]: its collision is removed and it is
+/// A dynamic reference, created or placed, that falls this far below where its collision was
+/// added has fallen through the world [engineering choice]: its collision is removed and it is
 /// put back where it started (logged as a warning).
 pub const CREATED_FELL_THROUGH: f32 = 10_000.0;
 
@@ -2784,6 +2784,7 @@ impl PhysState {
     /// references whose pose changed.
     pub fn settle_placed(&mut self, sim: &mut World) -> Vec<u32> {
         let mut changed = Vec::new();
+        let mut lost = Vec::new();
         for (&id, p) in self.placed_dynamic.iter_mut() {
             if self.follow_only.contains(&id) {
                 continue;
@@ -2793,6 +2794,10 @@ impl PhysState {
                 continue;
             }
             let (pos, rot) = dropped::ref_pose_from_body(&b, &p.local, p.scale);
+            if pos[2] < p.added.0[2] - CREATED_FELL_THROUGH {
+                lost.push(id);
+                continue;
+            }
             if !p.moved {
                 let dist = (0..3).map(|i| (pos[i] - p.added.0[i]).powi(2)).sum::<f32>().sqrt();
                 if dist < MOVED_DISTANCE && max_diff(&rot, &p.added.1) < MOVED_ROTATION {
@@ -2815,6 +2820,18 @@ impl PhysState {
                 s.rot = ref_angles(&rot);
                 changed.push(id);
             }
+        }
+        // As a dropped item (`settle_created`): what fell out of the world fell for ever, and
+        // kept each step looking for what it might meet on its way.
+        for id in lost {
+            let Some(p) = self.placed_dynamic.remove(&id) else { continue };
+            self.world.remove_ref(id);
+            if let Ok(s) = sim.get(FormId(id)) {
+                s.pos = p.added.0;
+                s.rot = ref_angles(&p.added.1);
+                changed.push(id);
+            }
+            warn!("placed {id:08X} fell through the world: collision removed, put back where its cell loaded it");
         }
         changed
     }

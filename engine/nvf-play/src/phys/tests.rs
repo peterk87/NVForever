@@ -851,6 +851,35 @@ fn placed_clutter_moved_by_physics_is_written_back_and_reloads_there() {
     assert!(!p.placed_dynamic[&id].moved, "a fresh start from where it rests");
 }
 
+/// Clutter that falls out of the world (tumbleweeds blown over its edge) is put back, its
+/// collision gone, as a dropped item is.
+#[test]
+fn placed_clutter_that_falls_out_of_the_world_is_put_back() {
+    let d = play_data();
+    let (mut sim, id, placed) = sim_with_crate();
+    let mut p = state(true);
+    p.load(&LoadCtx { d: &d, sim: &sim, data: None }, PhysCell::Exterior(0, 0));
+    assert!(p.world.remove_terrain((0, 0)));
+    let mut steps = 0;
+    while p.placed_dynamic.contains_key(&id) {
+        p.world.step();
+        p.settle_placed(&mut sim.world);
+        p.update_between();
+        steps += 1;
+        assert!(steps < 20_000, "still falling");
+    }
+    assert!(steps > 60);
+    assert!(!p.has_collision(id));
+    assert_eq!(sim.world.peek(FormId(id)).unwrap().pos, placed);
+    assert!(sim.moved_pose(id).is_none(), "drawn where the data place it");
+    // Drawn there once more, then left alone.
+    assert!(p.between.redraw.contains(&id) && p.drawn_ref_pose(id).is_none());
+    p.world.step();
+    assert!(p.settle_placed(&mut sim.world).is_empty());
+    p.update_between();
+    assert!(p.between.redraw.is_empty());
+}
+
 /// Placed clutter falling under physics is drawn between its last two steps
 /// (`PhysState::drawn_ref_pose`, `fnv_phys::drawn`): at the share of a step the stepper
 /// holds, from the pose before the step to the one after it, while the simulation holds
