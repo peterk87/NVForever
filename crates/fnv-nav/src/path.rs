@@ -1258,6 +1258,12 @@ impl NavGraph {
                 }
             };
             for e in 0..3 {
+                // One done with already, as the one this triangle was entered from is, is
+                // never entered again: known before its edge is looked at.
+                let n = self.tris[t as usize].next[e];
+                if n == NONE || nodes.get(&n).is_some_and(|o| o.closed) {
+                    continue;
+                }
                 let Some(n) = self.passable_for_path(t, e, p, door_endpoints) else { continue };
                 // Too narrow for the actor: an edge between two outline vertices that is
                 // narrower than the actor's clearance radius. The backwards search applies
