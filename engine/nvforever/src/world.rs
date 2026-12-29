@@ -1900,12 +1900,13 @@ pub fn take_cell_work(
     mut models: ModelCtx,
     time: Res<Time<Real>>,
     streamer: Res<Streamer>,
-    loading: Option<Res<nvf_play::loading::Loading>>,
+    loading: Option<ResMut<nvf_play::loading::Loading>>,
     bytes: Option<ResMut<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
     pace: Res<crate::stream_pace::StreamPace>,
 ) {
-    let unseen = loading.is_some_and(|l| l.unseen_frames());
-    let free = !streamer.settled || unseen;
+    let landing = loading.as_deref().is_some_and(nvf_play::loading::Loading::landing);
+    let unseen = loading.as_deref().is_some_and(|l| l.unseen_frames());
+    let free = (!streamer.settled || unseen) && !landing;
     let started = std::time::Instant::now();
     let budget = if streamer.interior.is_some() && !streamer.settled {
         Some(INTERIOR_LOAD_SLICE / 4)
@@ -1927,6 +1928,22 @@ pub fn take_cell_work(
     if let Some(mut b) = bytes.filter(|b| b.max_bytes != limit) {
         b.max_bytes = limit;
     }
+    // A screen that sends without a limit lands before it goes.
+    if let Some(mut l) = loading {
+        let sends_free = limit.is_none() && l.active() && screen_lands();
+        if l.uploads_free != sends_free {
+            l.uploads_free = sends_free;
+        }
+    }
+}
+
+/// Whether a loading screen's last frames are as the first of play: what goes to the graphics
+/// card keeps to the limit of play in them (`nvf_play::loading::LANDING_FRAMES`), and the
+/// threads lent to the readers have gone home. `NVF_SCREEN_LANDS=0`: without a limit and with
+/// all hands to the last frame, whose uploads the first frames of play then wait for.
+fn screen_lands() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_SCREEN_LANDS").ok().as_deref().map(str::trim) != Some("0"))
 }
 
 /// Frames after an entity is given its mesh under the upload limit at which its `Mesh3d`
@@ -2335,7 +2352,7 @@ pub fn loading_gate(
         );
     // Unit tests share one global pool and run several independent screens.
     if !cfg!(test) {
-        nvf_assets::read_pool::under_cover(((loading.starting() || loading.travelling()) && !loading.settling()) || black);
+        nvf_assets::read_pool::under_cover(((loading.starting() || loading.travelling()) && !(screen_lands() && loading.settling())) || black);
     }
     loading_gate_with(
         streamer,

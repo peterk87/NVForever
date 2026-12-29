@@ -38,7 +38,10 @@ behind the screen).
    screen), the pipelines they are drawn with are ready (`pipeline_gate.rs`, reported
    through `Loading::pipelines_busy`, #1520), and that has been so
    for 0.25 s and 3 frames (`SETTLE_SECS`, `SETTLE_FRAMES`: time for textures and meshes
-   to reach the graphics card). With Volumetric clouds on, a screen that has settled stays up
+   to reach the graphics card). If the renderer lifted its upload limit, give it
+   two final frames under the limit of play before uncovering. The extra readers finish
+   their jobs as settling starts [design]. `NVF_SCREEN_LANDS=0` skips these frames and
+   keeps those readers to the end. With Volumetric clouds on, a screen that has settled stays up
    until every texel of their picture has been cast (`Loading::clouds_busy`, nvforever `medium.rs`
    `clouds_wait`: drawn from nine casts since the last history cut, three frames in a row), but never
    past 1 s from when all else was in (`CLOUDS_HOLD_SECS`, the settle time counted) [design]:
