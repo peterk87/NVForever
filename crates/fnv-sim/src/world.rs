@@ -2934,6 +2934,12 @@ impl<'a> World<'a> {
         self.default_open.iter().filter(|(_, open)| **open).map(|(id, _)| *id)
     }
 
+    /// Whether every door's default-open state is its placed record's
+    /// ([`World::default_open`]).
+    pub fn default_open_as_placed(&self) -> bool {
+        self.default_open.is_empty()
+    }
+
     /// Validated default-open query (`GetDefaultOpen`, `0x10D7`): checks that `id` is a live
     /// reference without materializing an untouched placement.
     pub fn check_default_open(&self, id: FormId) -> Result<bool, SimError> {

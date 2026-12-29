@@ -1053,6 +1053,14 @@ pub enum CodemodDirectiveKind {
     },
 }
 
+/// A locked door of the graph, and whether it opens to nobody but a key's carrier as the
+/// plugins place it (`Game::door_opens_to_nobody`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LockedDoor {
+    door: u32,
+    to_nobody: bool,
+}
+
 /// Session-owned AI directive arbitrated ahead of authored `PACK` resolution
 /// while preserving `Agent::package` / `Agent::goal` progress.
 #[derive(Debug, Clone, PartialEq)]
@@ -1147,9 +1155,9 @@ pub struct Ai {
     closing_in_sight: Vec<u32>,
     /// The graph's locked doors as last brought in ([`Ai::apply_door_locks`]): the ones an
     /// actor owns are open to its paths ([`Ai::path_params`]).
-    locked_doors: Vec<u32>,
+    locked_doors: Vec<LockedDoor>,
     /// Of [`Ai::locked_doors`], those that open in place ([`Ai::path_params_here`]).
-    locked_in_place: Vec<u32>,
+    locked_in_place: Vec<LockedDoor>,
     /// The graph's doors that open in place and are placed standing open (ONAM), as last
     /// brought in with the locks: a creature that opens no doors passes these
     /// ([`Ai::path_params`]).
@@ -1559,10 +1567,10 @@ impl Ai {
     }
 
     /// The graph's locked doors, for [`Ai::path_params`].
-    fn note_locked_doors(&mut self, nav: &NavGraph) {
-        self.locked_doors = nav.door_locks.keys().copied().collect();
-        self.locked_doors.sort_unstable();
-        self.locked_in_place = self.locked_doors.iter().copied().filter(|d| nav.in_place.contains_key(d)).collect();
+    fn note_locked_doors(&mut self, game: &Game, nav: &NavGraph) {
+        self.locked_doors = nav.door_locks.keys().map(|&door| LockedDoor { door, to_nobody: game.door_opens_to_nobody(FormId(door)) }).collect();
+        self.locked_doors.sort_unstable_by_key(|d| d.door);
+        self.locked_in_place = self.locked_doors.iter().copied().filter(|d| nav.in_place.contains_key(&d.door)).collect();
     }
 
     pub fn apply_door_locks(&mut self, game: &mut Game, nav: &mut NavGraph) -> Option<Vec<FormId>> {
@@ -1606,7 +1614,7 @@ impl Ai {
                         states.push((id, lock.filter(|_| there).map(|l| fnv_nav::graph::DoorLock { level: l.level, key: l.key.map(|k| k.0) })));
                     }
                     let changes = nav.sync_door_locks(states);
-                    self.note_locked_doors(nav);
+                    self.note_locked_doors(game, nav);
                     if changes.is_empty() {
                         return None;
                     }
@@ -1668,7 +1676,7 @@ impl Ai {
             .collect();
         self.withheld_locks = withheld;
         let changes = nav.sync_door_locks(states);
-        self.note_locked_doors(nav);
+        self.note_locked_doors(game, nav);
         if changes.is_empty() {
             return None;
         }
@@ -4136,7 +4144,7 @@ impl Ai {
 
     /// [`Ai::path_params`], with the doors of `locked` that are open to the actor all the
     /// same, for ways through load doors or without.
-    fn path_params_past(&self, game: &mut Game, actor: FormId, locked: &[u32], doors: bool) -> PathParams {
+    fn path_params_past(&self, game: &mut Game, actor: FormId, locked: &[LockedDoor], doors: bool) -> PathParams {
         let mut params = self.cfg.params.clone();
         params.doors = doors;
         // "Allow Swimming: Actors will not swim to reach destinations unless this flag is
@@ -4171,6 +4179,10 @@ impl Ai {
         if let Ok(s) = game.world.get(actor) {
             params.keys.extend(s.inventory.iter().flat_map(|inv| inv.iter()).map(|(item, _)| item.0));
         }
+        // Even an untouched door with no owner or script can be out of sight.
+        let all_locked = locked;
+        let as_placed = game.doors_as_placed();
+        let locked: Vec<u32> = locked.iter().filter(|d| !(as_placed && d.to_nobody && game.world.peek(FormId(d.door)).is_none())).map(|d| d.door).collect();
         // Locked doors whose own owner it is (its base, or a faction it is in at the rank
         // asked for; not by the cell's ownership) are open to it as if it carried the key
         // [hypothesis: Fallout 3's baby stage has Dad
@@ -4183,9 +4195,9 @@ impl Ai {
         // always counts ([`Ai::door_unseen`], [`Ai::start_at_place`]). To a creature that opens
         // no doors (above) a shut one stays shut, seen or not.
         let starting = self.starting == Some(actor);
-        let unseen: Vec<u32> = locked
+        let unseen: Vec<u32> = all_locked
             .iter()
-            .copied()
+            .map(|d| d.door)
             .filter(|&d| !params.owned_doors.contains(&d) && if starting { crate::process::in_place_at(game, FormId(d)).is_some() } else { self.door_unseen(game, FormId(d)) })
             .collect();
         params.owned_doors.extend(unseen);
@@ -4965,7 +4977,7 @@ impl Ai {
                 self.closing_doors.push(d);
             }
             // Not one it could not open unlocked either ("Can't Open Doors", #10153).
-            let locked = params.opens_doors && self.locked_doors.contains(&d);
+            let locked = params.opens_doors && self.locked_doors.binary_search_by_key(&d, |l| l.door).is_ok();
             let in_sight = locked && self.loaded.is_some() && crate::process::in_place_at(game, FormId(d)).is_some() && !self.door_unseen(game, FormId(d));
             if in_sight && !self.closing_in_sight.contains(&d) {
                 self.closing_in_sight.push(d);
@@ -6187,8 +6199,10 @@ mod tests {
         }
         with_refs(fnv_sim::FormStore::default(), refs, |game| {
             let mut ai = Ai::new(AiConfig::default());
-            ai.locked_doors = vec![0x810, 0x811, 0x812];
-            ai.locked_in_place = vec![0x811, 0x812];
+            let locked = |door| LockedDoor { door, to_nobody: game.door_opens_to_nobody(FormId(door)) };
+            ai.locked_doors = [0x810, 0x811, 0x812].map(locked).to_vec();
+            ai.locked_in_place = ai.locked_doors[1..].to_vec();
+            assert_eq!([0, 1, 2].map(|i| ai.locked_doors[i].to_nobody), [false, false, true]);
             ai.set_nav_body(ACTOR, Some(NavBody { radius: 60.0, max_slope_deg: Some(56.0) }));
             let (any, here) = (ai.path_params(game, ACTOR), ai.path_params_here(game, ACTOR));
             assert_eq!((any.doors, &any.owned_doors[..]), (true, &[0x810, 0x811][..]));
@@ -6198,6 +6212,12 @@ mod tests {
             let as_any = |p: &PathParams| PathParams { doors: true, owned_doors: any.owned_doors.clone(), fallback: None, ..p.clone() };
             assert_eq!(as_any(&here), as_any(&any));
             assert_eq!(as_any(fallback), as_any(any.fallback.as_deref().expect("a fallback")));
+            // The one that was nobody's is asked about again once something was done to it.
+            game.world.get(FormId(0x812)).unwrap();
+            assert_eq!(ai.path_params(game, ACTOR), any);
+            game.world.get(FormId(0x812)).unwrap().extra.owner = Some(BASE);
+            assert_eq!(ai.path_params(game, ACTOR).owned_doors, [0x810, 0x811, 0x812]);
+            assert_eq!(ai.path_params_here(game, ACTOR).owned_doors, [0x811, 0x812]);
         });
     }
 

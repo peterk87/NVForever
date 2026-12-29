@@ -655,6 +655,24 @@ impl Game<'_> {
         })
     }
 
+    /// Whether locked `door`, as the plugins place it, is open to nobody's paths but a
+    /// key's carrier: no owner of its own ([`Game::own_ownership`]), no script that names
+    /// anybody ([`Game::door_script_admits`]), no trigger that opens it
+    /// ([`Game::trigger_opens_door_for`]), and not placed open. It stays so while nothing
+    /// has touched the reference and [`Game::doors_as_placed`] holds [design].
+    pub fn door_opens_to_nobody(&self, door: FormId) -> bool {
+        let Some(p) = self.world.placed.get(door).filter(|_| self.forms_as_authored()) else { return false };
+        let named = |script| self.may_name().get(&script).is_some_and(|m| *m != MayName::These(Vec::new()));
+        p.owner.is_none() && !p.open_by_default && !self.door_openers().contains_key(&door) && !self.data.script_of_base(p.base).is_some_and(named)
+    }
+
+    /// Whether no form a door's answer rests on is other than the plugins say: no script
+    /// put on a base form or taken off one, no default-open state changed, no form of a
+    /// Code Mod's.
+    pub fn doors_as_placed(&self) -> bool {
+        self.other.scripts.is_empty() && self.world.default_open_as_placed() && self.forms_as_authored()
+    }
+
     /// Whether `furniture`'s own OnActivate block keeps `actor` (an NPC or creature the
     /// AI would seat on it) off it, read from the script without running it
     /// (docs/spec-notes/furniture.md §11, #8294): the object has a block that runs for
