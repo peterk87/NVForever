@@ -91,6 +91,7 @@
 use bevy::asset::AssetEventSystems;
 use bevy::camera::primitives::{Aabb, Frustum, Sphere};
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
@@ -1491,13 +1492,32 @@ fn emit(
     p.most_instances = p.most_instances.max(instances);
 }
 
+/// Alive particles from which on [`simulate`] moves the systems on several threads. Fewer
+/// are done before another thread has woken [design].
+const SHARED_FROM: usize = 256;
+
 /// Ageing and movement of every live particle.
+///
+/// A system's particles depend on that system alone, and no random number is drawn here, so
+/// the systems can be moved in any order, on several threads.
 fn simulate(time: Res<Time>, mut p: ResMut<Particles>) {
     let dt = time.delta_secs();
-    let mut alive = 0;
-    for live in p.systems.values_mut().flatten().flatten() {
-        let d = &live.def;
-        for q in &mut live.particles {
+    let mut systems: Vec<&mut Live> = p.systems.values_mut().flatten().flatten().filter(|l| !l.particles.is_empty()).collect();
+    let alive: usize = if systems.iter().map(|l| l.particles.len()).sum::<usize>() < SHARED_FROM {
+        systems.iter_mut().map(|l| l.step(dt)).sum()
+    } else {
+        // The biggest first: nobody waits at the end for one that was begun last.
+        systems.sort_unstable_by_key(|l| std::cmp::Reverse(l.particles.len()));
+        systems.into_par_iter().map(|l| l.step(dt)).sum()
+    };
+    p.most_alive = p.most_alive.max(alive);
+}
+
+impl Live {
+    /// [`simulate`] for this system: how many of its particles are alive afterwards.
+    fn step(&mut self, dt: f32) -> usize {
+        let d = &self.def;
+        for q in &mut self.particles {
             q.age += dt;
             let at = q.born_at + q.age;
             // Born under a drawn model's sequence: that sequence's keys and length.
@@ -1565,10 +1585,9 @@ fn simulate(time: Res<Time>, mut p: ResMut<Particles>) {
                 }
             }
         }
-        live.particles.retain(|q| q.age < q.life);
-        alive += live.particles.len();
+        self.particles.retain(|q| q.age < q.life);
+        self.particles.len()
     }
-    p.most_alive = p.most_alive.max(alive);
 }
 
 /// The world camera the particle draws face: the main view's (`fly::WorldCamera`), never
@@ -2908,6 +2927,55 @@ pub(crate) mod tests {
             assert!(born > 40 && (most as u64) < born, "born {born}, most alive {most}");
             assert!(!seen.live().particles.is_empty());
         }
+    }
+
+    /// Many systems with many particles between them are moved on several threads: every one
+    /// of them ends where it does when it is alone, and the count of the living is theirs all.
+    #[test]
+    fn a_crowd_of_systems_moves_as_each_does_alone() {
+        let strip = || Some(Strip { max_points: 5, step: 0.03 });
+        // System `k`: its own number of particles, its own speeds, some that die on the way.
+        let of = |k: usize| -> Vec<Particle> {
+            (0..20 + k * 7)
+                .map(|i| {
+                    let mut q = test_particle(AHEAD + Vec3::new(i as f32, k as f32, 0.0), Vec::new());
+                    q.vel = Vec3::new(3.0 + k as f32, -2.0, i as f32);
+                    q.spin = 0.7;
+                    q.life = 0.05 + i as f32 * 0.03;
+                    q
+                })
+                .collect()
+        };
+        let live = |k: usize| Live { def: test_def(strip()), particles: of(k), geometry: ParticleGeometry::default(), mesh: default(), entity: Entity::PLACEHOLDER, place: None, served: 0, owed: 0.0, camera_local: false, sort_at: None };
+        let run = |ks: &[usize]| {
+            let mut world = World::new();
+            world.insert_resource(Time::<()>::default());
+            let mut p = Particles::default();
+            for &k in ks {
+                p.systems.insert(Key::new(Source::Model(format!("{k}.nif")), None, 1.0), Some(vec![live(k)]));
+            }
+            world.insert_resource(p);
+            for _ in 0..12 {
+                world.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+                world.run_system_cached(simulate).unwrap();
+            }
+            let p = world.resource::<Particles>();
+            let of = |k: usize| -> Vec<_> {
+                let l = &p.systems[&Key::new(Source::Model(format!("{k}.nif")), None, 1.0)].as_ref().unwrap()[0];
+                l.particles.iter().map(|q| (q.pos.to_array().map(f32::to_bits), q.vel.to_array().map(f32::to_bits), q.age.to_bits(), q.angle.to_bits(), q.trail.iter().map(|t| t.to_array().map(f32::to_bits)).collect::<Vec<_>>())).collect()
+            };
+            (ks.iter().map(|&k| of(k)).collect::<Vec<_>>(), p.most_alive)
+        };
+        let all: Vec<usize> = (0..12).collect();
+        assert!(all.iter().map(|&k| of(k).len()).sum::<usize>() > 2 * SHARED_FROM);
+        assert!(of(11).len() < SHARED_FROM, "alone, a system is moved on this thread");
+        let (together, most) = run(&all);
+        let alone: Vec<_> = all.iter().map(|&k| run(&[k])).collect();
+        for (k, (one, _)) in alone.iter().enumerate() {
+            assert!(!one[0].is_empty() && one[0].len() < of(k).len(), "some die, some live");
+            assert_eq!(together[k], one[0], "system {k}");
+        }
+        assert_eq!(most, alone.iter().map(|(_, most)| most).sum::<usize>());
     }
 
     /// With the profile aid's counts present, the draw counts each live system once a
