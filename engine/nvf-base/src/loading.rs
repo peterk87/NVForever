@@ -40,6 +40,10 @@ pub struct StartHold {
 /// The loading screen's state.
 #[derive(Resource, Default)]
 pub struct Loading {
+    /// The renderer lifted the upload limit this frame. False without a renderer.
+    pub uploads_free: bool,
+    /// Covered frames under the limit of play, including the one that began them.
+    pub landing: u8,
     /// The player's tweak: no tip text or band (`nvf_play::tweaks`).
     pub hide_tips: bool,
     /// The player's Click to Exit Load Screens tweak: a finished screen stays up, saying
@@ -261,6 +265,11 @@ impl LoadPhases {
 }
 
 impl Loading {
+    /// Whether a settled screen is finishing under the upload limit of play.
+    pub fn landing(&self) -> bool {
+        self.landing > 0
+    }
+
     /// Whether a loading screen is up.
     pub fn active(&self) -> bool {
         self.trip.is_some() || self.cover || self.start.is_some()

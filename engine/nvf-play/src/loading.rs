@@ -77,6 +77,20 @@ pub const SHOW_FRAMES: u32 = 2;
 /// cell is in [engineering choice].
 pub const SETTLE_SECS: f64 = 0.25;
 pub const SETTLE_FRAMES: u32 = 3;
+
+/// [design] Keep two frames under the limit of play, including the one that
+/// takes the screen down. The renderer is one frame behind the game.
+pub const LANDING_FRAMES: u8 = 2;
+
+/// Whether a settled screen stays up this frame for its [`LANDING_FRAMES`]: they begin if what
+/// goes to the graphics card had no limit in this one (`free`). Always ends.
+fn lands(landing: &mut u8, free: bool) -> bool {
+    if *landing == 0 && !free {
+        return false;
+    }
+    *landing += 1;
+    *landing <= LANDING_FRAMES
+}
 // The textures' turn ([`Loading::textures_turn`]) is read by nvforever's streamer one frame
 // after it is given; its wait must arrive before the screen can settle.
 const _: () = assert!(SETTLE_FRAMES >= 2);
@@ -865,13 +879,15 @@ fn finish(
     let black = loading.trip.is_some_and(|t| t.black);
     let what = if black { "seamless: behind black" } else { "loading screen" };
     if sent {
-        let trip = loading.trip.as_mut().expect("trip");
+        let l = &mut *loading;
+        let trip = l.trip.as_mut().expect("trip");
         let waited = now - trip.started;
         if black && !wait.is_empty() && waited >= trip.told + f64::from(WATCH_SECS) {
             trip.told = waited;
             info!("{what}: still waiting for {} after {waited:.0} s", wait.join(", "));
         }
         if !settled(&mut trip.ready, wait.is_empty(), now) {
+            l.landing = 0;
             if !wait.is_empty() && waited >= TIMEOUT_SECS {
                 warn!("{what}: still waiting for {} after {waited:.0} s; going on without it", wait.join(", "));
             } else {
@@ -880,7 +896,10 @@ fn finish(
         } else if !starting && held_for_clouds(clouds, trip.ready, now) {
             // (Under the start's screen the start waits for them, once.)
             return;
+        } else if !starting && lands(&mut l.landing, l.uploads_free) {
+            return;
         }
+        loading.landing = 0;
         loading.trip = None;
         if starting {
             // A travel under the start's screen: the start goes on waiting under it.
@@ -893,9 +912,11 @@ fn finish(
             info!("loading screen down after {waited:.2} s");
         }
     } else if starting && loading.trip.is_none() {
-        let hold = loading.start.as_mut().expect("start");
+        let l = &mut *loading;
+        let hold = l.start.as_mut().expect("start");
         let waited = now - hold.started;
         if !settled(&mut hold.ready, wait.is_empty(), now) {
+            l.landing = 0;
             if !wait.is_empty() && waited >= TIMEOUT_SECS {
                 warn!("loading screen: the start still waits for {} after {waited:.0} s; going on without it", wait.join(", "));
                 loading.pipeline_cap_note |= wait.contains(&PIPELINES);
@@ -913,7 +934,10 @@ fn finish(
             // pre-tick under settle cover before dropping the loading screen. If
             // paused, uncover so the player can dismiss the menu and scripts can resume.
             return;
+        } else if lands(&mut l.landing, l.uploads_free) {
+            return;
         }
+        loading.landing = 0;
         loading.start = None;
         set_turn(&mut loading, false);
         let status = if scripts.as_deref().is_some_and(crate::script::ScriptState::startup_hooks_pending) {
@@ -970,6 +994,56 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A renderer that sent without a limit behind the screen gets two more frames behind it
+    /// with the limit of play, the one that takes it down counted; what is missing again in
+    /// them starts them over. One that kept to the limit gets none.
+    #[test]
+    fn a_settled_screen_lands_under_the_upload_limit_of_play() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        let mut loading = Loading::starting_for_test(true);
+        loading.start.as_mut().unwrap().ready = Some((0.0, SETTLE_FRAMES));
+        world.insert_resource(loading);
+        let mut real = Time::<Real>::default();
+        real.advance_by(std::time::Duration::from_secs_f64(SETTLE_SECS * 2.0));
+        world.insert_resource(real);
+        world.init_resource::<Time<Virtual>>();
+        world.init_resource::<NextState<PlayState>>();
+        let mut phys = PhysState::default();
+        let feet = [0.0; 3];
+        phys.cells.insert(phys.cell_at(feet), Default::default());
+        phys.player = Some(phys.world.add_character(0, fnv_phys::CharacterParams::default(), feet));
+        world.insert_resource(phys);
+        let mut scripts = crate::script::ScriptState::over_no_plugins();
+        scripts.settle_startup_for_test();
+        world.insert_resource(scripts);
+        world.insert_resource(crate::pause::Paused(false));
+        // The renderer follows at the head of the frame (nvforever `take_cell_work`).
+        let mut frame = |busy: bool| {
+            let mut loading = world.resource_mut::<Loading>();
+            loading.uploads_free = !loading.landing();
+            loading.render_busy = busy;
+            let limited = !loading.uploads_free;
+            world.run_system_once(finish).unwrap();
+            let mut loading = world.resource_mut::<Loading>();
+            if let Some(start) = loading.start.as_mut().filter(|_| busy) {
+                start.ready = Some((0.0, SETTLE_FRAMES));
+            }
+            (limited, loading.starting())
+        };
+        assert_eq!(frame(false), (false, true), "sent without a limit: not seen yet");
+        assert_eq!(frame(true), (true, true));
+        assert_eq!(frame(false), (false, true), "something was missing again: from the beginning");
+        assert_eq!(frame(false), (true, true));
+        assert_eq!(frame(false), (true, false), "the second frame under the limit is seen");
+
+        let mut landing = 0;
+        assert!(!lands(&mut landing, false), "always under the limit: no frame more");
+        let stays = (0..5).take_while(|_| lands(&mut landing, true)).count();
+        assert_eq!(stays, usize::from(LANDING_FRAMES), "and it ends if the renderer does not follow");
+    }
 
     #[test]
     fn phases_keep_each_waits_last_frame_and_the_longest_frame() {
