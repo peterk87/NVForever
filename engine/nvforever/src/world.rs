@@ -2834,13 +2834,12 @@ fn init_staged_streamer(mut commands: Commands, streamer: Res<Streamer>) {
 
 /// [design, #5771] A seamless crossing (`nvf_play::seamless::PlaceSwap`) on the render
 /// side, the frame nvf-play applies it: the streamers trade places
-/// ([`Streamer::swap_place`]), the travel count moves on (what drew the place left goes:
-/// the distant objects), the two roots trade [`WorldRoot`] and
+/// ([`Streamer::swap_place`]), the travel count moves on, the two roots trade [`WorldRoot`] and
 /// [`StagedRoot`] (each keeping its place's entities and slot) and [`PlaceSlots`] follows
 /// them, and the sky's interior lighting and grade follow the new current place as
-/// [`travel`] sets them. The distant land and the full-detail ring are hidden indoors and
-/// shown again outdoors (kept_exterior.rs), but removed indoors, as by [`travel`], while
-/// memory is short. Else nothing is despawned, and nothing loads.
+/// [`travel`] sets them. The distant land, the full-detail ring and the distant objects are
+/// hidden indoors and shown again outdoors (kept_exterior.rs), but removed indoors, as by
+/// [`travel`], while memory is short. Else nothing is despawned, and nothing loads.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_place_swap(
     mut commands: Commands,
@@ -5173,31 +5172,37 @@ pub(crate) mod tests {
         assert!(!w.resource::<LodState>().hidden());
     }
 
-    /// The crossing hides and shows the full-detail ring as it does the distant land, and
-    /// memory running short at the door drops it over the next frames.
+    /// The crossing hides and shows the full-detail ring and the distant objects as it does
+    /// the distant land, and memory running short at the door drops them over the next frames.
     #[test]
-    fn the_full_detail_ring_waits_indoors() {
+    fn the_full_detail_ring_and_the_distant_objects_wait_indoors() {
+        use crate::distant_objects::{tests::{drawn_at, waits}, DistantState};
         use crate::full_detail::FullDetailRing;
         let (mut app, street_root, ..) = out_with_land();
         let travels = app.world().resource::<Streamer>().travels;
         let w = app.world_mut();
         let (ring, holder, cells) = FullDetailRing::drawn_for_test(&mut w.commands(), street_root, (WORLD, travels), &[(4, 2)]);
+        let (objects, far_holder, far_cells) = drawn_at(&mut w.commands(), street_root, (WORLD, travels), &[(6, 2)]);
         w.flush();
         w.insert_resource(ring);
+        w.insert_resource(objects);
         for _ in 0..2 {
             cross(&mut app, into_the_shack());
             let w = app.world();
             assert!(w.resource::<FullDetailRing>().waits_for_test() && w.get_entity(cells[0]).is_ok());
-            assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Hidden));
+            assert!(waits(w.resource::<DistantState>()) && w.get_entity(far_cells[0]).is_ok());
+            assert_eq!([holder, far_holder].map(|h| w.get::<Visibility>(h)), [Some(&Visibility::Hidden); 2]);
             cross(&mut app, out_of_the_shack(SwapMode::Cut));
             let w = app.world();
             assert!(!w.resource::<FullDetailRing>().waits_for_test() && w.get_entity(cells[0]).is_ok());
-            assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Inherited));
+            assert!(!waits(w.resource::<DistantState>()) && w.get_entity(far_cells[0]).is_ok());
+            assert_eq!([holder, far_holder].map(|h| w.get::<Visibility>(h)), [Some(&Visibility::Inherited); 2]);
         }
         app.init_resource::<crate::memory_budget::MemoryBudget>();
         app.world_mut().resource_mut::<crate::memory_budget::MemoryBudget>().pressed = true;
         cross(&mut app, into_the_shack());
         assert!(!app.world().resource::<FullDetailRing>().waits_for_test(), "dropped at the door");
+        assert!(!waits(app.world().resource::<DistantState>()), "dropped at the door");
     }
 
     /// While memory is short, at the door or later indoors, the distant land is removed

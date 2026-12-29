@@ -125,6 +125,7 @@ use crate::emittance::EmittanceState;
 use crate::fade::{self, Fading};
 use crate::full_detail::{self, covered, fades_out, hand_off, steps, FullDetailRing, Grid};
 use crate::graphics::Graphics;
+use crate::kept_exterior::{Crossing, Kept};
 use crate::lod::{BlockContents, LodState};
 use crate::world::{self, SpawnMode, StreamStats, Streamer, WorldData, WorldRoot};
 use bevy::camera::visibility::VisibilityRange;
@@ -891,9 +892,64 @@ pub struct DistantState {
     pub stats: DistantStats,
     /// The last reach that was on (the exit summary is logged only then).
     used: Option<i32>,
+    /// What the cells hang under, hidden as one indoors ([`DistantState::hide`]).
+    kept: Kept,
+}
+
+/// Whether the distant objects are kept hidden indoors behind a seamless door.
+/// `NVF_KEEP_DISTANT_OBJECTS=0` drops them at the door and builds them again on the way out,
+/// as before, to compare.
+fn keep_objects() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_KEEP_DISTANT_OBJECTS").map_or(true, |v| v.trim() != "0"))
 }
 
 impl DistantState {
+    /// Indoors through a seamless door: the cells are hidden, not dropped, with their lists and
+    /// what is still being spawned, and wait for the way back out ([`stream`] leaves them
+    /// alone). A travel, another worldspace, the row switched off and memory running short
+    /// ([`remove_hidden`]) still drop them.
+    pub(crate) fn hide(&mut self, commands: &mut Commands, crossing: Crossing) {
+        if !keep_objects() || !crossing.follows(self.world, self.travels) {
+            return;
+        }
+        self.kept.hide(commands);
+        if self.kept.hidden() {
+            self.travels = crossing.travels;
+        }
+    }
+
+    /// Outdoors again through a seamless door, under `root`, in cell `at`: what
+    /// [`DistantState::hide`] hid is drawn again. The next frame checks the cover once.
+    /// Cells out of reach there, by another door, go without the
+    /// fade: they were never seen from here.
+    pub(crate) fn show(&mut self, commands: &mut Commands, root: Entity, crossing: Crossing, at: Grid) {
+        if !self.kept.hidden() || !crossing.follows(self.world, self.travels) {
+            return;
+        }
+        self.travels = crossing.travels;
+        self.settled.travels = crossing.travels;
+        // Staging again can replace the squares covering us without changing their
+        // counts. No outdoor centre can match until stream checks the hand-off.
+        self.settled.centre = None;
+        self.kept.show(commands, root);
+        let load = self.reach;
+        let far: Vec<Grid> = self.cells.keys().filter(|&&c| fades_out(steps(c, at), load, false)).copied().collect();
+        for c in far {
+            if let Some(s) = self.cells.remove(&c) {
+                self.retire_cell(commands, s);
+            }
+            self.rebuild.remove(&c);
+            self.quiet = false;
+        }
+        self.release_credit();
+    }
+
+    /// Whether anything is drawn, being spawned or listed.
+    fn holds_any(&self) -> bool {
+        !(self.cells.is_empty() && self.spawning.is_empty() && self.listing.is_empty() && self.listed.is_empty())
+    }
+
     fn idle(&self) -> bool {
         self.reach == 0 && self.cells.is_empty() && self.spawning.is_empty() && self.dying.is_empty() && self.listing.is_empty() && self.listed.is_empty()
     }
@@ -903,9 +959,10 @@ impl DistantState {
     /// at rest and nothing under way (`quiet`, the state in which [`stream`] returns at
     /// once). The benchmark's settings sweep waits for it before it measures (#5229). The
     /// frame a change of the row reaches [`stream`] is the first that can say otherwise, so a
-    /// reader waits a frame or two after a change before trusting it.
+    /// reader waits a frame or two after a change before trusting it. Kept hidden indoors
+    /// ([`Self::hide`]) nothing goes on either, once what was dropped is despawned.
     pub fn at_rest(&self) -> bool {
-        self.idle() || (self.reach > 0 && self.quiet)
+        self.idle() || (self.reach > 0 && self.quiet) || (self.kept.hidden() && self.dying.is_empty())
     }
 
     /// What keeps the distant objects from [`Self::at_rest`], in a few words; `None` at rest.
@@ -944,6 +1001,9 @@ impl DistantState {
         self.want_for = None;
         self.cells_rev += 1;
         self.quiet = false;
+        if at_once {
+            self.kept.remove(commands);
+        }
     }
 
     /// The triangle budget's parts, read from the cells alive now ([`Budget`]).
@@ -981,6 +1041,17 @@ impl DistantState {
             }
         }
     }
+}
+
+/// Drop the distant objects kept hidden indoors ([`DistantState::hide`]), if there are any,
+/// over the next frames.
+pub(crate) fn remove_hidden(world: &mut World) {
+    if !world.get_resource::<DistantState>().is_some_and(|st| st.kept.hidden() && st.holds_any()) {
+        return;
+    }
+    world.resource_scope(|world, mut st: Mut<DistantState>| st.clear(&mut world.commands(), false));
+    world.flush();
+    info!("distant objects: the cells kept hidden indoors are removed to free memory");
 }
 
 /// What a re-judge scan's lap is for: the blocks' revision, the stamp judged now, the
@@ -1172,6 +1243,15 @@ pub fn stream(
     (children, refs): (Query<&Children>, Query<&nvf_play::RefVisual>),
 ) {
     let st = &mut *state;
+    // Indoors behind a seamless door the cells wait as they are, hidden, unless their row is
+    // switched off.
+    if st.kept.hidden() && streamer.interior.is_some() && (st.world, st.travels) == (world.world, streamer.travels) {
+        if graphics.distant_objects.reach() == 0 && st.holds_any() {
+            st.clear(&mut commands, false);
+        }
+        world::despawn_dying(&mut commands, &mut st.dying, &children);
+        return;
+    }
     let reach = if lod.enabled { graphics.distant_objects.reach() } else { 0 };
     if reach == 0 && st.idle() {
         return;
@@ -1417,7 +1497,8 @@ pub fn stream(
         }
         let origin = cell_origin(c);
         let entity = commands.spawn((Name::new(format!("Distant cell {},{}", c.0, c.1)), DistantCell { grid: c }, nvf_play::DrawOnlyCell, Transform::from_translation(origin), Visibility::Hidden)).id();
-        commands.entity(root).add_child(entity);
+        let holder = st.kept.under(&mut commands, root, "Distant objects");
+        commands.entity(holder).add_child(entity);
         let mut sp = CellSpawn { entity, grid: c, replaces, list, plan, next: 0, later: Vec::new(), origin, stamp: now, segment, drawn: HashMap::new(), full_of: HashMap::new(), refused_min: None, dirty: false };
         spawn_refs(&mut commands, &ctx, st, &mut sp, &mut budget, deadline, &mut models, &mut emittance);
         if sp.done() {
@@ -2113,6 +2194,9 @@ pub fn fade_distant(
             s.applied = None;
             st.fade_dirty = true;
         }
+    }
+    if state.kept.hidden() {
+        return;
     }
     let eye = camera.single().map(|g| crate::world::bevy_to_game(g.translation())).ok();
     if !state.fade_dirty && !(state.watch && state.eye_at != eye) {
@@ -3334,6 +3418,88 @@ pub(crate) mod tests {
         st.cells.insert((12, 0), drawn_cell(0, None));
         st.clear(&mut commands, true);
         assert!(st.dying.is_empty() && st.cells.is_empty(), "a travel: everything at once");
+    }
+
+    /// Distant objects drawn in `world` at `travels` under `root`, with cells at rest at
+    /// `grids` and nothing under way; the entity they hang under, and theirs.
+    pub(crate) fn drawn_at(commands: &mut Commands, root: Entity, (world, travels): (u32, u64), grids: &[Grid]) -> (DistantState, Entity, Vec<Entity>) {
+        let mut st = DistantState { reach: REACH_NEAR, world, travels, settled: Settle { world, travels, ..default() }, quiet: true, ..default() };
+        let holder = st.kept.under(commands, root, "Distant objects");
+        let mut cells = Vec::new();
+        for &grid in grids {
+            let entity = commands.spawn((DistantCell { grid }, Transform::default(), Visibility::Inherited, ChildOf(holder))).id();
+            st.cells.insert(grid, CellState { entity, ..drawn_cell(0, None) });
+            cells.push(entity);
+        }
+        (st, holder, cells)
+    }
+
+    /// Whether the distant objects wait hidden indoors, with cells drawn.
+    pub(crate) fn waits(st: &DistantState) -> bool {
+        st.kept.hidden() && !st.cells.is_empty()
+    }
+
+    #[test]
+    fn the_first_outdoor_frame_checks_cover_even_at_the_same_centre() {
+        let mut w = World::new();
+        let root = w.spawn_empty().id();
+        let (mut st, ..) = drawn_at(&mut w.commands(), root, (7, 1), &[(5, 0)]);
+        st.settled.centre = Some((0, 0));
+        let same_counts = Settle { travels: 3, ..st.settled };
+        st.hide(&mut w.commands(), Crossing { world: 7, travels: 2 });
+        st.show(&mut w.commands(), root, Crossing { world: 7, travels: 3 }, (0, 0));
+        assert_ne!(st.settled, same_counts);
+    }
+
+    /// Behind a seamless door the distant objects wait hidden and give no ranges, and are
+    /// drawn again on the way out: at rest still by the same door, without the cells out of
+    /// reach by another. A travel in between or memory running short drops them.
+    #[test]
+    fn the_distant_objects_wait_hidden_behind_a_seamless_door() {
+        fn with(w: &mut World, f: impl FnOnce(&mut DistantState, &mut Commands)) {
+            w.resource_scope(|w, mut st: Mut<DistantState>| f(&mut st, &mut w.commands()));
+            w.flush();
+        }
+        let at = |travels: u64| Crossing { world: 7, travels };
+        let mut w = World::new();
+        w.insert_resource(test_streamer());
+        w.init_resource::<FullDetailRing>();
+        let root = w.spawn_empty().id();
+        let (st, holder, cells) = drawn_at(&mut w.commands(), root, (7, 1), &[(5, 0), (-5, 0)]);
+        w.flush();
+        w.insert_resource(st);
+        let mesh = w.spawn((MeshMaterial3d::<nvf_assets::NifMaterial>(Handle::default()), Transform::default(), ChildOf(cells[0]))).id();
+        let fade = w.register_system(fade_distant);
+        // In, on into the next room, and out by the same door.
+        with(&mut w, |st, c| st.hide(c, at(2)));
+        with(&mut w, |st, c| st.hide(c, at(3)));
+        w.resource_mut::<DistantState>().fade_dirty = true;
+        w.run_system(fade).unwrap();
+        assert!(waits(w.resource::<DistantState>()) && w.resource::<DistantState>().at_rest());
+        assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Hidden));
+        assert!(w.get::<VisibilityRange>(mesh).is_none(), "hidden: no ranges given");
+        with(&mut w, |st, c| st.show(c, root, at(4), (0, 0)));
+        w.run_system(fade).unwrap();
+        assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Inherited));
+        assert!(w.get::<VisibilityRange>(mesh).is_some(), "given on the way out");
+        let st = w.resource::<DistantState>();
+        assert_eq!((st.cells.len(), st.quiet, st.travels, st.settled.travels), (2, true, 4, 4), "as they were");
+        // Out by a door seven cells further east.
+        with(&mut w, |st, c| st.hide(c, at(5)));
+        with(&mut w, |st, c| st.show(c, root, at(6), (7, 0)));
+        let st = w.resource::<DistantState>();
+        assert!(st.cells.contains_key(&(5, 0)) && !st.cells.contains_key(&(-5, 0)) && !st.quiet);
+        assert_eq!((st.dying.as_slice(), w.get::<Visibility>(cells[1])), (&cells[1..], Some(&Visibility::Hidden)), "hidden and despawned over the next frames");
+        // Memory runs short indoors.
+        with(&mut w, |st, c| st.hide(c, at(7)));
+        remove_hidden(&mut w);
+        let st = w.resource::<DistantState>();
+        assert!(st.cells.is_empty() && st.dying.len() == 2 && !st.at_rest());
+        // A travel in between: not shown, and the frame's clear drops them.
+        with(&mut w, |st, c| st.show(c, root, at(9), (0, 0)));
+        assert!(w.resource::<DistantState>().kept.hidden());
+        with(&mut w, |st, c| st.clear(c, true));
+        assert!(w.get_entity(holder).is_err() && cells.iter().all(|&e| w.get_entity(e).is_err()));
     }
 
     /// At the cap a cell rebuilt in place may keep the models of its predecessor (whose

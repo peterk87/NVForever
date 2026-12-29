@@ -3878,7 +3878,10 @@ not the original's behaviour; the code is `engine/nvforever/src/distant_objects.
   or planned and waiting), a frame with the inputs of the one before only moves it on. A
   door's travel or a change of worldspace drops everything at once (behind the loading
   screen); going indoors or turning the distant LOD off hides everything at once and
-  despawns it over the next frames in the loaded cells' bounded slices.
+  despawns it over the next frames in the loaded cells' bounded slices; behind a
+  seamless door the cells wait hidden instead (docs/design/seamless-doors.md).
+  On return the distant cells check which squares cover them again, even when
+  the number of covering cells has stayed the same. [design]
 - **Fades** (`distant_range`, tested pixel by pixel): a distant cell in a square drawn by
   a loaded or ring cell draws the complement of that cell's fade step and is held at rest
   under it (the ring's `hand_off`), so a reference drawn there in full and here from its

@@ -7,6 +7,7 @@
 //! loading screen, another worldspace and the part switched off remove it as before, and so
 //! does memory running short ([`remove_hidden`]).
 
+use crate::distant_objects::DistantState;
 use crate::full_detail::FullDetailRing;
 use crate::place_layers::{PlaceRoot, Slot};
 use bevy::ecs::system::SystemParam;
@@ -99,6 +100,7 @@ impl Crossing {
 #[derive(SystemParam)]
 pub struct KeptParts<'w> {
     ring: Option<ResMut<'w, FullDetailRing>>,
+    objects: Option<ResMut<'w, DistantState>>,
 }
 
 impl KeptParts<'_> {
@@ -107,12 +109,18 @@ impl KeptParts<'_> {
         if let Some(ring) = self.ring.as_deref_mut() {
             ring.hide(commands, crossing);
         }
+        if let Some(objects) = self.objects.as_deref_mut() {
+            objects.hide(commands, crossing);
+        }
     }
 
     /// Outdoors, under `root`, in cell `at`: show each part again.
     pub(crate) fn show(&mut self, commands: &mut Commands, root: Entity, crossing: Crossing, at: (i32, i32)) {
         if let Some(ring) = self.ring.as_deref_mut() {
             ring.show(commands, root, crossing, at);
+        }
+        if let Some(objects) = self.objects.as_deref_mut() {
+            objects.show(commands, root, crossing, at);
         }
     }
 }
@@ -122,6 +130,7 @@ impl KeptParts<'_> {
 pub(crate) fn remove_hidden(world: &mut World) {
     crate::lod::remove_hidden(world);
     crate::full_detail::remove_hidden(world);
+    crate::distant_objects::remove_hidden(world);
 }
 
 #[cfg(test)]
