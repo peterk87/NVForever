@@ -140,8 +140,7 @@ fn alpha_mode(dest_blend: u32) -> AlphaMode {
 /// A particle's tint as display values: converted to linear, the alpha kept
 /// (`particles.rs`, `display_colour`).
 fn display_colour(c: [f32; 4]) -> [f32; 4] {
-    let l = Color::srgb(c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)).to_linear();
-    [l.red, l.green, l.blue, c[3]]
+    crate::particles::display_colour(c)
 }
 
 /// Births and motion of every play's particles, then the camera basis [`build`] draws

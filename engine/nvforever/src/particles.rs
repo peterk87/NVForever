@@ -1280,6 +1280,16 @@ struct EmitScratch {
     order: Vec<usize>,
 }
 
+fn order_emitters(order: &mut Vec<usize>, places: &[Affine3A], eye: Option<Vec3A>) {
+    order.clear();
+    order.extend(0..places.len());
+    if let Some(eye) = eye {
+        // By distance, those as far away in the order they came.
+        let far: Vec<f32> = places.iter().map(|p| p.translation.distance_squared(eye)).collect();
+        order.sort_unstable_by(|&a, &b| far[a].total_cmp(&far[b]).then(a.cmp(&b)));
+    }
+}
+
 /// Births: each add-on node in the world emits into the systems of its ADDN, each
 /// model emitter into its file's own.
 #[allow(clippy::too_many_arguments)]
@@ -1392,11 +1402,7 @@ fn emit(
         let sr = space_root.or_else(|| world_root.map(|(r, _)| r)).expect("source root");
         game_affine(*e, &transforms, &parents, sr)
     }));
-    order.clear();
-    order.extend(0..sources.len());
-    if let Some(eye) = eye {
-        order.sort_by(|&a, &b| places[a].translation.distance_squared(eye).total_cmp(&places[b].translation.distance_squared(eye)));
-    }
+    order_emitters(order, places, eye);
     for &i in order.iter() {
         let (_, key, age, placed, drive, driven, (size, scale_radius_with_holder, once), layer, space_root) = &sources[i];
         let (age, placed) = (*age, *placed);
@@ -1935,9 +1941,16 @@ fn keyed_alpha(d: &ParticleSystemDef, q: &Particle) -> f32 {
 /// placed smoke, nif.md §6 "Vertex colours"]: multiplied in as linear values, the impact
 /// dust's 0.27–0.43 greys drew as 0.57–0.69, a pale cloud on every wall hit (owner,
 /// playtest list 5 item 48; particles.md §2 "Simple colour").
-fn display_colour(c: [f32; 4]) -> [f32; 4] {
-    let l = |v: f32| Color::srgb(v.max(0.0), 0.0, 0.0).to_linear().red;
-    [l(c[0]), l(c[1]), l(c[2]), c[3]]
+pub(crate) fn display_colour(c: [f32; 4]) -> [f32; 4] {
+    let l = |v: f32| match v {
+        // Its own value: a colour the file leaves white asks for no power.
+        1.0 => 1.0,
+        _ => Color::srgb(v.max(0.0), 0.0, 0.0).to_linear().red,
+    };
+    // Most are grey: one power does for all three.
+    let red = l(c[0]);
+    let of = |v: f32| if v == c[0] { red } else { l(v) };
+    [red, of(c[1]), of(c[2]), c[3]]
 }
 
 fn report(mut exit: MessageReader<AppExit>, p: Res<Particles>) {
@@ -2028,6 +2041,18 @@ pub(crate) mod tests {
             alpha_keys: None,
             soft: 0.0,
         }
+    }
+
+    #[test]
+    fn emitter_order_tracks_the_eye_and_uses_source_order_for_ties() {
+        let places = [Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X)];
+        let mut order = Vec::new();
+        for (eye, expected) in [(Some(Vec3A::X), [1, 0]), (Some(Vec3A::X * 0.5), [0, 1]), (None, [0, 1])] {
+            order_emitters(&mut order, &places, eye);
+            assert_eq!(order, expected);
+        }
+        order_emitters(&mut order, &places[..1], None);
+        assert_eq!(order, [0]);
     }
 
     #[test]
@@ -2319,6 +2344,11 @@ pub(crate) mod tests {
     fn particle_colours_are_display_values() {
         let c = display_colour([0.5, 1.0, 0.0, 0.3]);
         assert!((c[0] - 0.214).abs() < 1e-3 && (c[1] - 1.0).abs() < 1e-6 && c[2] == 0.0 && c[3] == 0.3, "{c:?}");
+        for v in [-0.5, 0.0, 0.02, 0.3, 0.99, 1.0, 1.7] {
+            let l = Color::srgb(f32::max(v, 0.0), 0.0, 0.0).to_linear().red;
+            assert_eq!(display_colour([v, v, v, 1.0]), [l, l, l, 1.0], "{v}");
+            assert_eq!(display_colour([0.7, v, 1.0, 1.0])[1], l, "{v}");
+        }
     }
 
     #[test]
