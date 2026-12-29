@@ -1274,7 +1274,9 @@ Submerged 2,846, Start at Random Position 110. 2,423 keep the attenuation curve
   instead, at the actor, while the effect lasts [hypothesis]. The Effect Sound (none in
   the master) goes round at the actor while the effect lasts [hypothesis: by the name].
   The Bolt Sound (one MGEF, no spell projectile drawn) and Area Sound (none) are not
-  played.
+  played. Which of the running effects name a sound is looked up when the list of them
+  changes; most name none, and those are not looked at again until it does [design;
+  `NVF_EFFECT_SOUNDS_CHANGED=0`: all of them in every frame, for comparison].
 - **Water** (`nvf_play::world_sounds`): the water types of the water near the listener
   sound their `SNAM` at the nearest point of its surface: an exterior cell's water over
   its grid square, a placed water volume over its top [hypothesis: the water's own
