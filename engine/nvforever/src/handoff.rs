@@ -667,7 +667,10 @@ pub fn leave(
     match std::mem::take(h) {
         Leaving::No => {}
         Leaving::HandedOver(file) => *h = Leaving::HandedOver(file),
-        Leaving::Asked(r) if writes.busy() => *h = Leaving::Asked(r),
+        Leaving::Asked(r) if writes.busy() => {
+            writes.hurry();
+            *h = Leaving::Asked(r);
+        }
         // A co-op guest going to the main menu saves its own game first (`crate::coop`;
         // only a guest in a host's world holds).
         Leaving::Asked(None) if hold.as_deref().is_some_and(|h| h.holds()) => *h = Leaving::Asked(None),
