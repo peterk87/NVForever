@@ -3570,6 +3570,7 @@ impl Plugin for PhysPlugin {
                 Update,
                 (stage_events, travel, ref_changed, destruction_models, stream, stream_staged, sync_land_friction, step_staged, pose_doors, pose_groups).chain().in_set(PhysSystems).in_set(crate::PlaySet::Physics),
             )
+            .add_systems(Update, read_held_weapons.after(crate::PlaySet::Physics).run_if(bevy::time::common_conditions::on_timer(std::time::Duration::from_millis(500))))
             .add_systems(PostUpdate, trace::trace);
         // The physics rate, the slow clock's pace and the cost guard (`crate::phys_rate`).
         crate::phys_rate::setup(app);
@@ -3913,6 +3914,36 @@ mod npc_snap_tests {
 /// A worldspace's Editor ID for logs.
 fn world_name(d: &PlayData, world: u32) -> &str {
     d.index.worldspaces.get(&world).and_then(|w| w.edid.as_deref()).unwrap_or("?")
+}
+
+/// The collision of the weapons in the hands of the actors near, read on the task pool before
+/// one of them falls in the frame after its holder's death.
+fn read_held_weapons(d: Res<PlayWorld>, sim: Res<SimState>, data: Option<Res<GameData>>, phys: Res<PhysState>, mut asked: Local<HashSet<FormId>>, mut cache: Local<std::sync::Weak<ModelCache>>) {
+    let Some(data) = data else { return };
+    // A new world may have its own cache and reuse the same item IDs.
+    if !cache.ptr_eq(&Arc::downgrade(&phys.models)) {
+        *cache = Arc::downgrade(&phys.models);
+        asked.clear();
+    }
+    for id in phys.npcs.keys() {
+        let Some(items) = sim.world.peek(FormId(*id)).and_then(|s| s.inventory.as_ref()) else { continue };
+        for item in items.equipped_iter() {
+            if !asked.insert(item) {
+                continue;
+            }
+            if sim.world.resolve_item(item).is_none_or(|i| i.kind != fnv_sim::forms::ItemKind::Weapon) {
+                continue;
+            }
+            let Some(path) = dropped::created_model_path(&d, &sim.world, item, None, 0) else { continue };
+            let (models, data) = (phys.models.clone(), data.clone());
+            bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
+                .spawn(async move {
+                    // One that fails says so when the weapon falls.
+                    let _ = nvf_assets::guard::guarded(|| models.objects(&data, &path, &mut LoadTimes::default()));
+                })
+                .detach();
+        }
+    }
 }
 
 /// References whose collision should follow the simulation: those named by
