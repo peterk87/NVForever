@@ -274,12 +274,44 @@ impl ParticleShader {
     /// 1 flashed each puff white at its full size before it went (owner's playtest
     /// 2026-10-20)].
     pub fn tint(&self, f: f32) -> [f32; 4] {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| !std::env::var("NVF_PARTICLE_TINT_STACK").is_ok_and(|v| v.trim() == "0")) {
+            self.tint_on_stack(f)
+        } else {
+            self.tint_in_vectors(f)
+        }
+    }
+
+    fn tint_on_stack(&self, f: f32) -> [f32; 4] {
+        // At most three authored keys between the two white ends. Keep their
+        // order, including coincident times. This runs for every visible puff.
+        let mut all = [ColorKey::default(); 5];
+        let mut end = 1;
+        for key in self.color_keys {
+            if (0.0..=1.0).contains(&key.time) {
+                all[end] = key;
+                end += 1;
+            }
+        }
+        if end == 1 {
+            return [1.0; 4];
+        }
+        all[0] = ColorKey { color: [255; 3], alpha: all[1].alpha, time: 0.0 };
+        all[end] = ColorKey { color: [255; 3], alpha: all[end - 1].alpha, time: 1.0 };
+        Self::between(&all[..=end], f)
+    }
+
+    fn tint_in_vectors(&self, f: f32) -> [f32; 4] {
         let keys: Vec<ColorKey> = self.color_keys.iter().copied().filter(|k| (0.0..=1.0).contains(&k.time)).collect();
         let (Some(first), Some(last)) = (keys.first().copied(), keys.last().copied()) else { return [1.0; 4] };
         let raw = |time: f32, alpha: f32| ColorKey { color: [255; 3], alpha, time };
         let mut all = vec![raw(0.0, first.alpha)];
         all.extend(keys);
         all.push(raw(1.0, last.alpha));
+        Self::between(&all, f)
+    }
+
+    fn between(all: &[ColorKey], f: f32) -> [f32; 4] {
         let at = |k: &ColorKey| [k.color[0] as f32 / 255.0, k.color[1] as f32 / 255.0, k.color[2] as f32 / 255.0, k.alpha];
         for w in all.windows(2) {
             let (a, b) = (&w[0], &w[1]);
@@ -486,6 +518,17 @@ pub fn effect_shader(lo: &LoadOrder, schema: &Schema, fid: u32) -> Option<Effect
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_tints_keep_the_key_order_and_white_ends_bit_for_bit() {
+        for times in [[0.0, 0.4, 1.0], [0.8, 0.2, 0.2], [-1.0, 0.1, 2.0], [f32::NAN, -2.0, 3.0]] {
+            let color_keys = [0, 1, 2].map(|i| ColorKey { time: times[i], color: [i as u8 * 80; 3], alpha: i as f32 * 0.3 });
+            let shader = ParticleShader { color_keys, ..Default::default() };
+            for f in [-0.1, 0.0, 0.1, 0.2, 0.4, 0.8, 0.9, 1.0, 1.1, f32::NAN] {
+                assert_eq!(shader.tint_on_stack(f).map(f32::to_bits), shader.tint_in_vectors(f).map(f32::to_bits));
+            }
+        }
+    }
 
     /// A 96-byte DATA payload with membrane numbers of our own (a made-up glowing
     /// membrane; effect-shaders.md §2 for the fields).
