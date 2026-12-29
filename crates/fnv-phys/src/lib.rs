@@ -51,6 +51,7 @@ pub mod primitive;
 pub mod quarantine;
 pub mod ragdoll;
 pub mod script;
+mod sides;
 pub mod step_cores;
 pub mod swim;
 mod tapered_cylinder;
@@ -76,6 +77,7 @@ pub use movement_mod::{
 pub use ragdoll::{BodyMode, ContactTally, MotorTarget, RagdollContacts, RagdollReport, RagdollStart, RigTouch};
 pub use placed::{ref_collision, ref_collision_with, ModelCollision, RefCollision, RefCollisionOptions};
 pub use quarantine::{QuarantineReport, Remedy};
+pub use sides::SidesCounts;
 pub use swim::Stroke;
 pub use vehicles::{
     DriveKind, VehicleAiArrived, VehicleAiDrive, VehicleControls, VehicleImpact,

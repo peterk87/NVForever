@@ -99,7 +99,7 @@ impl PhysWorld {
             .enumerate()
             .filter_map(|(i, b)| {
                 let b = (*b)?;
-                let body = self.w.bodies.get(b).filter(|x| x.is_dynamic() || matches!(on, GripOn::Ragdoll(_)))?;
+                let body = self.w.bodies.get(b).filter(|x| x.is_dynamic() || self.sides.holds(b) || matches!(on, GripOn::Ragdoll(_)))?;
                 Some((i, b, (body.center_of_mass() - p).length_squared()))
             })
             .min_by(|x, y| x.2.total_cmp(&y.2))
@@ -135,8 +135,11 @@ impl PhysWorld {
     /// is nothing to hold.
     pub fn grab(&mut self, on: GripOn, at: [f32; 3], params: HoldParams) -> Option<f32> {
         self.grip = None;
-        if let GripOn::Ragdoll(id) = on {
-            self.rouse_ragdoll(id);
+        match on {
+            GripOn::Ragdoll(id) => {
+                self.rouse_ragdoll(id);
+            }
+            GripOn::Ref(id) => self.let_loose(id),
         }
         let (i, b) = self.grip_body(on, at)?;
         let body = self.w.bodies.get_mut(b)?;

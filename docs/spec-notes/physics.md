@@ -725,7 +725,8 @@ display case, and a resting dropped item not woken by `SetPos` (§4.3, `pc_drop_
   added asleep before the next step and puts them back to sleep (`update_queries`). They
   wake when a body moves against them (the player, an actor, another item falling), when
   they are struck (shots, explosions: `push_ref`, `push_dynamic`) or when a body they
-  touch is removed (an item picked up from under them; not one that is disabled, next)
+  touch is removed that held them up (an item picked up from under them, §5.6; not one that is
+  disabled, next)
   [observed: fnv-phys tests `clutter_added_asleep_*`]. Dropped items (§4.3) are added
   awake, as before.
 - **A support that is disabled leaves what rests on it in the air** (#9337). In the
@@ -1481,6 +1482,65 @@ sleeping"). Two causes, both in how rapier picks a contact's points.
   With both, what is still awake at the end is rolling (Doc Mitchell's two globes) or
   thrown far by the kick. A small item fell through a floor after the kick in 5 of the
   24 kicked runs (3 before, 2 with both), not this change's doing.
+
+### 5.6 Loose items keep their side of a surface (2026-12-25)
+
+Taking an item made others near it fall, some of them through the desk, the shelf or the
+floor they lay on, and dropped cards and knives went through floors now and then (the
+owner's reports). A collision mesh is a sheet without thickness and without an inside: a
+contact pushes a body to the side of it the body's middle is on. With the middle a hair
+under the sheet the contact pushes down. Four causes [observed: hand-built worlds,
+`crates/fnv-phys/tests/keep_sides.rs`]:
+
+1. **rapier wakes the whole neighbourhood of a removed body**: every body it had a contact
+   pair with, touching or not, and with each the whole island [documented: rapier3d 0.36.1
+   `narrow_phase/pair_management.rs`, `island_manager/sleep.rs`]. Placed clutter sleeps
+   exactly where the level data has it (§4.3.1), often sunk into its shelf, hanging a unit
+   over it or inside something; woken, it starts to fall.
+2. **Items placed into a mesh by more than half their height** are pushed out of it
+   downwards when they wake.
+3. **Items over nothing**: in a display case that is only drawn, beyond a room's walls, or
+   beside a shelf where the room's mesh has a gap. Woken, or pushed there, they fall for ever
+   (from 10,000 units down they are put back, §4.3).
+4. **A thin body crosses the sheet between two looks**: rapier keeps the answer "no contact"
+   for a pair until the bodies are nearer by the whole prediction distance (1.4 units), so a
+   falling card could pass a floor unseen (vendor/rapier3d/README.nvforever.md, "A pair
+   without contacts"), and a tilted card's corner can be on one side with its middle on the
+   other.
+
+What NVForever does about them (`crates/fnv-phys/src/sides.rs`) [design]. The original's
+rules for this are not known; what is seen of it is that items at rest stay at rest
+[hypothesis].
+
+- **Taking an item wakes only what it held up** (`lies_on`): a sleeping loose neighbour is
+  woken when it lay on the item, or stood on something and leaned on the item, and its
+  centre of mass is not over what else carries it (contact points whose push points up by
+  0.35 or more, 0.5 units of slack). Anything else stays asleep, and so does one that is
+  sunk into something fixed by more than 2 units or pressed down by it: it lies there
+  because it was put there. rapier is asked to leave those asleep
+  (`NarrowPhase::removal_leaves_asleep`, as for a disabled support, §4.3.1), and the
+  island they shared with the item is split before what falls is woken
+  (`IslandManager::split_sleeping_island_of`): rapier wakes an island whole. A reference
+  that is only **disabled** wakes nothing (§4.3.1), except what something taken in the
+  same moment held up together with it.
+- **The first time a placed item wakes** (`first_move`) it is lifted onto the surface its
+  upper half is sunk in, or that it lies under by no more than 2 units with nothing as near
+  below it, if that takes 6 units or less and there is room. One in a solid with no such way
+  up (the compartment of a desk whose collision is one block, a sink solid to its rim) or
+  over nothing (indoors, 20,000 units down) is **held**: a fixed body, until the player or
+  a mod takes hold of it, or a fixed thing it touches is removed (`ref_held_in_place`);
+  when that is only disabled, it sleeps on in the air (§4.3.1).
+- **After every step** (`keep_sides`) the way of the middle of each convex part of every
+  awake loose body is tested against the fixed surfaces it collides with. One that went
+  through is put back where it was before the step, over the surface, without the speed into
+  it and without its spin; from the third time within 30 steps it is moved out whole, and held
+  after the 24th or where there is no room. Ways under 0.1 units add up, and are tested every
+  16 steps. A placed item that falls faster than 300 units/s indoors with nothing under
+  it is put back where the level data has it, and held.
+
+It is for references' loose bodies. Ragdolls and gore have continuous collision against
+everything, vehicles and jointed clutter their own holds (§4.3.1), and what is carried goes where it
+is carried. **`NVF_PHYS_SIDES=0`** (read once) turns all three off.
 
 ## 6. Character controller and capture questions
 

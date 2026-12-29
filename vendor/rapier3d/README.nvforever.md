@@ -46,7 +46,8 @@ repair the lifecycle of this supported step:
   it back to sleep afterwards is too late: an island that lost a contact is split before it
   may sleep, and its bodies fall for a step meanwhile [observed: fnv-phys test
   `what_lies_on_a_disabled_loose_support_does_not_move_at_all`]. NVForever uses it for a
-  reference that is disabled (docs/spec-notes/physics.md §4.3.1).
+  reference that is disabled (docs/spec-notes/physics.md §4.3.1), and for what lies as
+  well without an item that is taken (§5.6).
 
 [design] A pair without contacts, which changes results
 (`src/geometry/narrow_phase/pair_update.rs`, `src/geometry/contact_pair.rs`): the published
@@ -59,6 +60,13 @@ and is pushed down. For a pair of a moving and a fixed body the distance it may 
 the coming step is counted too now (`may_meet`), so it is looked at before it can meet. Two
 moving bodies are left as published. `crates/fnv-phys/tests/keep_sides.rs`,
 `a_falling_card_meets_the_floor_before_it_is_through`.
+
+[design] `src/dynamics/island_manager/manager.rs`: `IslandManager::split_sleeping_island_of`
+splits the island of a sleeping body now, if it lost a body or a joint. The published step
+splits awake islands only, and waking a body wakes its whole island: what a removed body
+alone had held together woke together. Nothing changes for who does not call it; fnv-phys
+does for the neighbours of a taken item (`crates/fnv-phys/src/sides.rs`), beside the
+request above, `removal_leaves_asleep`.
 
 [implementation evidence] Compared with the exact official 0.36.0 package,
 0.36.1 changes only published VCS/package-version metadata, its internal lock's
