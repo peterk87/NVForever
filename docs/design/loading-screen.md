@@ -293,6 +293,10 @@ The first combat frame still applies burning damage and consumes requests.
 
 ## 3. The screen
 
+[design] Build the hidden HUD bars and their tick entities during settling.
+Their values and first visible frame still follow play. `NVF_LOAD_HUD_BARS=0`
+defers construction until the HUD is requested.
+
 - The record: `fnv_world::loadscreen::choose` over every LSCR of the load order. Screens
   that belong to the destination (its interior cell, or a grid square within 2 of the
   arrival square in its worldspace) and screens for anywhere are both allowed; when the
