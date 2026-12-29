@@ -42,6 +42,8 @@
 //!   area averaging, encodes the PNG and writes the file, so the frame does not wait for
 //!   the encoder or the disk. No picture within [`SHOT_WAIT_FRAMES`] frames: the save is
 //!   written without one. A load or quit waits for the saves in flight ([`SaveWrites`]).
+//!   An autosave's writer first lets the reads of the place arrived at finish, two seconds
+//!   at most ([`WriteHold`]).
 //!
 //! - **A co-op guest's own game**: a guest joining another player's world
 //!   keeps its own game as it was then ([`KeepSolo`] asks, [`keep_solo`] takes it into
@@ -454,6 +456,8 @@ pub struct SaveWrites {
     /// Channel delivering completed pre-UI thumbnail captures from the render world.
     shot_rx: Mutex<mpsc::Receiver<Shot>>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// The writers that may still hold off ([`WriteHold`]).
+    holds: Vec<Arc<WriteHold>>,
     in_flight: usize,
     tx: mpsc::Sender<Written>,
     rx: Mutex<mpsc::Receiver<Written>>,
@@ -486,6 +490,7 @@ impl SaveWrites {
             shot_req,
             shot_rx: Mutex::new(shot_rx),
             threads: Vec::new(),
+            holds: Vec::new(),
             in_flight: 0,
             tx,
             rx: Mutex::new(rx),
@@ -493,7 +498,14 @@ impl SaveWrites {
         (writes, bridge)
     }
 
-    /// Whether a save is not on disk yet (a load waits for it).
+    /// Somebody waits for the saves in flight: none holds off any longer ([`WriteHold`]).
+    pub fn hurry(&self) {
+        for hold in &self.holds {
+            hold.hurry();
+        }
+    }
+
+    /// Whether a save is not on disk yet (a load waits for it, and says so: [`Self::hurry`]).
     pub fn busy(&self) -> bool {
         !self.waiting.is_empty() || self.in_flight > 0
     }
@@ -1358,6 +1370,7 @@ impl Drop for Writing {
 /// after the graphics device was lost, nvforever's crash.rs, #10017). A save still waiting for
 /// its picture is not among them.
 pub fn wait_for_writers(limit: std::time::Duration) {
+    CRASH_EXIT.store(true, Ordering::SeqCst);
     wait_for(&WRITERS, limit);
 }
 
@@ -1372,6 +1385,49 @@ fn wait_for(count: &std::sync::atomic::AtomicUsize, limit: std::time::Duration) 
     true
 }
 
+/// The crash handler has no world and cannot call SaveWrites::hurry.
+/// Stop delaying writes on its next poll, within the device-loss grace period.
+static CRASH_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long an autosave's writer holds off at most while files are still being read
+/// (`NVF_AUTOSAVE_HOLD_MS`, 0 for not at all). [design: an arrival's reads are done within
+/// it; the game's state was copied before, so only a crash in that time loses the save]
+const HOLD_MS: u64 = 2000;
+/// How often it looks whether they are done.
+const HOLD_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// An autosave comes as the player arrives somewhere, while the place's surroundings are
+/// still being read. To leave the cores to the readers [design] its writer
+/// holds off until the reads are done, for [`HOLD_MS`] at most, or until somebody does wait:
+/// a load, the end of the game or the next save.
+#[derive(Default)]
+struct WriteHold {
+    hurried: Mutex<bool>,
+    bell: std::sync::Condvar,
+}
+
+impl WriteHold {
+    fn hurry(&self) {
+        *self.hurried.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.bell.notify_all();
+    }
+
+    /// Holds off while `busy` says so, for `most` at most and until [`Self::hurry`].
+    fn wait(&self, most: std::time::Duration, busy: impl Fn() -> bool) {
+        let since = std::time::Instant::now();
+        let mut hurried = self.hurried.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*hurried && since.elapsed() < most && busy() {
+            hurried = self.bell.wait_timeout(hurried, HOLD_LOOK.min(most.saturating_sub(since.elapsed()))).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+}
+
+/// How long a batch's writer may hold off: only autosaves do.
+fn hold_for(kinds: impl IntoIterator<Item = SaveKind>, aid: Option<&str>) -> std::time::Duration {
+    let ms = aid.and_then(|v| v.trim().parse().ok()).unwrap_or(HOLD_MS);
+    std::time::Duration::from_millis(if kinds.into_iter().all(|k| k == SaveKind::Auto) { ms } else { 0 })
+}
+
 fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
     if batch.is_empty() {
         return;
@@ -1383,11 +1439,16 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
     // race on the same path or `.bak` file, without blocking the main thread.
     let prior: Vec<_> = w.threads.drain(..).filter(|t| !t.is_finished()).collect();
     let writing = Writing::start(&WRITERS);
+    w.hurry();
+    let hold = Arc::new(WriteHold::default());
+    w.holds = vec![hold.clone()];
+    let most = hold_for(batch.iter().map(|u| u.kind), std::env::var("NVF_AUTOSAVE_HOLD_MS").ok().as_deref());
     w.threads.push(std::thread::spawn(move || {
         let _writing = writing;
         for prev in prior {
             let _ = prev.join();
         }
+        hold.wait(most, || !CRASH_EXIT.load(Ordering::SeqCst) && nvf_assets::read_pool::queued_now() > 0);
         let _inside = crate::waits::SAVE_FILE.enter();
         let png = shot.and_then(|s| thumbnail_rgb(s.w, s.h, &s.px, s.bgra)).and_then(|rgb| encode_png(&rgb, THUMB_W, THUMB_H)).unwrap_or_default();
         for u in batch {
@@ -1496,6 +1557,7 @@ pub fn write_out_now(world: &mut World) {
     w.asked = None;
     w.shot_req.store(0, Ordering::Release);
     start_writer(&mut w, batch, None);
+    w.hurry();
     let threads = std::mem::take(&mut w.threads);
     for t in threads {
         let _ = t.join();
@@ -2086,6 +2148,42 @@ mod tests {
 
     fn found_of(e: &EngineSnapshot) -> Vec<u32> {
         serde_json::from_value(e.extra["map_markers_found"].clone()).unwrap()
+    }
+
+    #[test]
+    fn only_autosaves_hold_off_and_the_wait_can_be_set() {
+        use std::time::Duration;
+        assert_eq!(hold_for([SaveKind::Auto], None), Duration::from_millis(HOLD_MS));
+        assert_eq!(hold_for([SaveKind::Auto], Some("300")), Duration::from_millis(300));
+        assert_eq!(hold_for([SaveKind::Auto], Some("0")), Duration::ZERO);
+        assert_eq!(hold_for([SaveKind::Auto, SaveKind::Quick], None), Duration::ZERO, "the player's own is written at once");
+        assert_eq!(hold_for([SaveKind::System], None), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_writer_holds_off_while_files_are_read_until_the_limit_or_somebody_waits() {
+        use std::time::{Duration, Instant};
+        let long = Duration::from_secs(60);
+        let begun = Instant::now();
+        WriteHold::default().wait(long, || false);
+        let looks = std::cell::Cell::new(0);
+        WriteHold::default().wait(long, || {
+            looks.set(looks.get() + 1);
+            looks.get() < 3
+        });
+        assert_eq!(looks.get(), 3, "it looks again until the reads are done");
+        WriteHold::default().wait(Duration::from_millis(1), || true);
+        let hold = Arc::new(WriteHold::default());
+        let waiting = {
+            let hold = hold.clone();
+            std::thread::spawn(move || hold.wait(long, || true))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiting.is_finished());
+        hold.hurry();
+        waiting.join().unwrap();
+        hold.wait(long, || true);
+        assert!(begun.elapsed() < long / 2);
     }
 
     /// A co-op guest's save keeps the map markers it found while visiting, with those its
