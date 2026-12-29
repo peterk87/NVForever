@@ -193,8 +193,12 @@ uGridsToLoad=5).
     than two steps beyond the loaded square (#3082): the outer ring's cells the player
     passes beside, a row a crossing, were freed on the main thread for 9-16 ms of the
     frame [observed 2026-11-19, `profile hitch` spans, #3082].
-  - *Spawning over frames.* A cell is started once its models are all prepared (or after
-    1.5 s, preparing what is missing on the main thread). Its references are spawned
+  - *Spawning over frames.* A cell is started once its models are all prepared. While the
+    read pool finishes work it is waited for: 10 s at most for a cell around the player's or
+    behind a door (`world::seen_wait_over`), 5 s for the player's own and for a door's place
+    in the black (`world::entered_wait_over`) [design]. What is missing after that, or once
+    the pool has finished nothing for 1.5 s, is prepared on the main thread. Its references
+    are spawned
     within 3 ms of main-thread time a frame, nearest cell first; the cell's entity is
     hidden until the last one is in, then joins `Streamer::loaded` and fades in (fade.rs)
     as a cell loaded in one frame did. Nothing that reads `loaded` (LOD, residents, cell
@@ -248,6 +252,10 @@ uGridsToLoad=5).
   Until a loading screen begins settling more threads work on the pool's
   tasks, all the logical threads but one, eight at most (`read_pool::under_cover`,
   `NVF_COVER_HANDS=<n>`, 0 for none) [design].
+- A crossing in full black borrows these threads while it waits for cells. Its cells and
+  the player's own wait for a working pool for up to 5 s, an interior behind its screen
+  for up to 30 s. A stall still ends the wait after 1.5 s. `NVF_WAIT_FOR_POOL=0` returns
+  to a fixed 1.5 s and no extra hands in a crossing [design].
 
 ## 3. Left to do
 
