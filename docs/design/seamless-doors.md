@@ -64,6 +64,8 @@ NVForever's own design and is tagged `[design, #5771]`; counts from the masters'
   new spot, and only what differs or what the loaded cells change is built.
   It takes its GPU memory while indoors. So it is removed at the door, or later indoors, when
   the caches are pressed (nvforever memory_budget.rs), and by any travel. [design]
+- The same goes for the full-detail ring (`FullDetailRing::hide`, `show`), which outdoors
+  drops the cells out of its reach around the door used. [design]
 - After a crossing the place left becomes the staged place, ready: the arrival door's
   partner is the door just used, so E on the door arrived at cuts straight back. [design,
   #5771]

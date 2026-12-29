@@ -7,7 +7,9 @@
 //! loading screen, another worldspace and the part switched off remove it as before, and so
 //! does memory running short ([`remove_hidden`]).
 
+use crate::full_detail::FullDetailRing;
 use crate::place_layers::{PlaceRoot, Slot};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 /// The entity one part of the exterior hangs under, and the world root that entity stands
@@ -74,10 +76,52 @@ impl Kept {
     }
 }
 
+/// A seamless crossing, for the parts that follow the count of travels
+/// (`world::Streamer::travels`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Crossing {
+    /// The worldspace drawn, before and after it.
+    pub world: u32,
+    /// The count of travels, this crossing counted.
+    pub travels: u64,
+}
+
+impl Crossing {
+    /// Whether nothing but this crossing happened since a part was drawn in `world` at
+    /// `travels`: no loading screen and no other worldspace.
+    pub(crate) fn follows(self, world: u32, travels: u64) -> bool {
+        world == self.world && travels.checked_add(1) == Some(self.travels)
+    }
+}
+
+/// The parts besides the distant land (lod.rs), for the crossing (world.rs
+/// `apply_place_swap`).
+#[derive(SystemParam)]
+pub struct KeptParts<'w> {
+    ring: Option<ResMut<'w, FullDetailRing>>,
+}
+
+impl KeptParts<'_> {
+    /// Indoors: hide each part.
+    pub(crate) fn hide(&mut self, commands: &mut Commands, crossing: Crossing) {
+        if let Some(ring) = self.ring.as_deref_mut() {
+            ring.hide(commands, crossing);
+        }
+    }
+
+    /// Outdoors, under `root`, in cell `at`: show each part again.
+    pub(crate) fn show(&mut self, commands: &mut Commands, root: Entity, crossing: Crossing, at: (i32, i32)) {
+        if let Some(ring) = self.ring.as_deref_mut() {
+            ring.show(commands, root, crossing, at);
+        }
+    }
+}
+
 /// Memory runs short (memory_budget.rs): remove what is kept hidden indoors. It is built
 /// again outdoors, as after a loading screen.
 pub(crate) fn remove_hidden(world: &mut World) {
     crate::lod::remove_hidden(world);
+    crate::full_detail::remove_hidden(world);
 }
 
 #[cfg(test)]

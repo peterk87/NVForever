@@ -3722,7 +3722,9 @@ behaviour; the code is `engine/nvforever/src/full_detail.rs`.
   record) is asked of the worker threads and tried again once the cell's other references
   are in. Kept one step beyond the ring, then faded out. A door's travel
   (`Streamer::travels`), a change of worldspace or going indoors drops the ring and its
-  readings at once, as the loaded cells go, and never waits for it.
+  readings at once, as the loaded cells go, and never waits for it; behind a seamless
+  door it waits hidden instead (docs/design/seamless-doors.md).
+  Pressure and switching the ring off discard its reads even between drawn cells. [design]
 - **What the 1.5 ms budget bounds, and what it does not**: within a frame's budget the
   read-ahead starts new readings and takes in finished ones only until the deadline, and
   references are spawned one at a time until it. Not bounded by it: the one reference or

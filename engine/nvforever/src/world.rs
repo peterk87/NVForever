@@ -1372,6 +1372,16 @@ impl ReadAhead {
         !self.listing.is_empty()
     }
 
+    /// Finished lists may still own prepared landscapes after the last cell left.
+    pub(crate) fn has_cell_reads(&self) -> bool {
+        self.busy() || !self.listed.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_list_for_test(&mut self) {
+        self.listed.insert((0, 0), CellAhead { models: Vec::new(), terrain: None, ready: true, warm: None });
+    }
+
     /// The landscape read ahead for cell `c`, taken (the cell's reading is done with).
     pub(crate) fn take_terrain(&mut self, c: (i32, i32)) -> Option<TerrainPrep> {
         self.waiting.remove(&c);
@@ -2825,12 +2835,12 @@ fn init_staged_streamer(mut commands: Commands, streamer: Res<Streamer>) {
 /// [design, #5771] A seamless crossing (`nvf_play::seamless::PlaceSwap`) on the render
 /// side, the frame nvf-play applies it: the streamers trade places
 /// ([`Streamer::swap_place`]), the travel count moves on (what drew the place left goes:
-/// the full-detail ring, the distant objects), the two roots trade [`WorldRoot`] and
+/// the distant objects), the two roots trade [`WorldRoot`] and
 /// [`StagedRoot`] (each keeping its place's entities and slot) and [`PlaceSlots`] follows
 /// them, and the sky's interior lighting and grade follow the new current place as
-/// [`travel`] sets them. The distant land is hidden indoors and shown again outdoors
-/// ([`crate::lod::LodState::hide`]), but removed indoors, as by [`travel`], while memory is
-/// short. Else nothing is despawned, and nothing loads.
+/// [`travel`] sets them. The distant land and the full-detail ring are hidden indoors and
+/// shown again outdoors (kept_exterior.rs), but removed indoors, as by [`travel`], while
+/// memory is short. Else nothing is despawned, and nothing loads.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_place_swap(
     mut commands: Commands,
@@ -2841,7 +2851,7 @@ pub fn apply_place_swap(
     mut lod: ResMut<crate::lod::LodState>,
     args: Res<crate::Args>,
     script: Option<Res<nvf_play::script::ScriptState>>,
-    budget: Option<Res<crate::memory_budget::MemoryBudget>>,
+    (budget, mut parts): (Option<Res<crate::memory_budget::MemoryBudget>>, crate::kept_exterior::KeptParts),
     mut slots: ResMut<PlaceSlots>,
     current: Query<(Entity, &PlaceRoot), With<WorldRoot>>,
     staged_root: Query<(Entity, &PlaceRoot), With<StagedRoot>>,
@@ -2867,6 +2877,12 @@ pub fn apply_place_swap(
         lod.show(&mut commands, entered);
     } else {
         lod.hide(&mut commands);
+    }
+    let crossing = crate::kept_exterior::Crossing { world: world.world, travels: streamer.travels };
+    if interior.is_none() {
+        parts.show(&mut commands, entered, crossing, cell_of(swap.feet[0], swap.feet[1]));
+    } else {
+        parts.hide(&mut commands, crossing);
         if budget.is_some_and(|b| b.pressed) {
             // The next check does not say it again (memory_budget.rs `watch_use`).
             commands.queue(crate::kept_exterior::remove_hidden);
@@ -5157,6 +5173,32 @@ pub(crate) mod tests {
         assert!(!w.resource::<LodState>().hidden());
     }
 
+    /// The crossing hides and shows the full-detail ring as it does the distant land, and
+    /// memory running short at the door drops it over the next frames.
+    #[test]
+    fn the_full_detail_ring_waits_indoors() {
+        use crate::full_detail::FullDetailRing;
+        let (mut app, street_root, ..) = out_with_land();
+        let travels = app.world().resource::<Streamer>().travels;
+        let w = app.world_mut();
+        let (ring, holder, cells) = FullDetailRing::drawn_for_test(&mut w.commands(), street_root, (WORLD, travels), &[(4, 2)]);
+        w.flush();
+        w.insert_resource(ring);
+        for _ in 0..2 {
+            cross(&mut app, into_the_shack());
+            let w = app.world();
+            assert!(w.resource::<FullDetailRing>().waits_for_test() && w.get_entity(cells[0]).is_ok());
+            assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Hidden));
+            cross(&mut app, out_of_the_shack(SwapMode::Cut));
+            let w = app.world();
+            assert!(!w.resource::<FullDetailRing>().waits_for_test() && w.get_entity(cells[0]).is_ok());
+            assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Inherited));
+        }
+        app.init_resource::<crate::memory_budget::MemoryBudget>();
+        app.world_mut().resource_mut::<crate::memory_budget::MemoryBudget>().pressed = true;
+        cross(&mut app, into_the_shack());
+        assert!(!app.world().resource::<FullDetailRing>().waits_for_test(), "dropped at the door");
+    }
 
     /// While memory is short, at the door or later indoors, the distant land is removed
     /// instead of kept, and the way out turns the distant LOD on as after a loading screen.
