@@ -473,6 +473,10 @@ person stays good karma). Smoke `fiends-area-alert`.
 
 ### 10.4 Combat styles (`fnv_game::combat_style`, schema `ai.json` CSTY)
 
+[design] The style check borrows the equipped list. When the weapon
+stays in hand, it skips the second Traits lookup for re-arming eligibility.
+`NVF_STYLE_HELD_FIRST=0` checks eligibility first and copies the list.
+
 CSTY is read (CSTD, CSAD, CSSD) [documented: layout xEdit wbDefinitionsFNV.pas CSTY;
 meanings GECK wiki Combat Style]; FalloutNV.esm has 84 [observed]. An actor's style is
 its ZNAM, from the template that supplies its traits, as the death item is
