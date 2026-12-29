@@ -989,8 +989,9 @@ fn parse_faction_and_rank(a: &Args) -> Result<(FormId, i8), String> {
 pub fn add_to_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let (f, rank) = parse_faction_and_rank(a)?;
-    g.extra.entry(r).or_default().factions.insert(f, rank);
-    forget_factions(g, r);
+    if g.extra.entry(r).or_default().factions.insert(f, rank) != Some(rank) {
+        forget_factions(g, r);
+    }
     none()
 }
 
@@ -1069,18 +1070,20 @@ pub fn set_faction_rank(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     let r = ctx.subject()?;
     let (f, rank) = parse_faction_and_rank(a)?;
     let is_ref = base_of(g, r).is_some();
-    if is_ref {
-        g.extra.entry(r).or_default().factions.insert(f, rank);
-    }
+    // Scripts write the rank that is there over and over, some every frame: what is kept of
+    // everybody's factions goes only when one of them changed.
+    let of_ref = is_ref && g.extra.entry(r).or_default().factions.insert(f, rank) != Some(rank);
     if g.data.sig(f) == Some(*b"FACT") {
         if let Some(src) = resolve_factions_source(g, r) {
-            g.forms.base_faction_ranks.entry(src).or_default().insert(f, rank.max(-1));
-            g.other.jip11.base_ranks.remove(&(src, f));
-            forget_all_factions(g);
+            let of_base = g.forms.base_faction_ranks.entry(src).or_default().insert(f, rank.max(-1)) != Some(rank.max(-1));
+            let of_session = g.other.jip11.base_ranks.remove(&(src, f)).is_some();
+            if of_ref || of_base || of_session {
+                forget_all_factions(g);
+            }
             return none();
         }
     }
-    if is_ref {
+    if of_ref {
         forget_factions(g, r);
     }
     none()
@@ -1088,8 +1091,9 @@ pub fn set_faction_rank(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
 
 pub fn remove_from_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    g.extra.entry(r).or_default().factions.insert(a.form(0)?, -1);
-    forget_factions(g, r);
+    if g.extra.entry(r).or_default().factions.insert(a.form(0)?, -1) != Some(-1) {
+        forget_factions(g, r);
+    }
     none()
 }
 
@@ -1597,8 +1601,12 @@ pub fn faction_relation(g: &Game, r: FormId, o: FormId) -> i64 {
 }
 
 /// Factions, faction reactions or the player's faction enemies changed: the kept faction
-/// relations go ([`FactionKeep`]).
+/// relations go ([`FactionKeep`]), and how a detection round's lists of factions stand
+/// (`crate::awareness::FactionLists`).
 pub fn forget_relations(g: &Game) {
+    if let Some(round) = &g.detection_round {
+        round.lists.forget_stands();
+    }
     for keep in keeps(g) {
         if let Ok(mut k) = keep.relations.write() {
             k.clear();
@@ -1722,17 +1730,29 @@ pub fn get_faction_relation(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, 
     Ok(Value::Num(faction_relation(g, r, a.form(0)?) as f64))
 }
 
+/// Writes how `f1` and `f2` stand towards each other for SetEnemy and SetAlly, over what
+/// SetEnemyTemp and SetAllyTemp said. Scripts write what is there over and over: the kept
+/// relations of everybody go only when something changed.
+fn set_reactions(g: &mut Game, f1: FormId, f2: FormId, r12: i64, r21: i64) {
+    let mut changed = false;
+    for pair in [(f1, f2), (f2, f1)] {
+        changed |= g.showoff.temp_reactions.remove(&pair).is_some();
+    }
+    for ((a, b), v) in [((f1, f2), r12), ((f2, f1), r21)] {
+        changed |= g.forms.faction_reactions.entry(a).or_default().insert(b, v) != Some(v);
+    }
+    if changed {
+        forget_relations(g);
+    }
+}
+
 /// `SetEnemy f1 f2 [flag12 flag21]`: each direction becomes enemy (flag 0, the default)
 /// or neutral (1) [documented: catalogue notes].
 pub fn set_enemy(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let (f1, f2) = (a.form(0)?, a.form(1)?);
-    g.showoff.temp_reactions.remove(&(f1, f2));
-    g.showoff.temp_reactions.remove(&(f2, f1));
     let v = |x: f64| if x != 0.0 { 0 } else { 1 };
     let (r12, r21) = (v(a.num_or(2, 0.0)), v(a.num_or(3, 0.0)));
-    g.forms.faction_reactions.entry(f1).or_default().insert(f2, r12);
-    g.forms.faction_reactions.entry(f2).or_default().insert(f1, r21);
-    forget_relations(g);
+    set_reactions(g, f1, f2, r12, r21);
     none()
 }
 
@@ -1740,22 +1760,20 @@ pub fn set_enemy(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// or friend (1) [documented: catalogue notes].
 pub fn set_ally(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let (f1, f2) = (a.form(0)?, a.form(1)?);
-    g.showoff.temp_reactions.remove(&(f1, f2));
-    g.showoff.temp_reactions.remove(&(f2, f1));
     let v = |x: f64| if x != 0.0 { 3 } else { 2 };
     let (r12, r21) = (v(a.num_or(2, 0.0)), v(a.num_or(3, 0.0)));
-    g.forms.faction_reactions.entry(f1).or_default().insert(f2, r12);
-    g.forms.faction_reactions.entry(f2).or_default().insert(f1, r21);
-    forget_relations(g);
+    set_reactions(g, f1, f2, r12, r21);
     none()
 }
 
 /// The actor leaves every faction it is in [documented: catalogue summary].
 pub fn remove_from_all_factions(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    for f in factions_of(g, r) {
-        g.extra.entry(r).or_default().factions.insert(f, -1);
+    let mine = factions_of(g, r);
+    if mine.is_empty() {
+        return none();
     }
+    g.extra.entry(r).or_default().factions.extend(mine.into_iter().map(|f| (f, -1)));
     forget_factions(g, r);
     none()
 }

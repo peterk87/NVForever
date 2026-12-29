@@ -38,7 +38,8 @@ use crate::package::flags;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const AGGRESSION: u16 = crate::actor_values::AGGRESSION;
 
@@ -1146,6 +1147,62 @@ pub(crate) struct KinFacts {
     factions: Vec<FormId>,
     /// One of its factions names reactions (not only utility factions).
     fights: bool,
+    /// Its factions' number in the round's [`FactionLists`]; none outside a round.
+    list: Option<usize>,
+}
+
+/// The different lists of factions among a detection round's actors, and how each stands
+/// towards each other one. The actors of a battle, or of a town, have a handful of lists
+/// between them, and each of its pairs asks several times how two of them stand: it is worked
+/// out once for two lists. The answers are atomic because the pairs ask on several threads
+/// (#1799); two threads that work out the same one at once find the same.
+#[derive(Debug, Default)]
+pub(crate) struct FactionLists {
+    numbers: HashMap<Vec<FormId>, usize>,
+    /// A table of `side` by `side` lists, the asking one's row: a relation (0 to 3), or
+    /// [`UNKNOWN`].
+    stands: Vec<AtomicU8>,
+    side: usize,
+}
+
+const UNKNOWN: u8 = u8::MAX;
+
+impl FactionLists {
+    /// The number of a list, a new one if it is not among them.
+    fn number(&mut self, factions: &[FormId]) -> usize {
+        if let Some(&n) = self.numbers.get(factions) {
+            return n;
+        }
+        let n = self.numbers.len();
+        self.numbers.insert(factions.to_vec(), n);
+        if n >= self.side {
+            // A new table: the lists come before the pairs ask, so little is lost with it.
+            self.side = (2 * self.side).max(16);
+            self.stands.clear();
+            self.stands.resize_with(self.side * self.side, || AtomicU8::new(UNKNOWN));
+        }
+        n
+    }
+
+    /// How list `mine` stands towards list `theirs`, by `work_out` the first time.
+    fn stand(&self, mine: usize, theirs: usize, work_out: impl FnOnce() -> i64) -> i64 {
+        let kept = &self.stands[mine * self.side + theirs];
+        match kept.load(Ordering::Relaxed) {
+            UNKNOWN => {
+                let v = work_out();
+                kept.store(v as u8, Ordering::Relaxed);
+                v
+            }
+            v => i64::from(v),
+        }
+    }
+
+    /// The reactions of factions changed: the answers go, the lists stay.
+    pub(crate) fn forget_stands(&self) {
+        for s in &self.stands {
+            s.store(UNKNOWN, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Game<'_> {
@@ -2677,11 +2734,6 @@ impl Game<'_> {
         }
     }
 
-    /// `faction_relation(a, b)` from the factions a detection round keeps with its
-    /// hostility (`detection::Round::kin`), without the kept relations' lock: a round's
-    /// relations are new, so on its threads each pair's first ask took the lock to write
-    /// and they waited on each other (#1799). Worked out as `faction_relation` does
-    /// otherwise.
     /// [`Game::relation_in_round`] of `a` towards the player as another player wearing
     /// `worn` stands (`crate::coop_standing`).
     fn relation_wearing(&self, a: FormId, worn: crate::coop_standing::Worn) -> i64 {
@@ -2691,11 +2743,21 @@ impl Game<'_> {
         crate::coop_standing::relation_wearing(self, &mine, player, worn)
     }
 
+    /// `faction_relation(a, b)` from the factions a detection round keeps with its
+    /// hostility (`detection::Round::kin`), without the kept relations' lock: a round's
+    /// relations are new, so on its threads each pair's first ask took the lock to write
+    /// and they waited on each other (#1799). Kept for the two's lists of factions
+    /// ([`FactionLists`]). Worked out as `faction_relation` does otherwise.
     fn relation_in_round(&self, a: FormId, b: FormId) -> i64 {
-        let kept = self.detection_round.as_ref().filter(|r| r.hostile.is_some()).map(|r| (r.kin.get(&a), r.kin.get(&b)));
-        match kept {
-            Some((Some(fa), Some(fb))) => crate::functions::actor::factions_between(self, &fa.factions, b, &fb.factions),
-            _ => faction_relation(self, a, b),
+        let round = self.detection_round.as_ref().filter(|r| r.hostile.is_some());
+        let Some((round, fa, fb)) = round.and_then(|r| Some((r, r.kin.get(&a)?, r.kin.get(&b)?))) else {
+            return faction_relation(self, a, b);
+        };
+        let work_out = || crate::functions::actor::factions_between(self, &fa.factions, b, &fb.factions);
+        match (fa.list, fb.list) {
+            // Towards the player its crimes count too, not its factions alone.
+            (Some(mine), Some(theirs)) if b != FormId::PLAYER_REF => round.lists.stand(mine, theirs, work_out),
+            _ => work_out(),
         }
     }
 
@@ -2704,8 +2766,9 @@ impl Game<'_> {
     fn keep_kin_facts(&mut self, r: FormId) {
         let wanted = self.detection_round.as_ref().is_some_and(|round| round.hostile.is_some() && !round.kin.contains_key(&r));
         if wanted {
-            let f = self.kin_facts(r);
+            let mut f = self.kin_facts(r);
             if let Some(round) = self.detection_round.as_mut() {
+                f.list = Some(round.lists.number(&f.factions));
                 round.kin.insert(r, f);
             }
         }
@@ -2773,7 +2836,7 @@ impl Game<'_> {
     fn kin_facts(&self, r: FormId) -> KinFacts {
         let factions = factions_of(self, r);
         let fights = factions.iter().any(|f| self.faction_names_reactions(f));
-        KinFacts { base: crate::functions::base_of(self, r), factions, fights }
+        KinFacts { base: crate::functions::base_of(self, r), factions, fights, list: None }
     }
 
     fn faction_names_reactions(&self, f: &FormId) -> bool {

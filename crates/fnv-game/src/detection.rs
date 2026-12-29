@@ -332,6 +332,9 @@ pub struct Round {
     /// the Aggression a fifth [observed 2026-11-07, #1799]. Nothing the pairs do changes
     /// them; they go with the hostility at [`Game::end_detection_hostility`].
     pub(crate) kin: HashMap<FormId, crate::awareness::KinFacts>,
+    /// The lists of factions among them and how these stand towards each other, for the
+    /// whole round, as `kept`.
+    pub(crate) lists: crate::awareness::FactionLists,
     pub(crate) aggression: HashMap<FormId, i64>,
 }
 

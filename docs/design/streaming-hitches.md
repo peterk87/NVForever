@@ -757,6 +757,10 @@ Then (branch claude/ai-rays-cache):
   the faction relations are now kept for the frame, in the same keep as the detection
   round's (`functions::actor::FactionKeep`), forgotten by the same script functions and
   crimes.
+- **Lists of factions** (`awareness::FactionLists`): in a detection round, how one actor's
+  factions stand towards another's is worked out once for the two lists, not for each pair
+  of actors: a battle's or a town's actors have a handful of lists between them. Towards
+  the player it is worked out each time, whose crimes count too.
 - **Sight check** (`NVF_PLAY_TEST_SIGHT_CHECK=1`): every line is also worked out the old
   way and the answers compared; the `detection summary, lines of sight:` line at the exit
   gives the counts.

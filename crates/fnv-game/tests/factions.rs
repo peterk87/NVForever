@@ -712,6 +712,59 @@ fn an_ally_that_sees_a_fight_helps() {
     assert!(!g.would_attack(helper, FormId(SPAWN_HIGH_REF)));
 }
 
+/// A detection round works out once how two lists of factions stand towards each other
+/// (`awareness::FactionLists`). Scripts at random change who is in which faction between
+/// rounds, and in the middle of one how factions stand and whom the player is an enemy of:
+/// before and after, a round's answers are those worked out without one.
+#[test]
+fn a_rounds_faction_lists_answer_as_the_factions_do() {
+    use fnv_game::functions::actor::faction_relation;
+    const ACTORS: [u32; 12] = [LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF, HOUND_REF, PLAYER];
+    const SET_AV: u16 = 0x100F;
+    const SET_ALLY: u16 = 0x1079;
+    const SET_PC_ENEMY: u16 = 0x10C6;
+    let f = fixture();
+    let everybody = ACTORS.map(FormId);
+    let pairs: Vec<(FormId, FormId)> = everybody.iter().flat_map(|&a| everybody.map(|b| (a, b))).collect();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) % n
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for game_nr in 0..12 {
+        let mut g = game(&f);
+        for r in ACTORS {
+            call(&mut g, SET_AV, r, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(below(4) as f64))]);
+        }
+        for step in 0..20 {
+            let faction = |i: u64| form([RAIDERS, PLAYER_FACTION, RATS, IDLERS, GANG_A, GANG_B, HOUNDS][i as usize]);
+            let number = |v: u64| ArgValue::Value(Value::Num(v as f64));
+            let (who, joined) = (ACTORS[below(12) as usize], faction(below(7)));
+            call(&mut g, ADD_TO_FACTION, who, &[joined, number(0)]);
+            let in_round = |g: &Game| -> Vec<(bool, bool)> { pairs.iter().map(|&(a, b)| (g.round_hostility(a, b).unwrap(), g.bark_mates(a, b))).collect() };
+            let without = |g: &mut Game| -> Vec<(bool, bool)> { pairs.iter().map(|&(a, b)| (g.would_attack(a, b), g.bark_mates(a, b))).collect() };
+            let before = without(&mut g);
+            g.begin_detection_round();
+            g.prepare_round_hostility(&everybody);
+            assert_eq!(in_round(&g), before, "game {game_nr}, step {step}, before the script");
+            let (one, other) = (faction(below(7)), faction(below(7)));
+            match below(3) {
+                0 => call(&mut g, SET_ENEMY, PLAYER, &[one, other, number(below(2)), number(below(2))]),
+                1 => call(&mut g, SET_ALLY, PLAYER, &[one, other, number(below(2)), number(below(2))]),
+                _ => call(&mut g, SET_PC_ENEMY, PLAYER, &[one, number(below(2))]),
+            };
+            let after = in_round(&g);
+            g.end_detection_round();
+            assert_eq!(after, without(&mut g), "game {game_nr}, step {step}, after the script");
+            seen.extend(pairs.iter().map(|&(a, b)| faction_relation(&g, a, b)));
+        }
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "neutral, enemy, ally and friend all came up");
+}
+
 /// The NPCs of the fixture, no creature among them.
 const PEOPLE: [u32; 10] = [LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF];
 
