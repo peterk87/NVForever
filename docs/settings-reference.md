@@ -2616,6 +2616,17 @@ graphics preset leaves the switch off. Enhanced turns it on.
   test aid `NVF_OCCLUSION_CULLING` (`1` on, `0` off) overrides the saved row for a run.
 - Registered in `engine/nvforever/src/gpu_occlusion.rs`
 
+### `far-plants`: Lighter distant plants
+
+- On the page: On: trees and shrubs far from you are drawn with less detail. Helps the GPU
+  outdoors. Not in the original. Takes effect at the next start.
+- In full: [design, #9713] SpeedTree plants of the loaded cells are drawn lighter with
+  distance, all from the player's own files: from 3,072 game units with fewer and larger leaf
+  cards. Nearer plants do not change, and the sun's shadows keep every leaf card. Off by default
+  and in every preset. Read once at the start, so a change applies at the next start. The test
+  aid `NVF_FAR_PLANTS` (`1` on, `0` off) overrides the saved row for a run.
+- Registered in `engine/nvforever/src/far_plants.rs`
+
 ### `smooth-terrain`: Smooth terrain
 
 - On the page: Smooths height steps while keeping bumps and ridges: 2 x 2 or 4 x 4 per

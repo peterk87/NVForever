@@ -106,6 +106,10 @@ impl MaterialExtension for LeafCards {
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
         descriptor.vertex.shader_defs.push("TREE_LEAVES".into());
+        // Fewer, larger cards with distance (Lighter distant plants).
+        if crate::far_plants::parts().leaves {
+            descriptor.vertex.shader_defs.push("TREE_THIN".into());
+        }
         // Trees fade in and out with their cells (fade.rs).
         nvf_assets::fade_prepass(descriptor, key.mesh_key);
         nvf_assets::enable_foliage_canopy(descriptor);

@@ -104,6 +104,7 @@ fn production_grass_and_tree_positions_are_invariant_in_both_passes() {
         ("nvforever/grass.wesl", &["GRASS_INSTANCED", "GRASS_TUFT_NORMALS"][..]),
         ("nvforever/tree.wesl", &[][..]),
         ("nvforever/tree.wesl", &["TREE_LEAVES"][..]),
+        ("nvforever/tree.wesl", &["TREE_LEAVES", "TREE_THIN", "VERTEX_UVS_A", "VERTEX_UVS_B"][..]),
         ("nvforever/tree.wesl", &["TREE_BILLBOARD"][..]),
     ] {
         for extra in [
