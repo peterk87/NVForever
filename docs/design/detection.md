@@ -146,6 +146,17 @@ index order before asking about hostility. Both directions stay together
 where both are measured, then the player checks distant actors as before.
 NVF_DETECTION_ROWS=0 selects the serial all-pairs search.
 
+[design] Over budget, select the lines to cast and sort just those, with
+the original pair index breaking ties. `NVF_DETECTION_PHASE_BUDGET=0`
+restores sorting the whole queue.
+
+[design] Estimate the cost of a line from recent local casts. Groups of
+32–128 lines estimated at up to 250 microseconds can stay on the calling
+thread. Of these, groups of at least 64 lines estimated at 96 microseconds
+or more split into three ranges, joined in order. `NVF_SIGHT_THIRDS=0`
+keeps them local. `NVF_SIGHT_ON_MAIN=0` sends every group of 32 or more
+to the pool in batches of 16, as before.
+
 ## 4. `fnvtool actor detect`
 
 ```

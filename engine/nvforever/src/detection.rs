@@ -695,6 +695,35 @@ fn sight_check() -> bool {
 /// [`RAY_CHUNK`] [engineering choice: fewer are cheaper on this thread].
 const PARALLEL_RAYS: usize = 32;
 const RAY_CHUNK: usize = 16;
+/// [design] Cast up to `MAIN_RAYS` locally if recent costs put the group within this time.
+const SMALL_GROUP: std::time::Duration = std::time::Duration::from_micros(250);
+const MAIN_RAYS: usize = 128;
+
+/// Whether groups past [`PARALLEL_RAYS`] may be cast on this thread (`NVF_SIGHT_ON_MAIN=0`: no).
+fn sight_on_main() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_SIGHT_ON_MAIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether `rays` qualify for local casting before the three-way split, one taking `line_ns`
+/// nanoseconds here lately (0: not known yet).
+fn cast_here(rays: usize, line_ns: f32) -> bool {
+    rays < PARALLEL_RAYS || (rays <= MAIN_RAYS && line_ns > 0.0 && rays as f32 * line_ns <= SMALL_GROUP.as_nanos() as f32)
+}
+
+// For a substantial group that would stay here, give two helpers a
+// chance to join. Three pieces keep each near a third of the estimate
+// (about 32–83 microseconds). Leave the large groups' finer split alone.
+fn sight_chunk(rays: usize, line_ns: f32, share_medium: bool) -> Option<usize> {
+    if !cast_here(rays, line_ns) {
+        Some(RAY_CHUNK)
+    } else if share_medium && rays >= 64 && rays as f32 * line_ns >= 96_000.0 {
+        Some(rays.div_ceil(3))
+    } else {
+        None
+    }
+}
+
 /// Pairs whose hostility is worked out on the compute pool before a measurement's pairs
 /// (`Game::round_hostility`): from this many, in chunks of [`HOSTILITY_CHUNK`]
 /// [engineering choice: the first hostility check of ~11,000 pairs was 10-14 ms of a
@@ -726,6 +755,10 @@ fn hostilities(g: &fnv_game::game::Game, asks: &[(FormId, FormId)]) -> Vec<((For
 /// compute pool at once (the queries are read-only). A 50-a-side battle asked some
 /// 20,000 lines of sight a measurement [observed: CPU profile, 2026-10-23].
 fn clear_sights(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mut SightCounts) -> Vec<bool> {
+    clear_sights_with(phys, rays, counts, sight_on_main())
+}
+
+fn clear_sights_with(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mut SightCounts, local: bool) -> Vec<bool> {
     let filters = SightFilters::of(phys);
     let q = phys.world.queries();
     let check = sight_check();
@@ -743,7 +776,28 @@ fn clear_sights(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mu
             .collect();
         (out, cast, old_cast, differ)
     };
-    let parts = if rays.len() < PARALLEL_RAYS { vec![one(rays)] } else { rays.par_chunk_map(ComputeTaskPool::get(), RAY_CHUNK, |_, chunk| one(chunk)) };
+    if rays.is_empty() {
+        return Vec::new();
+    }
+    static MEDIUM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let line_ns = if local { counts.line_ns } else { 0.0 };
+    let chunk = sight_chunk(rays.len(), line_ns, *MEDIUM.get_or_init(|| std::env::var("NVF_SIGHT_THIRDS").map_or(true, |v| v.trim() != "0")));
+    let began = std::time::Instant::now();
+    let parts = match chunk {
+        Some(len) => rays.par_chunk_map(ComputeTaskPool::get(), len, |_, chunk| one(chunk)),
+        None => vec![one(rays)],
+    };
+    let took = began.elapsed();
+    if chunk.is_none() {
+        // Lately: an eighth of each new group's cost a line, so that one interrupted by
+        // another program does not send the next ones to the pool.
+        let line = took.as_nanos() as f32 / rays.len() as f32;
+        counts.line_ns = if counts.line_ns > 0.0 { counts.line_ns + (line - counts.line_ns) / 8.0 } else { line };
+        counts.here[usize::from(rays.len() >= PARALLEL_RAYS)] += 1;
+    } else {
+        counts.pooled += 1;
+        counts.pooled_longest = counts.pooled_longest.max(took);
+    }
     let mut out = Vec::with_capacity(rays.len());
     for (o, cast, old_cast, differ) in parts {
         out.extend(o);
@@ -778,6 +832,12 @@ struct SightCounts {
     deferred: usize,
     deferred_new: usize,
     over_budget: usize,
+    /// Nanoseconds a line takes on this thread lately; groups cast here, those under
+    /// [`PARALLEL_RAYS`] and the larger ones, and on the pool, and the longest of those.
+    line_ns: f32,
+    here: [usize; 2],
+    pooled: usize,
+    pooled_longest: std::time::Duration,
 }
 
 /// Two points as bits, the same whichever comes first: the key of a line of sight that
@@ -1946,6 +2006,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Few lines of sight, or some more that take a quarter of a millisecond at most, are cast on
+    /// this thread; larger groups, and any of 32 or more before a line's cost is known, are not.
+    #[test]
+    fn small_groups_of_sight_lines_stay_on_this_thread() {
+        assert!(cast_here(1, 0.0) && cast_here(31, 90_000.0), "as before");
+        assert!(!cast_here(32, 0.0), "not known yet: as before");
+        assert!(cast_here(32, 2_000.0) && cast_here(125, 2_000.0) && !cast_here(126, 2_000.0));
+        assert!(!cast_here(129, 1.0), "never more than {MAIN_RAYS}");
+    }
+
+    #[test]
+    fn only_costly_local_groups_are_split_in_thirds() {
+        assert_eq!(sight_chunk(64, 1_499.0, true), None);
+        assert_eq!(sight_chunk(63, 2_000.0, true), None);
+        assert_eq!(sight_chunk(64, 1_500.0, false), None);
+        assert_eq!(sight_chunk(128, 2_000.0, true), Some(RAY_CHUNK));
+        assert_eq!(sight_chunk(128, 0.0, true), Some(RAY_CHUNK));
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        for n in [64, 100, 128] {
+            let len = sight_chunk(n, 1_500.0, true).unwrap();
+            let rays: Vec<_> = (0..n).collect();
+            let parts = rays.par_chunk_map(ComputeTaskPool::get(), len, |_, part| part.to_vec());
+            assert_eq!(parts.len(), 3);
+            assert_eq!(parts.concat(), rays);
+        }
+    }
+
+    /// Where a group is cast changes none of its answers.
+    #[test]
+    fn sight_lines_are_the_same_on_this_thread_and_on_the_pool() {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let mut phys = PhysState::default();
+        for i in (0..100).step_by(3) {
+            assert!(phys.world.add_static_box(0x100 + i, [i as f32 * 50.0, 200.0, 0.0], [10.0, 10.0, 60.0]));
+        }
+        let rays: Vec<_> = (0..100).map(|i| ([i as f32 * 50.0, 0.0, 0.0], [i as f32 * 50.0, 400.0, 0.0])).collect();
+        let mut pool = SightCounts::default();
+        let on_pool = clear_sights_with(&mut phys, &rays, &mut pool, true);
+        assert_eq!((pool.pooled, pool.here), (1, [0; 2]));
+        let mut main = SightCounts { line_ns: 1.0, ..Default::default() };
+        let on_main = clear_sights_with(&mut phys, &rays, &mut main, true);
+        assert_eq!((main.pooled, main.here), (0, [0, 1]));
+        assert_eq!(on_main, on_pool);
+        assert_eq!(on_main, (0..100).map(|i| i % 3 != 0).collect::<Vec<_>>());
+        assert_eq!(main.rays, pool.rays);
+        assert!(main.line_ns > 1.0, "learns what a line takes");
+        assert!(clear_sights_with(&mut phys, &[], &mut main, true).is_empty() && main.here == [0, 1], "no group at all");
     }
 
     #[test]
