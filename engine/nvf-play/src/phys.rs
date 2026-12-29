@@ -1266,9 +1266,13 @@ impl PhysState {
     /// The drawn ground at a downward ray's hit: the hit's height, or, on a placed model
     /// with drawn floors, the highest of them within [`DRAWN_FLOOR_WINDOW`] of it.
     pub fn drawn_over(&self, hit: &RayHit) -> f32 {
+        Self::drawn_over_map(&self.drawn, hit)
+    }
+
+    fn drawn_over_map(floors: &HashMap<u32, (Arc<DrawnFloors>, RefPose)>, hit: &RayHit) -> f32 {
         let bare = hit.point[2];
         let drawn = match hit.owner {
-            Owner::Ref { form_id, .. } => self.drawn.get(&form_id).and_then(|(floors, pose)| drawn_floor(floors, pose, hit.point)),
+            Owner::Ref { form_id, .. } => floors.get(&form_id).and_then(|(floors, pose)| drawn_floor(floors, pose, hit.point)),
             _ => None,
         };
         drawn.unwrap_or(bare)
@@ -1277,6 +1281,44 @@ impl PhysState {
     /// Bring every character's drawn sink up to date (after its physics step). A change
     /// of the drawn ground is taken up by the character's lift ([`step_lift::StepLift`]).
     pub fn update_drawn_sinks(&mut self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let batch = self.npcs.len() > 8 && bevy::tasks::ComputeTaskPool::try_get().is_some()
+            && *ON.get_or_init(|| std::env::var_os("NVF_WALK_SINKS").is_none_or(|v| v != "0"));
+        self.drawn_sinks(batch);
+    }
+
+    fn drawn_sinks(&mut self, batch: bool) {
+        if batch {
+            // Both rays exclude every walker and the player. Keep the two
+            // refreshes in order in case the first finds a broken body and
+            // schedules a repair. No character needs to be cloned.
+            let mut filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+            filter.exclude.extend(self.npcs.values().map(|b| b.ch.key()).chain(self.player.as_ref().map(|c| c.key())));
+            let floors = &self.drawn;
+            let update = |q: &fnv_phys::Queries<'_>, c: &Character, sink: &mut f32, lift: &mut step_lift::StepLift| {
+                let hit = q.ray([c.feet[0], c.feet[1], c.feet[2] + 1.0], [0.0, 0.0, -1.0], 1.0 + c.gap + DRAWN_FLOOR_WINDOW, &filter);
+                let next = drawn_sink(c, hit.map(|hit| Self::drawn_over_map(floors, &hit)));
+                if !c.swimming {
+                    lift.ground_moved(*sink - next);
+                }
+                *sink = next;
+            };
+            if let Some(c) = &self.player {
+                update(&self.world.queries_no_hitvol(), c, &mut self.player_sink, &mut self.player_lift);
+            }
+            let q = self.world.queries_no_hitvol();
+            // Each ray can also correct its own lift. No per-piece list
+            // of heights or second walk through the bodies is needed.
+            let mut bodies: Vec<_> = self.npcs.values_mut().collect();
+            use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
+            bodies.par_chunk_map_mut(ComputeTaskPool::get(), 8, |_, some| {
+                for body in some {
+                    let NpcBody { ch, sink, lift, .. } = &mut **body;
+                    update(&q, ch, sink, lift);
+                }
+            });
+            return;
+        }
         if let Some(c) = self.player.clone() {
             let sink = drawn_sink(&c, self.drawn_ground(&c));
             if !c.swimming {

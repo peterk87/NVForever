@@ -3872,6 +3872,11 @@ the ripples themselves: on the road the first rule smoothed nothing. Over rough 
 the controller also snaps the feet down 4-6 units in a step (§6.4.2) and climbs steep
 rock (0x00107B90) in 3-unit steps every other fixed step.
 
+[design] After the last step, a batch with more than eight walkers uses one
+exclusion list for the player and the walkers. Each job updates its own
+drawn height and lift from the ray it already casts. The player's ray still
+precedes the batch. `NVF_WALK_SINKS=0` restores the separate correction pass.
+
 **Now** [design; `engine/nvf-play/src/phys/step_lift.rs`]: every character (the player
 and the actors the controller walks) has a drawn lift. In each fixed step on the ground,
 the change of the feet's height beyond what the predicted vertical speed gives is taken
