@@ -3868,7 +3868,8 @@ not the original's behaviour; the code is `engine/nvforever/src/distant_objects.
   models that waits for another's crossfade (one rebuilt cell at a time is judged without
   its predecessor, above) is planned once, then again only when something its plan reads
   changes: its list, the centre, the ratios, its block's answer, an override, room for a
-  refused model. A
+  refused model. While that crossfade is all that is left to do (every other cell settled,
+  or planned and waiting), a frame with the inputs of the one before only moves it on. A
   door's travel or a change of worldspace drops everything at once (behind the loading
   screen); going indoors or turning the distant LOD off hides everything at once and
   despawns it over the next frames in the loaded cells' bounded slices.

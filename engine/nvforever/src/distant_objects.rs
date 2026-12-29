@@ -77,9 +77,10 @@
 //!   revision, the overrides) returns after comparing them, without a pass over the cells;
 //!   the reported time covers both systems. A cell that waits for another's crossfade
 //!   ([`rebuild_waits_for_credit`]) is planned once and then only when something its plan
-//!   reads changes. A worker's fit is taken only while it is for the centre and reach
-//!   judged now. Going indoors or turning the distant LOD off hides everything at once and
-//!   despawns it over the next frames, in the bounded slices the loaded cells use
+//!   reads changes; while that crossfade is all that is left to do, a frame with the same
+//!   inputs only moves it on. A worker's fit is taken only while it is for the centre and
+//!   reach judged now. Going indoors or turning the distant LOD off hides everything at once
+//!   and despawns it over the next frames, in the bounded slices the loaded cells use
 //!   (`world::despawn_dying`); a travel or another worldspace drops everything at once
 //!   (behind the loading screen).
 //! - **Fades** ([`distant_range`], [`fade_distant`]): a distant cell in a square drawn by
@@ -806,6 +807,7 @@ struct Settle {
     ring_moving: bool,
     overrides: usize,
     blocks: u64,
+    simulated: bool,
 }
 
 /// A budget fit running on a worker ([`fit_budget`]'s answer), with the centre and reach
@@ -865,6 +867,9 @@ pub struct DistantState {
     /// returns at once ([`stream`]); `fade_dirty`: the ranges may need giving again.
     quiet: bool,
     settled: Settle,
+    /// All that was left to do last frame was the crossfade of the cell holding `credit`
+    /// ([`one_fade_left`]): a frame with the same inputs only moves it on.
+    one_fade: bool,
     /// Why the last full pass was not `quiet` ([`DistantState::busy_reason`]).
     why_busy: &'static str,
     fade_dirty: bool,
@@ -1142,15 +1147,19 @@ pub fn stream(
         ring_moving: ring.cells.values().any(|s| !s.full()),
         overrides: streamer.model_overrides.len(),
         blocks: blocks.rev(),
+        simulated: sim.is_some(),
     };
     // Model overrides that came or went (one pass over the overrides, every frame).
     let changed = override_changes(&st.overrides_seen, &streamer.model_overrides);
-    if st.quiet && st.settled == settle && changed.is_empty() {
+    let fading = streamer.fade_secs > 0.0;
+    let rate = if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 };
+    if st.settled == settle && changed.is_empty() && (st.quiet || (st.one_fade && advance_one_fade(st, rate))) {
         st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
         return;
     }
     st.settled = settle;
     st.quiet = false;
+    st.one_fade = false;
     st.fade_dirty = true;
     world::despawn_dying(&mut commands, &mut st.dying, &children);
     let travelled = st.world != world.world || st.travels != streamer.travels;
@@ -1175,7 +1184,6 @@ pub fn stream(
     }
     let Some(centre) = centre else { return };
     let Ok(root) = root.single() else { return };
-    let fading = streamer.fade_secs > 0.0;
     let cover = |c: &Grid| (streamer.loaded.contains_key(c) || ring.cells.contains_key(c)).then(|| scenery_level(streamer.cell_level(*c), &ring.cells, *c));
     let cover_full = |c: &Grid| (streamer.loaded.contains_key(c) && !streamer.fades.contains_key(c)) || ring.cells.get(c).is_some_and(|s| s.full());
 
@@ -1199,7 +1207,7 @@ pub fn stream(
         reach,
         shrank,
         fading,
-        rate: if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 },
+        rate,
         clamp_reach: if reach > 0 { reach } else { st.fade_reach },
     };
     advance_cells(&mut commands, st, &frame, &want, &cover, &cover_full);
@@ -1379,6 +1387,7 @@ pub fn stream(
     // now, so the next frames with the same inputs need do nothing.
     let busy = stopped || settle.ring_moving || settle.loaded_fading || waiting > 0;
     st.quiet = layer_quiet(st, busy, &want, now, &blocks);
+    st.one_fade = one_fade_left(st, busy, &want, now, &blocks);
     if !st.quiet {
         st.why_busy = busy_reason(st, (stopped, settle.ring_moving, settle.loaded_fading, waiting), &want, now, &blocks);
     }
@@ -1515,18 +1524,50 @@ fn rejudge(commands: &mut Commands, st: &mut DistantState, now: Stamp, blocks: &
 /// and judged for now ([`cell_settled`]). Cells being despawned only wait for the next
 /// frames' bounded slices (`world::despawn_dying`, run by every frame that is not quiet).
 fn layer_quiet(st: &DistantState, busy: bool, want: &[Grid], now: Stamp, blocks: &BlockContents) -> bool {
-    let scan_key = ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev };
     !busy
-        && scan_complete(st, scan_key)
-        && st.spawning.is_empty()
+        && nothing_under_way(st, now, blocks)
         && st.rebuild.is_empty()
-        && st.listing.is_empty()
-        && st.dying.is_empty()
-        && st.fitting.is_none()
-        && !st.fit_wanted
-        && !st.lists_changed
         && want.iter().all(|c| st.cells.contains_key(c))
         && st.cells.iter().all(|(c, s)| cell_settled(s, now, blocks.segment(*c)))
+}
+
+/// The re-judge scan through a whole lap for the blocks, stamp, reach and cells now, and no
+/// spawn, list, despawn or fit waited for.
+fn nothing_under_way(st: &DistantState, now: Stamp, blocks: &BlockContents) -> bool {
+    let scan_key = ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev };
+    scan_complete(st, scan_key) && st.spawning.is_empty() && st.listing.is_empty() && st.dying.is_empty() && st.fitting.is_none() && !st.fit_wanted && !st.lists_changed
+}
+
+/// Whether nothing is left to do after this frame ([`stream`]) until the rebuilt cell
+/// holding the predecessor credit has faded in: as for [`layer_quiet`], but that cell is
+/// crossfading and the queued ones, at rest, were all planned and wait for its credit
+/// ([`CreditWait`]). Every wanted cell has its list too, so none would be started.
+fn one_fade_left(st: &DistantState, busy: bool, want: &[Grid], now: Stamp, blocks: &BlockContents) -> bool {
+    let Some(credit) = st.credit.filter(|_| !busy) else { return false };
+    nothing_under_way(st, now, blocks)
+        && want.iter().all(|c| st.cells.contains_key(c) && st.listed.contains_key(c))
+        && st.cells.iter().all(|(c, s)| {
+            if *c == credit {
+                s.old.is_some() && !s.under && !s.leaving
+            } else if st.rebuild.contains(c) {
+                s.credit_wait.is_some() && (s.level >= 1.0 || s.under) && !s.leaving && s.old.is_none()
+            } else {
+                cell_settled(s, now, blocks.segment(*c))
+            }
+        })
+}
+
+/// A frame of the one crossfade left ([`one_fade_left`]): what [`advance_cells`] would do.
+/// False, with nothing done, for the frame the cell comes to rest in: that one takes the
+/// whole way, in which its predecessor goes and the next cell gets the credit.
+fn advance_one_fade(st: &mut DistantState, rate: f32) -> bool {
+    let Some(s) = st.credit.and_then(|c| st.cells.get_mut(&c)) else { return false };
+    let level = s.level + rate;
+    if level < 1.0 {
+        s.level = level;
+        return true;
+    }
+    false
 }
 
 /// The first part of [`layer_quiet`] that does not hold, in a few words; `busy` is the
@@ -2501,6 +2542,90 @@ pub(crate) mod tests {
         assert!(!st.is_full_drawn((4, 0), 11), "Choice::Lod is not full-drawn");
         assert!(!st.is_full_drawn((4, 0), 99), "missing ref");
         assert!(!st.is_full_drawn((5, 0), 10), "missing cell");
+    }
+
+    /// Moving the one crossfade on by itself gives each frame the level the whole lifecycle
+    /// step gives, and leaves it the frame in which the cell comes to rest, its predecessor
+    /// goes and the credit is free.
+    #[test]
+    fn the_one_fade_left_ends_in_the_same_frame() {
+        let c = (4, 1);
+        let make = || {
+            let mut st = DistantState { credit: Some(c), reach: REACH_NEAR, ..default() };
+            let mut s = drawn_cell(100, Some(40));
+            s.level = 0.0;
+            st.cells.insert(c, s);
+            st
+        };
+        let world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &world);
+        for rate in [0.0005, 0.019, 0.125, 0.333, 0.5, 1.0, 2.0] {
+            let (mut whole, mut short) = (make(), make());
+            let frame = CellFrame { centre: (0, 0), inner: 2, reach: REACH_NEAR, shrank: false, fading: true, rate, clamp_reach: REACH_NEAR };
+            for n in 1.. {
+                assert!(n < 4096, "rate {rate}: comes to rest");
+                advance_cells(&mut commands, &mut whole, &frame, &[c], &|_| None, &|_| false);
+                assert_eq!(advance_one_fade(&mut short, rate), whole.credit.is_some(), "rate {rate}, frame {n}");
+                if whole.credit.is_none() {
+                    break;
+                }
+                assert_eq!(short.cells[&c].level.to_bits(), whole.cells[&c].level.to_bits(), "rate {rate}, frame {n}");
+                assert!(short.cells[&c].old.is_some() && whole.cells[&c].old.is_some());
+            }
+        }
+        assert!(!advance_one_fade(&mut DistantState::default(), 0.1), "no credit");
+    }
+
+    /// Only a crossfade with nothing else to do around it is waited for alone: any other
+    /// work, a queued cell not planned yet, another fade, or a list still to read keeps the
+    /// whole pass.
+    #[test]
+    fn one_fade_left_means_no_other_work() {
+        let (a, b, c) = ((4, 0), (5, 0), (6, 0));
+        let want = [a, b, c];
+        let now = Stamp::default();
+        let mut blocks = BlockContents::default();
+        let list = Arc::new(CellList::default());
+        let mut st = DistantState { reach: REACH_NEAR, credit: Some(a), ..default() };
+        for p in want {
+            st.cells.insert(p, drawn_cell(1, (p == a).then_some(1)));
+            st.listed.insert(p, list.clone());
+        }
+        st.cells.get_mut(&a).unwrap().level = 0.5;
+        st.rebuild.insert(b);
+        let waits = |st: &mut DistantState, w: bool| st.cells.get_mut(&b).unwrap().credit_wait = w.then(|| CreditWait { list: list.clone(), now, segment: None, simulated: true, refused_fits: false });
+        waits(&mut st, true);
+        st.scan_for = Some(ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev });
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "the scan not through");
+        st.scan_seen = want.len();
+        assert!(one_fade_left(&st, false, &want, now, &blocks));
+        assert!(!layer_quiet(&st, false, &want, now, &blocks), "but not quiet");
+        assert!(!one_fade_left(&st, true, &want, now, &blocks), "stopped, waiting for models or a cover fading");
+        waits(&mut st, false);
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a queued cell to plan");
+        waits(&mut st, true);
+        st.cells.get_mut(&c).unwrap().dirty = true;
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a cell to judge again, not queued yet");
+        st.cells.get_mut(&c).unwrap().dirty = false;
+        for p in [b, c] {
+            st.cells.get_mut(&p).unwrap().level = 0.8;
+            assert!(!one_fade_left(&st, false, &want, now, &blocks), "another fade");
+            st.cells.get_mut(&p).unwrap().level = 1.0;
+        }
+        st.fit_wanted = true;
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a fit to start");
+        st.fit_wanted = false;
+        st.listed.remove(&c);
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a list to read");
+        st.listed.insert(c, list.clone());
+        assert!(!one_fade_left(&st, false, &[a, b, c, (7, 0)], now, &blocks), "a wanted cell to draw");
+        st.cells.get_mut(&a).unwrap().under = true;
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a loaded cell came over it");
+        st.cells.get_mut(&a).unwrap().under = false;
+        assert!(one_fade_left(&st, false, &want, now, &blocks));
+        blocks.set_for_test((4, 0), 1);
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a block came");
     }
 
     /// The re-judge scan goes on where it stopped, in a stable order, so every cell is
