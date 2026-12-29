@@ -4,6 +4,7 @@
 
 use bevy::prelude::*;
 use fnv_util::words::{tr, trf};
+use std::thread::JoinHandle;
 
 use super::talk::TalkMode;
 use super::{VoiceChat, VoiceStatus};
@@ -173,10 +174,20 @@ pub fn register(app: &mut App) {
     app.add_systems(Update, refresh_devices);
 }
 
-/// Reads the list of microphones at the start and every [`REFRESH_SECS`].
-fn refresh_devices(time: Res<Time<Real>>, mut chat: ResMut<VoiceChat>, mut next: Local<f32>) {
+/// Reads the list of microphones at the start and every [`REFRESH_SECS`], on a thread of its
+/// own: the system may take long to list its devices, and a frame that waited for it stood
+/// still [observed 2026-12-24: 1.0 s for the first list, on the main thread].
+fn refresh_devices(time: Res<Time<Real>>, mut chat: ResMut<VoiceChat>, mut next: Local<f32>, mut reading: Local<Option<JoinHandle<Vec<String>>>>) {
+    if reading.as_ref().is_some_and(JoinHandle::is_finished) {
+        // One that panicked leaves the list as it was.
+        if let Some(listed) = reading.take().and_then(|r| r.join().ok()) {
+            if chat.devices != listed {
+                chat.devices = listed;
+            }
+        }
+    }
     let now = time.elapsed_secs();
-    if now < *next {
+    if now < *next || reading.is_some() {
         return;
     }
     *next = now + REFRESH_SECS;
@@ -185,10 +196,12 @@ fn refresh_devices(time: Res<Time<Real>>, mut chat: ResMut<VoiceChat>, mut next:
     if !chat.enabled && !chat.devices.is_empty() {
         return;
     }
-    let listed = super::capture::input_devices();
-    if chat.devices != listed {
-        chat.devices = listed;
-    }
+    *reading = std::thread::Builder::new()
+        .name("nvf-voice-list".into())
+        .spawn(|| {
+            super::capture::input_devices()
+        })
+        .ok();
 }
 
 #[cfg(test)]
@@ -202,6 +215,24 @@ mod tests {
         assert_eq!(chosen("", &devices), "Default");
         assert_eq!(chosen("Gone", &devices), "Default");
         assert_eq!(chosen("x", &[]), NONE);
+    }
+
+    /// The list is read beside the frames, one reading at a time, and taken when it is there.
+    #[test]
+    fn the_microphones_are_listed_on_a_thread_of_their_own() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().insert_resource(VoiceChat { devices: vec!["left by another run".into()], enabled: true, ..default() });
+        app.add_systems(Update, refresh_devices);
+        app.update();
+        let wanted = super::super::capture::input_devices();
+        for _ in 0..2_000 {
+            app.update();
+            if app.world().resource::<VoiceChat>().devices == wanted {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("not taken: {:?}, wanted {wanted:?}", app.world().resource::<VoiceChat>().devices);
     }
 
     #[test]
