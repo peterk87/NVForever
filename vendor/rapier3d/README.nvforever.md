@@ -69,6 +69,15 @@ repair the lifecycle of this supported step:
   afterwards, as before. `crates/fnv-phys/tests/shared_contacts.rs` throws drums among its
   ragdolls for it.
 
+- `src/control/character_controller.rs`: the ground check asks a triangle mesh one triangle
+  at a time and stops at the first that holds the character up, the one below its middle
+  first (`mesh_grounds`). The published check has parry work out the contacts with every
+  triangle near the character and then asks whether any of them holds it up; each triangle's
+  contacts are worked out by themselves, so the answer is the same. A character of several
+  parts and a mesh that changes its form keep the published way. `NVF_WALK_GROUND=0` gives
+  it to all. `crates/fnv-phys/tests/ground_first.rs` holds the two side by side
+  (`KinematicCharacterController::grounded_on_mesh` is there for it).
+
 [implementation evidence] Compared with the exact official 0.36.0 package,
 0.36.1 changes only published VCS/package-version metadata, its internal lock's
 package version, and adds `NarrowPhase::set_query_dispatcher`. The two lifecycle files

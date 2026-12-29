@@ -6,8 +6,9 @@ use crate::pipeline::{QueryFilterFlags, QueryPipeline, QueryPipelineMut};
 use crate::utils;
 use na::{RealField, Vector2};
 use parry::bounding_volume::BoundingVolume;
-use parry::query::details::ShapeCastOptions;
+use parry::query::details::{NormalConstraints, ShapeCastOptions};
 use parry::query::{DefaultQueryDispatcher, PersistentQueryDispatcher};
+use parry::shape::{TriMesh, TriMeshFlags, Triangle};
 
 #[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -495,7 +496,22 @@ impl KinematicCharacterController {
             .compute_aabb(character_pos)
             .loosened(prediction);
 
+        let one_by_one = ground_one_by_one();
+
         for (_, collider) in queries.intersect_aabb_conservative(character_aabb) {
+            // NVForever: a mesh is asked one triangle at a time, see `mesh_grounds`.
+            if one_by_one {
+                let on_mesh = collider.shape().as_trimesh().and_then(|mesh| {
+                    self.mesh_grounds(character_shape, character_pos, dims, mesh, collider.position())
+                });
+                if let Some((grounded, _)) = on_mesh {
+                    if grounded {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+
             manifolds.clear();
             let pos12 = character_pos.inv_mul(collider.position());
             let _ = dispatcher.contact_manifolds(
@@ -515,6 +531,111 @@ impl KinematicCharacterController {
             }
         }
         false
+    }
+
+    /// NVForever: whether the character at `character_pos` stands on the triangle mesh `mesh`
+    /// at `mesh_pos`, and for how many triangles the contacts were worked out to know it.
+    /// `None` for a pair the dispatcher takes another way (a character of several parts, a
+    /// mesh that changes its form).
+    ///
+    /// It is the ground check of [`Self::move_shape`] for one mesh, open to tests: the check
+    /// wants one triangle that holds the character up, not the contacts with every triangle
+    /// near it, so it stops at the first.
+    pub fn grounded_on_mesh(
+        &self,
+        character_shape: &dyn Shape,
+        character_pos: &Pose,
+        mesh: &TriMesh,
+        mesh_pos: &Pose,
+    ) -> Option<(bool, usize)> {
+        let dims = self.compute_dims(character_shape);
+        self.mesh_grounds(character_shape, character_pos, dims, mesh, mesh_pos)
+    }
+
+    /// NVForever: the ground check against one mesh, a triangle at a time.
+    ///
+    /// The dispatcher's way (parry's `contact_manifolds_trimesh_shape`, with the mesh given
+    /// second, no manifold and no workspace from before) asks the mesh's tree for the
+    /// triangles near the character, makes a new manifold for each and fills each by itself
+    /// from the character and that one triangle. The check then asks whether any of them
+    /// holds the character up. Filling one manifold reads nothing of the others, so the same
+    /// calls with the same numbers, made in another order and ended at the first that holds
+    /// the character up, give the same answer. A character on the ground stands on one or
+    /// two of the triangles near it, and the one below its middle is tried first.
+    fn mesh_grounds(
+        &self,
+        character_shape: &dyn Shape,
+        character_pos: &Pose,
+        dims: Vector2<Real>,
+        mesh: &TriMesh,
+        mesh_pos: &Pose,
+    ) -> Option<(bool, usize)> {
+        if character_shape.as_composite_shape().is_some()
+            || mesh.flags().contains(TriMeshFlags::DEFORMABLE)
+        {
+            return None;
+        }
+
+        let prediction = self.predict_ground(dims.y);
+        let dispatcher = DefaultQueryDispatcher;
+
+        // The poses and the box, operation for operation as the dispatcher's way makes them
+        // (it turns the pose round twice): the numbers must be the same to the bit.
+        let pos12 = character_pos.inv_mul(mesh_pos);
+        let in_mesh = pos12.inverse();
+        let from_mesh = in_mesh.inverse();
+        let mut aabb = character_shape.compute_aabb(&in_mesh).loosened(prediction);
+        let extra_margin = (aabb.maxs - aabb.mins).map(|e| (e / 10.0).min(0.1));
+        aabb.mins -= extra_margin;
+        aabb.maxs += extra_margin;
+
+        let holds_up = |triangle_id: u32| {
+            let triangle = mesh.triangle(triangle_id);
+            let triangle_normals = mesh.triangle_normal_constraints(triangle_id);
+            let normal_constraints = triangle_normals
+                .as_ref()
+                .map(|proj| proj as &dyn NormalConstraints);
+            let mut manifold = ContactManifold::with_data(0, triangle_id, Default::default());
+            let _ = dispatcher.contact_manifold_convex_convex(
+                &from_mesh,
+                character_shape,
+                &triangle,
+                None,
+                normal_constraints,
+                prediction,
+                &mut manifold,
+            );
+            self.is_grounded_at_contact_manifold(&manifold, character_pos, dims)
+        };
+
+        // Which triangle is tried first changes the work, never the answer.
+        let up = mesh_pos.rotation.inverse() * self.up;
+        let middle = in_mesh.translation;
+        let mut tried = 0;
+        let mut others: Vec<u32> = Vec::new();
+
+        for triangle_id in mesh.bvh().intersect_aabb(&aabb) {
+            if triangle_id >= mesh.num_triangles() as u32 {
+                continue; // As the dispatcher's way does.
+            }
+            if !is_below(&mesh.triangle(triangle_id), middle, up) {
+                others.push(triangle_id);
+                continue;
+            }
+            tried += 1;
+            if holds_up(triangle_id) {
+                return Some((true, tried));
+            }
+        }
+
+        for triangle_id in others {
+            tried += 1;
+            if holds_up(triangle_id) {
+                return Some((true, tried));
+            }
+        }
+
+        Some((false, tried))
     }
 
     /// Let the kinematic bodies the character touches at `character_pos` carry it along.
@@ -982,6 +1103,35 @@ fn subtract_hit(translation: Vector, hit: &ShapeCastHit) -> Vector {
     // This fixes some instances of moving through walls
     let surface_correction = surface_correction * (1.0 + 1.0e-5);
     translation + hit.normal1 * surface_correction
+}
+
+/// NVForever: whether the ground check asks a mesh one triangle at a time
+/// (`KinematicCharacterController::mesh_grounds`). `NVF_WALK_GROUND=0` gives the published
+/// way, for one build timed both ways.
+fn ground_one_by_one() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NVF_WALK_GROUND").ok().is_none_or(|v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
+/// NVForever: whether the line through `point` along `up` goes through `triangle`: the
+/// triangle is below (or above) the point. Only the order of the work hangs on it.
+#[cfg(feature = "dim3")]
+fn is_below(triangle: &Triangle, point: Vector, up: Vector) -> bool {
+    let (a, b, c) = (triangle.a - point, triangle.b - point, triangle.c - point);
+    let (u, v, w) = (up.dot(b.cross(c)), up.dot(c.cross(a)), up.dot(a.cross(b)));
+    (u >= 0.0 && v >= 0.0 && w >= 0.0) || (u <= 0.0 && v <= 0.0 && w <= 0.0)
+}
+
+#[cfg(feature = "dim2")]
+fn is_below(_triangle: &Triangle, _point: Vector, _up: Vector) -> bool {
+    false
 }
 
 #[cfg(all(feature = "dim3", feature = "f32"))]

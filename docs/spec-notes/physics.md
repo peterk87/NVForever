@@ -2179,6 +2179,15 @@ it. Ideas for a capture: drops onto a single straight branch or a second thin st
 at several speeds; a drop from below the branches' level (e.g. `SetPos` 5 above a branch
 at the rim).
 
+[design] The controller's ground check at the end of a move wants to know whether anything
+holds the character up, and on a mesh it asks one triangle at a time, the one below the
+character's middle first, and stops at the first that does (`vendor/rapier3d`,
+`mesh_grounds`). The published check worked out the contacts with every triangle whose box
+is near the character (two for each square of the terrain it stands over, more on a
+street's mesh) before it asked. Each triangle's contacts are worked out by themselves, so
+the answer is the same (`crates/fnv-phys/tests/ground_first.rs`, and
+`controller_reference.rs` for whole moves). `NVF_WALK_GROUND=0` gives the published check.
+
 ### 6.4.2 Running down slopes: staying on the ground (playtest list 4 item 8, 2026-10-13)
 
 The owner's report: running down a steep road south of (-64168, -8679) the player played
