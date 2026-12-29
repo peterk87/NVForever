@@ -1059,6 +1059,28 @@ pub enum CodemodDirectiveKind {
 struct LockedDoor {
     door: u32,
     to_nobody: bool,
+    plain: Option<FormId>,
+    no_trigger: bool,
+}
+
+fn door_shortcuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PATH_DOOR_SCRIPTS").map_or(true, |v| v.trim() != "0"))
+}
+
+impl LockedDoor {
+    fn read(game: &Game, door: u32) -> Self {
+        let id = FormId(door);
+        let to_nobody = game.door_opens_to_nobody(id);
+        let (plain, no_trigger) = if door_shortcuts() { game.door_script_exclusions(id) } else { (None, false) };
+        Self { door, to_nobody, plain, no_trigger }
+    }
+
+    // A materialized door still needs its live ownership and lock. It can
+    // keep the negative script answer if it still has the very same base.
+    fn check_script(self, as_placed: bool, live_base: Option<FormId>) -> bool {
+        !as_placed || self.plain.is_none() || live_base.is_some_and(|b| self.plain != Some(b))
+    }
 }
 
 /// Session-owned AI directive arbitrated ahead of authored `PACK` resolution
@@ -1568,7 +1590,7 @@ impl Ai {
 
     /// The graph's locked doors, for [`Ai::path_params`].
     fn note_locked_doors(&mut self, game: &Game, nav: &NavGraph) {
-        self.locked_doors = nav.door_locks.keys().map(|&door| LockedDoor { door, to_nobody: game.door_opens_to_nobody(FormId(door)) }).collect();
+        self.locked_doors = nav.door_locks.keys().map(|&door| LockedDoor::read(game, door)).collect();
         self.locked_doors.sort_unstable_by_key(|d| d.door);
         self.locked_in_place = self.locked_doors.iter().copied().filter(|d| nav.in_place.contains_key(&d.door)).collect();
     }
@@ -4182,14 +4204,36 @@ impl Ai {
         // Even an untouched door with no owner or script can be out of sight.
         let all_locked = locked;
         let as_placed = game.doors_as_placed();
-        let locked: Vec<u32> = locked.iter().filter(|d| !(as_placed && d.to_nobody && game.world.peek(FormId(d.door)).is_none())).map(|d| d.door).collect();
+        let fast = door_shortcuts();
+        struct Checks {
+            door: u32,
+            owner: bool,
+            script: bool,
+            trigger: bool,
+            default_open: bool,
+        }
+        let locked: Vec<_> = locked.iter().filter_map(|d| {
+            let live = if fast || (as_placed && d.to_nobody) { game.world.peek(FormId(d.door)) } else { None };
+            if as_placed && d.to_nobody && live.is_none() {
+                return None;
+            }
+            // A live reference replaces the placed owner even if ownership
+            // was cleared. Only untouched doors can use the default opening.
+            Some(Checks {
+                door: d.door,
+                owner: live.is_none_or(|s| s.extra.owner.is_some()),
+                script: d.check_script(as_placed, live.map(|s| s.base)),
+                trigger: !d.no_trigger,
+                default_open: live.is_none(),
+            })
+        }).collect();
         // Locked doors whose own owner it is (its base, or a faction it is in at the rank
         // asked for; not by the cell's ownership) are open to it as if it carried the key
         // [hypothesis: Fallout 3's baby stage has Dad
         // walk out of the playroom through CG01PlayroomDoor, locked Requires Key with no
         // key and owned by Dad's base (TTW's Fallout3.esm REFR 0602EA4A); without this his
         // package was out of reach and the scene stopped, owner's TTW run 2026-11-02].
-        params.owned_doors.extend(locked.iter().copied().filter(|&d| game.own_ownership(FormId(d)).is_some_and(|o| game.counts_as_owner(actor, &o))));
+        params.owned_doors.extend(locked.iter().filter(|d| d.owner).map(|d| d.door).filter(|&d| game.own_ownership(FormId(d)).is_some_and(|o| game.counts_as_owner(actor, &o))));
         // Locked doors that open in place where no player is do not close its way, and none
         // that opens in place does while its first place is looked for; a load door's lock
         // always counts ([`Ai::door_unseen`], [`Ai::start_at_place`]). To a creature that opens
@@ -4208,7 +4252,7 @@ impl Ai {
         // 0x00172536) are locked at level 255 with no key and their block activates them
         // for Lt. Boyd, Cpl. Hornsby and the player; the quest has Boyd walk out;
         // docs/spec-notes/doors.md §5.3].
-        let admitted: Vec<u32> = locked.iter().copied().filter(|&d| !params.owned_doors.contains(&d) && game.door_script_admits(actor, FormId(d))).collect();
+        let admitted: Vec<u32> = locked.iter().filter(|d| d.script).map(|d| d.door).filter(|&d| !params.owned_doors.contains(&d) && game.door_script_admits(actor, FormId(d))).collect();
         params.owned_doors.extend(admitted);
         // Locked doors that a trigger's script would unlock or open for it by name when it
         // walks in (`<door>.Unlock` under `IsActionRef <actor>` in an OnTriggerEnter block,
@@ -4218,14 +4262,14 @@ impl Ai {
         // Point Lookout's lab the trigger in the first, open door (SCPT 0x..00B853)
         // opens the locked second door for Desmond alone, whose Escort package ends
         // behind it; out of reach, he never set out; docs/spec-notes/doors.md §5.5].
-        let promised: Vec<u32> = locked.iter().copied().filter(|&d| !params.owned_doors.contains(&d) && game.trigger_opens_door_for(actor, FormId(d))).collect();
+        let promised: Vec<u32> = locked.iter().filter(|d| d.trigger).map(|d| d.door).filter(|&d| !params.owned_doors.contains(&d) && game.trigger_opens_door_for(actor, FormId(d))).collect();
         params.owned_doors.extend(promised);
         // [design, #2716 / fnv_sim::World::initial] An untouched locked door uses its
         // default-open placement; a materialized reference's live state wins below.
         // Open locked doors do not refuse nav triangles [hypothesis,
         // docs/spec-notes/navmesh.md; observer check 206].
-        params.open_doors.extend(locked.iter().copied().filter(|&d| {
-            game.world.peek(FormId(d)).is_none() && game.world.default_open(FormId(d))
+        params.open_doors.extend(locked.iter().filter(|d| d.default_open).map(|d| d.door).filter(|&d| {
+            (fast || game.world.peek(FormId(d)).is_none()) && game.world.default_open(FormId(d))
         }));
         params.open_doors.extend(game.world.changed().filter(|(_, s)| s.open).map(|(id, _)| id.0));
         // A creature flagged "Can't Open Doors" [documented: GECK wiki
@@ -6185,6 +6229,23 @@ mod tests {
         test(&mut game);
     }
 
+    #[test]
+    fn a_plain_doors_script_exclusion_tracks_the_base_and_overrides() {
+        let (door, base) = (FormId(0x810), FormId(0x701));
+        let mut refs = fnv_sim::RefTable::default();
+        refs.refs.insert(door, crate::sandbox::floors_tests::placed(door, base, [0.0; 3]));
+        with_refs(fnv_sim::FormStore::default(), refs, |game| {
+            assert!(game.door_opens_to_nobody(door));
+            let (plain, no_trigger) = game.door_script_exclusions(door);
+            assert_eq!((plain, no_trigger), (Some(base), true));
+            let d = LockedDoor { door: door.0, to_nobody: true, plain, no_trigger };
+            assert!(!d.check_script(true, None));
+            assert!(!d.check_script(true, Some(base)));
+            assert!(d.check_script(true, Some(FormId(0x702))));
+            assert!(d.check_script(false, Some(base)));
+        });
+    }
+
     /// A way within the actor's space is asked for without load doors, by its body's limits
     /// and by the fallback's, and of the locked doors that open to it as their owner names
     /// only those that open in place; everything else is as for any other way.
@@ -6199,7 +6260,7 @@ mod tests {
         }
         with_refs(fnv_sim::FormStore::default(), refs, |game| {
             let mut ai = Ai::new(AiConfig::default());
-            let locked = |door| LockedDoor { door, to_nobody: game.door_opens_to_nobody(FormId(door)) };
+            let locked = |door| LockedDoor::read(game, door);
             ai.locked_doors = [0x810, 0x811, 0x812].map(locked).to_vec();
             ai.locked_in_place = ai.locked_doors[1..].to_vec();
             assert_eq!([0, 1, 2].map(|i| ai.locked_doors[i].to_nobody), [false, false, true]);

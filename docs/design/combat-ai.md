@@ -98,6 +98,12 @@ fists (the default draws it holstered).
 
 ## 5. Where it stands
 
+[design] The lock list records which placed bases have no script and
+which doors have no trigger in the existing index. A changed base or script
+override brings back the activation check. Ownership and open state still
+come from the current world. `NVF_PATH_DOOR_SCRIPTS=0` checks both scripts
+as before.
+
 `fnv_ai::alert` moves actors run on their packages (`--npc-packages`); the combat AI tells
 it, each frame, how near the actor wants to be and how far its target may be before it
 closes in again (`Awarenesses::engage`):

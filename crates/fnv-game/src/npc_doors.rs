@@ -666,6 +666,17 @@ impl Game<'_> {
         p.owner.is_none() && !p.open_by_default && !self.door_openers().contains_key(&door) && !self.data.script_of_base(p.base).is_some_and(named)
     }
 
+    /// A placed base with no script of its own or through a template, and
+    /// whether the trigger index already rules out any opener. Do not build
+    /// that index earlier: it reads the trigger scripts at first use.
+    pub fn door_script_exclusions(&self, door: FormId) -> (Option<FormId>, bool) {
+        let plain = self.world.placed.get(door).map(|p| p.base).filter(|b| {
+            self.forms_as_authored() && !self.data.actors.contains_key(b) && !self.data.leveled_actors.contains_key(b)
+                && self.data.script_of_base(*b).is_none()
+        });
+        (plain, self.door_openers.get().is_some_and(|index| !index.contains_key(&door)))
+    }
+
     /// Whether no form a door's answer rests on is other than the plugins say: no script
     /// put on a base form or taken off one, no default-open state changed, no form of a
     /// Code Mod's.
