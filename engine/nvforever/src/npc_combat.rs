@@ -2456,9 +2456,65 @@ fn seat(fighters: &HashMap<u32, Fighter>, seats: &mut Vec<Seat>) {
     seats.extend(fighters.iter().map(|(id, x)| Seat { id: *id, target: x.target, gun: matches!(x.arm, Arm::Gun(_)), opened: x.opened_fire }));
 }
 
+/// Links into the current seats. Build backwards so ties still go to the first
+/// fighter in the table. Flight and opening fire can change between two turns,
+/// so those are read when following a link.
+#[derive(Default)]
+struct Targets {
+    first: HashMap<u32, usize>,
+    next: Vec<Option<usize>>,
+    guns: Vec<usize>,
+}
+
+impl Targets {
+    fn rebuild(&mut self, seats: &[Seat]) {
+        self.first.clear();
+        self.next.clear();
+        self.next.resize(seats.len(), None);
+        self.guns.clear();
+        for (i, s) in seats.iter().enumerate().rev() {
+            if s.gun {
+                self.next[i] = self.first.insert(s.target.0, i);
+                self.guns.push(i);
+            }
+        }
+    }
+
+    fn aiming<'a>(&'a self, seats: &'a [Seat], target: FormId) -> impl Iterator<Item = &'a Seat> {
+        std::iter::successors(self.first.get(&target.0).copied(), move |&i| self.next[i]).map(move |i| &seats[i])
+    }
+}
+
+// Only lookup tables may keep their capacity. In particular, changing the capacity
+// of places could change who is first in the line of fire.
+#[derive(Default)]
+pub(crate) struct FightScratch {
+    crouched_now: HashSet<u32>,
+    weapons: HashMap<u32, FormId>,
+    strikes_near: HashSet<u32>,
+    own_beside_gun: std::collections::HashSet<u32>,
+    guns_away: std::collections::HashSet<u32>,
+    muzzle_at: HashMap<u32, V3>,
+    staggering_now: HashSet<u32>,
+    chests: Vec<(u32, V3)>,
+    seats: Vec<Seat>,
+    targets: Targets,
+    flank: Vec<u32>,
+    guard: Vec<(u32, V3)>,
+    threats: Vec<(u32, V3)>,
+    present: HashSet<u32>,
+    staying: Vec<u32>,
+}
+
+fn index_fight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_FIGHT_INDEX").is_none_or(|v| v != "0"))
+}
+
 /// One frame of every fight (module notes).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fight(
+    mut scratch: Local<FightScratch>,
     time: Res<Time>,
     mut fighters: ResMut<Fighters>,
     mut combat: ResMut<Combat>,
@@ -2489,24 +2545,53 @@ pub(crate) fn fight(
     // Nobody fights, and nobody's fight is left to end: only an actor in Combat gets past
     // `use_hold` below, so nothing is asked of the tables made here.
     let quiet = lean && fighters.fighters.is_empty() && fighters.block_hits.is_empty() && blocked_blows.is_empty() && !rt.game.awareness.actors.values().any(|a| a.state == State::Combat);
+    let indexed = lean && index_fight();
+    if !indexed {
+        *scratch = FightScratch::default();
+    }
+    let FightScratch {
+        crouched_now, weapons, strikes_near, own_beside_gun, guns_away, muzzle_at, staggering_now,
+        chests, seats, targets, flank, guard, threats, present, staying: still,
+    } = &mut *scratch;
     // Whom blows pushed back since last frame (`Push`).
     let knocked: HashMap<u32, Knockback> = knocks.as_mut().map(|r| r.read().map(|k| (k.form_id, *k)).collect()).unwrap_or_default();
     // Who is crouched to fire: their eyes are lower (§14.2).
-    let crouched_now: std::collections::HashSet<u32> = rt.game.awareness.crouching.iter().map(|a| a.0).collect();
+    crouched_now.clear();
+    crouched_now.extend(rt.game.awareness.crouching.iter().map(|a| a.0));
     let mut guarding: HashMap<FormId, [f32; 2]> = HashMap::new();
     let c = &*combat;
     // The weapon drawn on each actor: its model's, or a creature's body weapon in use
     // (`body_weapons.rs`).
-    let weapons: HashMap<u32, FormId> = if quiet { HashMap::default() } else { held.iter().map(|h| (h.reference, h.weapon)).chain(body.iter().map(|b| (b.reference, b.weapon))).collect() };
+    weapons.clear();
+    if !quiet {
+        weapons.extend(held.iter().map(|h| (h.reference, h.weapon)).chain(body.iter().map(|b| (b.reference, b.weapon))));
+    }
     // Creatures with a melee body arm: they strike a target too near rather than step
     // back from it (`body_weapons.rs`).
-    let strikes_near: std::collections::HashSet<u32> = body_melee.iter().map(|(r, _)| r.reference).collect();
+    strikes_near.clear();
+    own_beside_gun.clear();
+    for (r, m) in &body_melee {
+        strikes_near.insert(r.reference);
+        if indexed && m.own {
+            own_beside_gun.insert(r.reference);
+        }
+    }
     // Of those, the ones that can use a body gun and their own attack in turn.
-    let own_beside_gun: std::collections::HashSet<u32> =
-        body.iter().map(|b| b.reference).filter(|id| body_melee.iter().any(|(r, m)| m.own && r.reference == *id)).collect();
+    if indexed {
+        // Reuse this set until the holstered weapons are read below.
+        guns_away.clear();
+        guns_away.extend(body.iter().map(|b| b.reference));
+        own_beside_gun.retain(|id| guns_away.contains(id));
+    } else {
+        own_beside_gun.extend(body.iter().map(|b| b.reference).filter(|id| body_melee.iter().any(|(r, m)| m.own && r.reference == *id)));
+    }
     // Creatures that have put their body weapons away: their own attack, no embedded gun.
-    let guns_away: std::collections::HashSet<u32> = body_away.iter().map(|r| r.reference).collect();
-    let muzzle_at: HashMap<u32, V3> = if quiet { HashMap::default() } else { muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())).collect() };
+    guns_away.clear();
+    guns_away.extend(body_away.iter().map(|r| r.reference));
+    muzzle_at.clear();
+    if !quiet {
+        muzzle_at.extend(muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())));
+    }
     // A creature's embedded weapon shoots from the node its WEAP names (NNAM), where its
     // skeleton has it (module notes).
     let rigs: HashMap<u32, &ActorRig> = if quiet { HashMap::default() } else { actors.iter().map(|(_, rig, ..)| (rig.reference, rig)).collect() };
@@ -2520,9 +2605,14 @@ pub(crate) fn fight(
     // actors (behind a seamless door, `world::in_staged_place`): nobody there fights or is
     // fought from here, as nobody in an unloaded place is.
     let mut places: HashMap<u32, (V3, V3, f32)> = HashMap::new();
-    for (e, rig, g, vis, _, dying, corpse, ..) in &actors {
+    let clock = time.elapsed_secs();
+    staggering_now.clear();
+    for (e, rig, g, vis, _, dying, corpse, flinch, ..) in &actors {
         if quiet {
             break;
+        }
+        if indexed && flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock)) {
+            staggering_now.insert(rig.reference);
         }
         if vis.get() && !dying && !corpse && !crate::world::in_staged_place(&staged, e) {
             let feet = bevy_to_game(g.translation()).to_array();
@@ -2536,7 +2626,10 @@ pub(crate) fn fight(
     }
     // Everyone's place again, chests and nothing else, for each gunman's line of fire: in
     // the same order, as the first one found in the way is the one it steps aside from.
-    let chests: Vec<(u32, V3)> = if lean { places.iter().map(|(k, p)| (*k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST])).collect() } else { Vec::new() };
+    chests.clear();
+    if lean {
+        chests.extend(places.iter().map(|(k, p)| (*k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST])));
+    }
     // The gap between an actor's body and its target's, when both are known.
     let bodies = if quiet { CombatBodies::new(None, None) } else { CombatBodies::new(phys.as_deref(), blocks.as_deref()) };
     let gap = |me: u32, target: u32, feet: V3, tfeet: V3| bodies.gap_at(me, target, feet, tfeet);
@@ -2570,10 +2663,9 @@ pub(crate) fn fight(
     let gravity = phys.as_deref().map_or(686.0, |p| p.world.params.gravity);
     // Live grenades, to get away from (§17.7).
     let grenades = c.live_grenades();
-    let clock = time.elapsed_secs();
     let space = location.as_deref().map(|l| l.interior.map_or(Space::World(l.world), Space::Interior));
     let nav = nav.as_deref().map(|n| n.graph.as_ref());
-    let mut still: Vec<u32> = Vec::new();
+    still.clear();
     // The player's swings (its blows, for those fighting it in close combat).
     let swings = cstats.as_deref().map_or(0, |s| s.swings);
     if swings > f.player_swings {
@@ -2585,8 +2677,9 @@ pub(crate) fn fight(
     // Who staggers now (a hit reaction still playing; `Flinch` stays after its clip,
     // `locomotion.rs`): an opponent staggering counts for the combat style's Recoil/Stagger
     // Bonus as one recoiling does [documented: GECK wiki Combat Style] (#7379).
-    let staggering_now: std::collections::HashSet<u32> =
-        actors.iter().filter(|_| !quiet).filter(|(.., flinch, _, _)| flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))).map(|(_, rig, ..)| rig.reference).collect();
+    if !indexed {
+        staggering_now.extend(actors.iter().filter(|_| !quiet).filter(|(.., flinch, _, _)| flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))).map(|(_, rig, ..)| rig.reference));
+    }
     let player_staggering = c.player_flinching() || c.player_recoiling();
     with_world(rt, &mut sim, |rt| {
         // Each actor's factions, read by every comrade and hostility check below, are kept
@@ -2623,9 +2716,11 @@ pub(crate) fn fight(
         }
         // No use is taken over until the fight says so again this frame.
         g.weapon_uses_untaken();
-        let mut seats: Vec<Seat> = Vec::new();
         if lean {
-            seat(&f.fighters, &mut seats);
+            seat(&f.fighters, seats);
+            if indexed {
+                targets.rebuild(seats);
+            }
         }
         for (_, rig, global, _, hold, _, _, flinch, idle, loco) in &actors {
             if quiet {
@@ -2779,18 +2874,26 @@ pub(crate) fn fight(
             battle.fought(clock);
             // The other gunmen on this target; with those of its group it takes flank places
             // (`mates` below; whether two are comrades takes longer to say than the rest).
-            let gunmen: Vec<u32> = if !lean {
-                f.fighters
-                    .iter()
-                    .filter(|(k, x)| **k != id && x.target == target && matches!(x.arm, Arm::Gun(_)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
-                    .map(|(k, _)| *k)
-                    .collect()
-            } else if matches!(arm, Arm::Gun(_)) {
-                seats.iter().filter(|s| s.gun && s.target == target && s.id != id && !g.awareness.tactics.flights.contains_key(&FormId(s.id))).map(|s| s.id).collect()
+            if indexed {
+                flank.clear();
+                if matches!(arm, Arm::Gun(_)) {
+                    flank.extend(targets.aiming(seats, target).filter(|s| s.id != id && !g.awareness.tactics.flights.contains_key(&FormId(s.id))).map(|s| s.id));
+                }
             } else {
-                // Only a gunman takes a flank place.
-                Vec::new()
-            };
+                *flank = if !lean {
+                    f.fighters
+                        .iter()
+                        .filter(|(k, x)| **k != id && x.target == target && matches!(x.arm, Arm::Gun(_)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
+                        .map(|(k, _)| *k)
+                        .collect()
+                } else if matches!(arm, Arm::Gun(_)) {
+                    seats.iter().filter(|s| s.gun && s.target == target && s.id != id && !g.awareness.tactics.flights.contains_key(&FormId(s.id))).map(|s| s.id).collect()
+                } else {
+                    // Only a gunman takes a flank place.
+                    Vec::new()
+                };
+            }
+            let gunmen = flank.as_slice();
             // Its opponent: blows begun, in a blow, blocking, recoiling, and when its blow on
             // the way lands (seconds).
             let (opp_blows, opp_attacking, opp_blocking, opp_recoiling, opp_hit_in) = if target == FormId::PLAYER_REF {
@@ -2803,21 +2906,29 @@ pub(crate) fn fight(
             };
             // Gunmen in a fight, where they are: a melee person may guard one of its group
             // (§14.4).
-            let gunners: Vec<(u32, V3)> = if !person || !matches!(arm, Arm::Melee(_)) {
-                Vec::new()
-            } else if lean {
-                seats
-                    .iter()
-                    .filter(|s| s.gun && s.id != id && !g.awareness.tactics.flights.contains_key(&FormId(s.id)))
-                    .filter_map(|s| places.get(&s.id).map(|p| (s.id, p.0)))
-                    .collect()
+            if indexed {
+                guard.clear();
+                if person && matches!(arm, Arm::Melee(_)) {
+                    guard.extend(targets.guns.iter().rev().map(|&i| &seats[i]).filter(|s| s.id != id && !g.awareness.tactics.flights.contains_key(&FormId(s.id))).filter_map(|s| places.get(&s.id).map(|p| (s.id, p.0))));
+                }
             } else {
-                f.fighters
-                    .iter()
-                    .filter(|(k, x)| **k != id && matches!(x.arm, Arm::Gun(_)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
-                    .filter_map(|(k, _)| places.get(k).map(|p| (*k, p.0)))
-                    .collect()
-            };
+                *guard = if !person || !matches!(arm, Arm::Melee(_)) {
+                    Vec::new()
+                } else if lean {
+                    seats
+                        .iter()
+                        .filter(|s| s.gun && s.id != id && !g.awareness.tactics.flights.contains_key(&FormId(s.id)))
+                        .filter_map(|s| places.get(&s.id).map(|p| (s.id, p.0)))
+                        .collect()
+                } else {
+                    f.fighters
+                        .iter()
+                        .filter(|(k, x)| **k != id && matches!(x.arm, Arm::Gun(_)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
+                        .filter_map(|(k, _)| places.get(k).map(|p| (*k, p.0)))
+                        .collect()
+                };
+            }
+            let gunners = guard.as_slice();
             let fresh = f.fighters.get(&id).is_none_or(|x| x.target != target || x.arm != arm);
             // Taking turns with its body guns, each has a magazine (#2739).
             let turns = f.turns.contains(&id);
@@ -2929,7 +3040,10 @@ pub(crate) fn fight(
                 x.confidence_mod = if threshold > 0.0 { lo + (hi - lo) * u1 as f64 } else { 0.0 };
                 x.flee_check_in = update * u2;
                 if lean {
-                    seat(&f.fighters, &mut seats);
+                    seat(&f.fighters, seats);
+                    if indexed {
+                        targets.rebuild(seats);
+                    }
                 }
             }
             // Its opponent is in the middle of a blow (the melee decision).
@@ -2937,18 +3051,26 @@ pub(crate) fn fight(
             // Enemy gunmen firing at it, with their chests: it takes cover from them first
             // (combat_tactics, §12.6.1).
             let chest_of = |k: u32| places.get(&k).map(|p| (k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST]));
-            let shooters: Vec<(u32, V3)> = if !lean {
-                f.fighters
-                    .iter()
-                    .filter(|(k, x)| **k != id && x.target == me && x.opened_fire && matches!(x.arm, Arm::Gun(_)))
-                    .filter_map(|(k, _)| chest_of(*k))
-                    .collect()
-            } else if matches!(arm, Arm::Gun(_)) {
-                seats.iter().filter(|s| s.gun && s.opened && s.target == me && s.id != id).filter_map(|s| chest_of(s.id)).collect()
+            if indexed {
+                threats.clear();
+                if matches!(arm, Arm::Gun(_)) {
+                    threats.extend(targets.aiming(seats, me).filter(|s| s.opened && s.id != id).filter_map(|s| chest_of(s.id)));
+                }
             } else {
-                // Only a gunman takes cover from them.
-                Vec::new()
-            };
+                *threats = if !lean {
+                    f.fighters
+                        .iter()
+                        .filter(|(k, x)| **k != id && x.target == me && x.opened_fire && matches!(x.arm, Arm::Gun(_)))
+                        .filter_map(|(k, _)| chest_of(*k))
+                        .collect()
+                } else if matches!(arm, Arm::Gun(_)) {
+                    seats.iter().filter(|s| s.gun && s.opened && s.target == me && s.id != id).filter_map(|s| chest_of(s.id)).collect()
+                } else {
+                    // Only a gunman takes cover from them.
+                    Vec::new()
+                };
+            }
+            let shooters = threats.as_slice();
             let fighter = f.fighters.get_mut(&id).expect("inserted");
             let temper = fighter.temper;
             // A dodge or a run from a grenade the AI found no way to ends (§17.1, §17.7).
@@ -3440,7 +3562,7 @@ pub(crate) fn fight(
                             // Its peek point, past the edge, within its reach too (§16).
                             let farthest = (want.1 - tactics::PEEK_STEP).max(want.0);
                             // From the gunmen firing at it, nearest first, then from its target.
-                            let found = tactics::threats(&shooters, tactics::Threat { actor: target.0, chest: tchest }, feet)
+                            let found = tactics::threats(shooters, tactics::Threat { actor: target.0, chest: tchest }, feet)
                                 .into_iter()
                                 .find_map(|from| tactics::find_cover(nav, phys.as_deref_mut(), space, feet, from, tchest, eye, radius, farthest, &taken, person));
                             if let Some(cv) = found {
@@ -3520,7 +3642,10 @@ pub(crate) fn fight(
                 // The line of fire: a comrade (or the player, when not its target) in the way;
                 // for the player's teammate, anyone who would not attack the player (#6310).
                 let in_the_way = |k: u32, p: V3| k != id && k != target.0 && tactics::in_line_of_fire(eyes, tchest, p, tactics::LINE_OF_FIRE_WIDTH);
-                let blocker = if lean {
+                let blocker = if indexed {
+                    let inside = tactics::fire_lane(eyes, tchest, tactics::LINE_OF_FIRE_WIDTH);
+                    chests.iter().copied().find(|&(k, p)| k != id && k != target.0 && inside(p) && g.holds_fire_for(me, FormId(k)))
+                } else if lean {
                     chests.iter().copied().find(|&(k, p)| in_the_way(k, p) && g.holds_fire_for(me, FormId(k)))
                 } else {
                     places
@@ -4806,7 +4931,13 @@ pub(crate) fn fight(
             grenade_probe.finish_frame(g, clock, deadline, fighting);
         }
         // Actors no longer fighting: no engage distance, no fighter, no post.
-        let gone: Vec<u32> = f.fighters.keys().copied().filter(|id| !still.contains(id)).collect();
+        let gone: Vec<u32> = if indexed {
+            present.clear();
+            present.extend(still.iter().copied());
+            f.fighters.keys().copied().filter(|id| !present.contains(id)).collect()
+        } else {
+            f.fighters.keys().copied().filter(|id| !still.contains(id)).collect()
+        };
         for id in gone {
             f.fighters.remove(&id);
             f.own_strike.remove(&id);
@@ -5032,6 +5163,22 @@ fn log_room(phys: Option<&mut PhysState>, name: &str, what: &str, feet: [f32; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_links_keep_table_order_after_a_change_of_arm_or_target() {
+        let mut seats: Vec<_> = (0u32..40).map(|id| Seat { id, gun: !id.is_multiple_of(3), target: FormId(id % 5), opened: id.is_multiple_of(2) }).collect();
+        let mut index = Targets::default();
+        for turn in 0..3 {
+            seats[turn].gun = !seats[turn].gun;
+            seats[turn].target = FormId(4);
+            index.rebuild(&seats);
+            seats[7].opened = !seats[7].opened;
+            assert!(index.guns.iter().rev().map(|&i| &seats[i]).eq(seats.iter().filter(|s| s.gun)));
+            for target in (0..6).map(FormId) {
+                assert!(index.aiming(&seats, target).eq(seats.iter().filter(|s| s.gun && s.target == target)));
+            }
+        }
+    }
 
     /// A co-op puppet (another player's copy, an NPC's on a guest) holds a block once its pose
     /// says so: `attack_anims` plays its block idle from `Fighters::blocking`.

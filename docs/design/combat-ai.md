@@ -3066,3 +3066,9 @@ fighter or a creature had no answer at all.
   store: a gecko finds the player out of reach, hides, and attacks once the player is back
   on the ground) and `combat-out-of-reach-roof-gunman` (a nightkin's rifle reaches the roof:
   it keeps shooting and never hides).
+
+[design] With NVF_FIGHT_INDEX enabled, each target has a chain of gunmen in
+fighter table order. Changing arms or targets rebuilds those links. Flight
+and the first shot are checked on the current turn. The lookup tables keep
+their storage, except for places whose iteration order breaks ties. Each
+line of fire needs only one direction. Set NVF_FIGHT_INDEX=0 for the scans.
