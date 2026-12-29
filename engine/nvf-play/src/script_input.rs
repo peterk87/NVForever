@@ -4,6 +4,12 @@
 //! (`fnv_game::script_input`), the keys scripts disabled go to [`ScriptBlocked`] (which
 //! `bindings::ControlInput` leaves out, so the player's controls ignore them), and the
 //! keys scripts tapped are pressed for one frame.
+//!
+//! The bindings are turned into the extender's codes when they change, not every frame, and
+//! [`Bindings`] is written only for a script's SetControl: a write tells everything that keeps
+//! something made from the bindings to make it again. The controller's buttons are looked up for
+//! the controls scripts closed only while a script closes something. `NVF_INPUT_KEPT=0` does all of
+//! it every frame, to compare.
 
 use fnv_extender::traits::*;
 use crate::bindings::{dik_key, Binding, Bindings, Control, ControlInput, GAME_CONTROLS, GAME_INI_CONTROLS};
@@ -232,7 +238,39 @@ fn mouse_of(code: u16) -> Option<MouseButton> {
 }
 
 fn key_code(k: KeyCode) -> Option<u16> {
-    (0u8..=255).find(|&c| dik_key(c) == Some(k)).map(u16::from)
+    if !keeps() {
+        return (0u8..=255).find(|&c| dik_key(c) == Some(k)).map(u16::from);
+    }
+    // `dik_key` the other way round, made once: the first code that gives the key.
+    static CODES: std::sync::OnceLock<bevy::platform::collections::HashMap<KeyCode, u16>> = std::sync::OnceLock::new();
+    CODES
+        .get_or_init(|| {
+            let mut codes = bevy::platform::collections::HashMap::default();
+            for c in 0u8..=255 {
+                if let Some(k) = dik_key(c) {
+                    codes.entry(k).or_insert(u16::from(c));
+                }
+            }
+            codes
+        })
+        .get(&k)
+        .copied()
+}
+
+/// `NVF_INPUT_KEPT=0`: the bindings' codes and the closed controls worked out every frame,
+/// as before (module notes).
+fn keeps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_INPUT_KEPT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// What [`script_input`] keeps from frame to frame beside its taps.
+#[derive(Default)]
+struct KeptInput {
+    cursors: PhysicalCursors,
+    /// The first 28 controls' key and mouse button as the extender's codes; empty until they
+    /// are asked for after the bindings changed.
+    codes: Vec<(Option<u16>, Option<u16>)>,
 }
 
 #[cfg(test)]
@@ -374,14 +412,14 @@ fn script_input(
     mut script_held: Local<Vec<u16>>,
     console: Option<Res<crate::console::Console>>,
     physical: PhysicalMessages,
-    mut cursors: Local<PhysicalCursors>,
+    mut kept: Local<KeptInput>,
     (play, paused, pages, mut menu_pad, mut map_confirm): MenuNow,
 ) {
     // Last frame's taps end, except where the player's own press holds the input now
     // [design, #7548]: a tap of a key the player already held never joins `tapped` (below),
     // and a real press of a tapped key in the frame since keeps it down until the real
     // key-up, which Bevy applies itself.
-    let down = physical_downs(&physical, &mut cursors);
+    let down = physical_downs(&physical, &mut kept.cursors);
     for c in tapped.drain(..).filter(|c| !down.contains(c)) {
         release(c, &mut keys, &mut mouse);
     }
@@ -394,6 +432,10 @@ fn script_input(
         if event.y > 0.0 { wheel_codes[0] = true; }
         else if event.y < 0.0 { wheel_codes[1] = true; }
     }
+    // Before the return below: a change made while no game runs is only told in this frame.
+    if bindings.as_ref().is_some_and(|b| b.is_changed()) {
+        kept.codes.clear();
+    }
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let top_menu = rt.game.top_menu();
     let input = &mut rt.game.input;
@@ -402,8 +444,13 @@ fn script_input(
     for c in script_held.drain(..).filter(|c| !input.script_held.contains(c)) {
         release(c, &mut keys, &mut mouse);
     }
-    // SetControl's changes reach the player's controls first.
-    if let Some(b) = bindings.as_deref_mut() {
+    // SetControl's changes reach the player's controls first. Without one the bindings are
+    // only read: taking them to write would mark them changed in every frame.
+    if let Some(b) = bindings.as_mut().filter(|_| !input.rebinds.is_empty() || !keeps()) {
+        kept.codes.clear();
+        if !keeps() {
+            b.set_changed();
+        }
         for (c, mouse, code) in std::mem::take(&mut input.rebinds) {
             let Some(&(control, _, _)) = GAME_CONTROLS.get(c) else { continue };
             let old = b.get(control);
@@ -428,11 +475,22 @@ fn script_input(
         .filter_map(|(pressed, code)| pressed.then_some(code)));
     if let Some(b) = bindings.as_deref() {
         // The engine's controls are the extender's 0–27, in the same order.
-        input.bindings = GAME_CONTROLS[..GAME_INI_CONTROLS].iter().map(|(c, _, _)| {
-            let bind = b.get(*c);
-            (bind.key.and_then(key_code), bind.mouse.and_then(mouse_code))
-        }).collect();
-        input.key_words = Some(key_words(b));
+        if kept.codes.is_empty() {
+            kept.codes = GAME_CONTROLS[..GAME_INI_CONTROLS].iter().map(|(c, _, _)| {
+                let bind = b.get(*c);
+                (bind.key.and_then(key_code), bind.mouse.and_then(mouse_code))
+            }).collect();
+            // The names of the keys carry a copy of the bindings: made anew with the codes.
+            input.key_words = None;
+        }
+        // Compared, not only copied after a change: a new or loaded game has none yet, and
+        // SetControl writes the script's side itself.
+        if input.bindings != kept.codes {
+            input.bindings.clone_from(&kept.codes);
+        }
+        if input.key_words.is_none() {
+            input.key_words = Some(key_words(b));
+        }
     }
     // Before taps/holds below alter engine keys: use the published input snapshot,
     // selected device and the same controller binding reader as ControlInput.
@@ -491,11 +549,13 @@ fn script_input(
     blocked.pad_buttons = rt.game.jip2.told.pad.disabled_buttons;
     blocked.pad_triggers = rt.game.jip2.told.pad.disabled_triggers;
     blocked.pad_sticks = rt.game.jip2.told.pad.disabled_sticks;
-    input.pad_closed = bindings.as_deref().map_or(0, |b| {
+    // With nothing closed no control is, whatever its buttons: they are not looked up.
+    let closes = !keeps() || !blocked.controls.is_empty() || blocked.pad_buttons != 0 || blocked.pad_triggers.contains(&true);
+    input.pad_closed = bindings.as_deref().filter(|_| closes).map_or(0, |b| {
         GAME_CONTROLS.iter().take(fnv_game::script_input::CONTROLS).enumerate()
             .fold(0, |mask, (c, (control, _, _))| mask | (u32::from(crate::bindings::script_closes_pad(b, &blocked, *control)) << c))
     });
-    if let Some(b) = bindings.as_deref() {
+    if let Some(b) = bindings.as_deref().filter(|_| closes || !blocked.pad_latched.is_empty()) {
         let down = |x: GamepadButton| pads.iter_without_script_block().any(|g| g.pressed(x) || g.just_released(x));
         let latched = std::mem::take(&mut blocked.pad_latched);
         blocked.pad_latched = GAME_CONTROLS.iter().map(|(c, _, _)| *c).filter(|&c| {
@@ -1818,6 +1878,93 @@ End)"#,
         assert_eq!(heard(&mut app), ["Press K now"]);
         app.world_mut().resource_mut::<Bindings>().device = InputDevice::Controller;
         assert_eq!(heard(&mut app), ["Press RB now"]);
+    }
+
+    /// In how many frames a later system was told that the bindings changed.
+    #[derive(Resource, Default)]
+    struct Told(u32);
+
+    fn bindings_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Bindings>()
+            .init_resource::<ScriptBlocked>()
+            .init_resource::<Told>()
+            .add_message::<MouseWheel>()
+            .insert_resource(ScriptState::over_no_plugins())
+            .add_systems(PreUpdate, script_input)
+            .add_systems(Update, |b: Res<Bindings>, mut told: ResMut<Told>| told.0 += u32::from(b.is_changed()));
+        app
+    }
+
+    /// The keys the scripts read for controls 0 to 27, and those the bindings have now.
+    fn script_keys(app: &App) -> (Vec<Option<u16>>, Vec<Option<u16>>) {
+        let b = app.world().resource::<Bindings>();
+        let input = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.input;
+        (
+            input.bindings.iter().map(|x| x.0).collect(),
+            GAME_CONTROLS[..GAME_INI_CONTROLS].iter().map(|(c, _, _)| b.get(*c).key.and_then(|k| (0u8..=255).find(|&n| dik_key(n) == Some(k))).map(u16::from)).collect(),
+        )
+    }
+
+    #[test]
+    fn bindings_nothing_changed_are_not_written_and_every_change_reaches_the_scripts() {
+        let mut app = bindings_app();
+        app.update();
+        let (told, now) = script_keys(&app);
+        assert_eq!(told, now);
+        assert_eq!(told.len(), GAME_INI_CONTROLS);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<Told>().0, 1, "changed when they were put in, not since");
+
+        // The player binds Activate anew.
+        app.world_mut().resource_mut::<Bindings>().set(Control::Activate, Binding { key: Some(KeyCode::KeyG), mouse: None });
+        app.update();
+        let (told, now) = script_keys(&app);
+        assert_eq!((told[5], &told), (Some(0x22), &now));
+
+        // A script does (SetControl 5 48): the player's controls have it, and it is told.
+        let before = app.world().resource::<Told>().0;
+        {
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut state.rt.as_mut().unwrap().game;
+            fnv_game::script_input::call(&mut game.input, "setcontrol", &[XVal::Num(5.0), XVal::Num(48.0)]);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<Bindings>().get(Control::Activate).key, Some(KeyCode::KeyB));
+        assert_eq!(script_keys(&app).0[5], Some(48));
+        assert_eq!(app.world().resource::<Told>().0, before + 1);
+
+        // A game loaded in its place starts without any.
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.input.bindings.clear();
+        app.update();
+        let (told, now) = script_keys(&app);
+        assert_eq!(told, now);
+    }
+
+    #[test]
+    fn a_binding_changed_while_no_game_runs_reaches_the_game_that_starts_later() {
+        let mut app = bindings_app();
+        app.update();
+        let rt = app.world_mut().resource_mut::<ScriptState>().rt.take();
+        app.world_mut().resource_mut::<Bindings>().set(Control::Activate, Binding { key: Some(KeyCode::KeyG), mouse: None });
+        app.update();
+        app.update();
+        app.world_mut().resource_mut::<ScriptState>().rt = rt;
+        app.update();
+        let (told, now) = script_keys(&app);
+        assert_eq!((told[5], &told), (Some(0x22), &now));
+    }
+
+    #[test]
+    fn a_key_s_code_is_the_first_that_gives_the_key() {
+        for k in (0u8..=255).filter_map(dik_key) {
+            assert_eq!(key_code(k), (0u8..=255).find(|&c| dik_key(c) == Some(k)).map(u16::from), "{k:?}");
+        }
+        assert_eq!(key_code(KeyCode::F24), None);
     }
 
     #[test]
