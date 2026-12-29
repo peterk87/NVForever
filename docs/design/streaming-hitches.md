@@ -347,6 +347,16 @@ uGridsToLoad=5).
   too. Blocks now have a quarter of the budget for themselves when terrain has spent it
   (`BLOCK_SHARE`, 1 ms at 60 fps) [design]: 4-5 frames in a row, with the same frame times
   within their spread, fourteen flights each in turns [observed, 2026-12-29].
+- Done: an object block with a loaded cell in it was split by cell on the main thread, in the
+  frame the cell came, and all its parts were despawned and spawned anew each time one of its
+  cells came, was fully drawn or went: up to 6.4 ms of a frame in play [observed: the
+  per-frame logs of seven play sessions]. The split runs on the read pool now
+  (`lod::BlockSplits`), ahead for the squares beside the drawn cells, whose meshes are then on
+  the GPU before a cell needs them; a block that is not split yet stays drawn whole while the
+  cell is still hidden, and is split on the main thread as before if the cell begins to show.
+  A block already drawn by cell changes only the parts of the cells that changed
+  (`lod::change_cells`), with the same fades. Up to a few squares' blocks more are held
+  split than before [design]. `NVF_LOD_SPLIT_AHEAD=0`: as before.
 
 Where a player's long frame went is in the `hitch` event of their report (#3043,
 [player-reports.md](player-reports.md) §4.4: the threads' stages, streaming, path searches,
