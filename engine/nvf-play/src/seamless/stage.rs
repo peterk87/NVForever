@@ -21,6 +21,10 @@
 //!     ([`score`]: frame-local `n` in (0, [`STAGE_NEAR`]], `|u| <= n + half width`), with
 //!     nothing more than [`RAY_SLACK`] before the opening on the ray from the eye to its
 //!     centre (`PhysState::ray`; the door itself, actors and dynamic bodies left out);
+//!   - and the player is not just running past it ([`heads_for`]): slower than [`SLOW`], or
+//!     on a course that comes within [`HEAD_MISS`] of the opening's nearest point. Staging a place
+//!     and releasing it again cost frames, spent for nothing on a door beside the road. A door
+//!     left out leaves the choice to the others: a farther one the player runs to, or none;
 //!   - the nearest candidate is staged; one that is [`NEARER`] of the staged door's distance
 //!     or less for [`DWELL`] seconds takes its place ([`choose`]);
 //!   - the staged place is released when the eye has been past [`STAGE_FAR`] of its door for
@@ -75,6 +79,15 @@ pub const DWELL: f32 = 0.5;
 /// The ray from the eye to the opening's centre may stop this much before it (the door's
 /// frame, a step, the leaf's own thickness) [design, #5771].
 pub const RAY_SLACK: f32 = 64.0;
+/// Slower than this (game units a second, over the ground) the player counts as standing at
+/// every door around: walking (87) and sneaking (198) are under it, running forwards (344) or
+/// backwards (273) over it (`crate::player::MoveSpeeds::OBSERVED`) [design].
+pub const SLOW: f32 = 200.0;
+/// The eye heads for a door when its course passes this close to the opening, edge to edge
+/// (game units, over the ground): a little over the reach of E
+/// (`crate::activate::pick::REACH`, 150), so a door that can be used from where the player runs
+/// counts [design].
+pub const HEAD_MISS: f32 = 160.0;
 /// Doors further than this from the eye (game units, to the door's position) are not weighed:
 /// no opening of theirs can be within [`STAGE_NEAR`] [design, #5771].
 const REACH: f32 = STAGE_NEAR + 256.0;
@@ -93,6 +106,34 @@ pub(super) fn build(app: &mut App) {
 pub fn score(f: &DoorFrame, eye: [f32; 3]) -> Option<f32> {
     let [u, n, _] = f.local(eye);
     (n > 0.0 && n <= STAGE_NEAR && u.abs() <= n + f.half_width).then(|| distance(f, eye))
+}
+
+fn weigh(f: &DoorFrame, eye: [f32; 3], velocity: [f32; 2]) -> Option<f32> {
+    score(f, eye).filter(|_| heads_for(f, eye, velocity))
+}
+
+/// Whether the eye, moving at `v` (game x, y a second), stands at the opening or heads for it:
+/// slower than [`SLOW`], or within [`HEAD_MISS`] of the opening's nearest point now or further
+/// along its course.
+pub fn heads_for(f: &DoorFrame, eye: [f32; 3], v: [f32; 2]) -> bool {
+    let s2 = v[0] * v[0] + v[1] * v[1];
+    if s2 < SLOW * SLOW {
+        return true;
+    }
+    // Over the ground in the door's frame: the opening lies at `n` 0, a half width to each side.
+    let [u, n, _] = f.local(eye);
+    let along = f.u();
+    let (vu, vn) = (v[0] * along[0] + v[1] * along[1], v[0] * f.n[0] + v[1] * f.n[1]);
+    if n * vn < 0.0 && (u - vu * n / vn).abs() <= f.half_width {
+        return true; // the course goes through the opening
+    }
+    // Else it is nearest to the opening where the eye is now or beside one of the two edges.
+    let now = (u.abs() - f.half_width).max(0.0).hypot(n);
+    let beside = |edge: f32| {
+        let t = (((edge - u) * vu - n * vn) / s2).max(0.0);
+        (u + vu * t - edge).hypot(n + vn * t)
+    };
+    now.min(beside(f.half_width)).min(beside(-f.half_width)) <= HEAD_MISS
 }
 
 /// The eye's distance to the centre of the opening.
@@ -405,6 +446,7 @@ pub fn stage(
         return;
     }
     let eye = player.eye();
+    let velocity = phys.player.as_ref().map_or([0.0; 2], |c| c.velocity);
     let mut have = None;
     if let Some((door, dist, was)) = staged.place.as_ref().map(|s| (s.link.door, distance(&s.link.near, eye), s.away_since)) {
         let mut away_since = was;
@@ -435,7 +477,7 @@ pub fn stage(
         }
         let Some(link) = built.entry(door).or_insert_with(|| stageable(&sim, &d, here, door).and_then(Result::ok)) else { continue };
         if sim.present(door) && sim.present(link.partner) && !staged.declined.contains(&link.dest) && !sim.world.locked_against(FormId::PLAYER_REF, FormId(door)) {
-            scored.extend(score(&link.near, eye).map(|s| (s, door)));
+            scored.extend(weigh(&link.near, eye, velocity).map(|s| (s, door)));
         }
     }
     scored.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -474,6 +516,92 @@ mod tests {
         assert!(blocked(Some(300.0 - RAY_SLACK - 1.0), 300.0), "a wall before the opening");
         let hatch = marker_frame([10.0, 20.0, 0.0], [std::f32::consts::FRAC_PI_2, 0.0, 0.0], [10.0, 120.0, -60.0]);
         assert!(score(&hatch, [10.0, 170.0, 50.0]).is_some() && score(&hatch, [10.0, -130.0, 50.0]).is_none());
+    }
+
+    /// A door counts while the player stands, walks or sneaks near it, or runs towards it, but
+    /// not while they run past out of reach of it; turning towards it or slowing down, it
+    /// counts again.
+    #[test]
+    fn a_door_the_player_runs_past_is_not_weighed() {
+        use crate::player::{MoveSpeeds, BACK_SPEED_FRACTION, SNEAK_SPEED_FRACTION};
+        let MoveSpeeds { walk, run } = MoveSpeeds::OBSERVED;
+        assert!(walk < SLOW && run * SNEAK_SPEED_FRACTION < SLOW && run * BACK_SPEED_FRACTION > SLOW);
+        // A door facing north, its opening centred at the origin; the road runs past it from
+        // east to west, 300 units in front of it.
+        let f = frame([0.0; 3], 0.0);
+        let road = [250.0, 300.0, 112.0];
+        assert!(score(&f, road).is_some(), "weighed by its place alone");
+        assert!(heads_for(&f, road, [0.0, 0.0]), "standing");
+        assert!(heads_for(&f, road, [-walk, 0.0]), "walking past");
+        assert!(heads_for(&f, road, [-run * SNEAK_SPEED_FRACTION, 0.0]), "sneaking past");
+        assert!(!heads_for(&f, road, [-run, 0.0]), "running past");
+        assert!(!heads_for(&f, road, [-run * BACK_SPEED_FRACTION, 0.0]), "running past backwards");
+        assert!(!heads_for(&f, road, [run, 0.0]), "running away");
+        assert!(!heads_for(&f, road, [-run * crate::sprint::SPRINT_SPEED, 0.0]), "sprinting past");
+        // Off the road and up to the door.
+        let len = 250.0f32.hypot(300.0);
+        let to_door = [-250.0 / len, -300.0 / len];
+        assert!(heads_for(&f, road, to_door.map(|d| d * run)), "running at it");
+        assert!(heads_for(&f, road, to_door.map(|d| d * run * crate::sprint::SPRINT_SPEED)), "sprinting at it");
+        // From as far as a door is weighed, a course a little off the opening counts.
+        let far = [0.0, STAGE_NEAR, 112.0];
+        let aside = |miss: f32| [miss / STAGE_NEAR.hypot(miss) * run, -STAGE_NEAR / STAGE_NEAR.hypot(miss) * run];
+        assert!(heads_for(&f, far, aside(HEAD_MISS)) && !heads_for(&f, far, aside(HEAD_MISS * 1.5)));
+        // Within reach of E it counts whichever way the player runs.
+        for v in [[run, 0.0], [-run, 0.0], [0.0, run], [0.0, -run]] {
+            assert!(heads_for(&f, [0.0, crate::activate::pick::REACH, 112.0], v), "{v:?}");
+        }
+    }
+
+    /// Two doors compete: a house beside the road, the nearer one, and a barn the road leads
+    /// to. Standing or walking, the house wins. Running along the road the barn does, running
+    /// the other way neither, and a far side already staged is not replaced by the house's
+    /// until the player slows down.
+    #[test]
+    fn a_nearer_door_run_past_leaves_the_choice_to_the_others() {
+        use crate::player::MoveSpeeds;
+        const HOUSE: u32 = 1;
+        const BARN: u32 = 2;
+        let MoveSpeeds { walk, run } = MoveSpeeds::OBSERVED;
+        let eye = [250.0, 300.0, 112.0];
+        let doors = [(HOUSE, frame([0.0; 3], 0.0)), (BARN, frame([-500.0, 300.0, 0.0], std::f32::consts::FRAC_PI_2))];
+        let best = |velocity: [f32; 2]| doors.iter().filter_map(|(door, f)| weigh(f, eye, velocity).map(|d| (*door, d))).min_by(|a, b| a.1.total_cmp(&b.1));
+        let door = |velocity: [f32; 2]| best(velocity).map(|(door, _)| door);
+        assert_eq!(door([0.0, 0.0]), Some(HOUSE), "standing");
+        assert_eq!(door([-walk, 0.0]), Some(HOUSE), "walking to the barn");
+        assert_eq!(door([-run, 0.0]), Some(BARN), "running to the barn");
+        assert_eq!(door([run, 0.0]), None, "running the other way");
+
+        let barn = best([-run, 0.0]);
+        assert!(replaces(barn.unwrap().1, best([0.0, 0.0]).unwrap().1), "near enough to replace the barn");
+        let mut dwell = None;
+        for (at, velocity) in [(0.0, [-run, 0.0]), (DWELL, [-run, 0.0]), (2.0 * DWELL, [run, 0.0])] {
+            assert_eq!(choose(barn, best(velocity), &mut dwell, at), None, "running, at {at} s");
+        }
+        assert_eq!(choose(barn, best([-walk, 0.0]), &mut dwell, 3.0 * DWELL), None, "slower: the dwell starts");
+        assert_eq!(choose(barn, best([-walk, 0.0]), &mut dwell, 4.0 * DWELL), Some(HOUSE));
+    }
+
+    /// The opening counts from edge to edge, not by its middle: E reaches a door from beside
+    /// it too, so within reach of an edge it counts whichever way the player runs, and a wide
+    /// one counts wherever the course goes through it.
+    #[test]
+    fn a_door_counts_from_edge_to_edge() {
+        let run = crate::player::MoveSpeeds::OBSERVED.run;
+        let f = frame([0.0; 3], 0.0);
+        assert!((90.0f32 - f.half_width).hypot(140.0) < crate::activate::pick::REACH && 90.0f32.hypot(140.0) > HEAD_MISS);
+        for x in [-90.0, 90.0] {
+            for v in [[run, 0.0], [-run, 0.0], [0.0, run], [0.0, -run]] {
+                assert!(heads_for(&f, [x, 140.0, 112.0], v), "at {x}, running {v:?}");
+            }
+        }
+        // Out of reach of the nearer edge it counts on the way there, not on the way off.
+        let beside = [120.0, 155.0, 112.0];
+        assert!(heads_for(&f, beside, [-run, 0.0]) && heads_for(&f, beside, [0.0, -run]));
+        assert!(!heads_for(&f, beside, [run, 0.0]) && !heads_for(&f, beside, [0.0, run]));
+        let gate = DoorFrame { half_width: 400.0, ..f };
+        assert!(heads_for(&gate, [250.0, 600.0, 112.0], [0.0, -run]), "through a wide gate, off its middle");
+        assert!(!heads_for(&f, [250.0, 600.0, 112.0], [0.0, -run]), "past a narrow door there");
     }
 
     /// #5771: the nearest door is staged at once; another replaces it only after being a
