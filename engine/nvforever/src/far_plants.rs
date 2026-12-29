@@ -12,9 +12,9 @@
 //! | `meshes` | 5,120 | leaf meshes without the cards the shader drops there ([`LEAF_TIERS`]) |
 //! | `card` | 5,120, once a plant is 44 pixels high | the whole plant as one card with its picture (tree_far.rs); not under Physical lighting |
 //!
-//! The distances and shares are [design], chosen by eye. Nearer plants are drawn as before, and
-//! the sun's shadow maps keep every leaf card at any distance; far wood casts the shadow of its
-//! lighter shape.
+//! | `shadows` | sun cascades above 1.92 units per texel | thin and enlarge leaf cards |
+//!
+//! The distances and shares are [design]. Far wood casts the shadow of its lighter shape.
 //!
 //! Distances are from the nearest camera that draws the loaded place ([`Cameras`]).
 //!
@@ -56,10 +56,11 @@ pub struct Parts {
     /// Never without `leaves`: the meshes lack the cards which that part's shader drops.
     pub meshes: bool,
     pub card: bool,
+    pub shadows: bool,
 }
 
 impl Parts {
-    const ALL: Parts = Parts { leaves: true, bark: true, meshes: true, card: true };
+    const ALL: Parts = Parts { leaves: true, bark: true, meshes: true, card: true, shadows: true };
 }
 
 /// The run's state, decided once.
@@ -86,7 +87,7 @@ fn decide(aid: Option<&str>, stored: Option<bool>) -> Parts {
         Some("0") => Parts::default(),
         Some(names) if !names.is_empty() => {
             let has = |n: &str| names.split(',').any(|p| p.trim().eq_ignore_ascii_case(n));
-            Parts { leaves: has("leaves") || has("meshes"), bark: has("bark"), meshes: has("meshes"), card: has("card") }
+            Parts { leaves: has("leaves") || has("meshes"), bark: has("bark"), meshes: has("meshes"), card: has("card"), shadows: has("shadows") }
         }
         _ if stored == Some(true) => Parts::ALL,
         _ => Parts::default(),
@@ -474,6 +475,7 @@ mod tests {
         assert_eq!(decide(Some("bark, leaves"), None), Parts { leaves: true, bark: true, ..off });
         assert_eq!(decide(Some("meshes"), None), Parts { leaves: true, meshes: true, ..off }, "never the meshes alone");
         assert_eq!(decide(Some("card"), None), Parts { card: true, ..off });
+        assert_eq!(decide(Some("shadows"), None), Parts { shadows: true, ..off });
         assert_eq!(decide(Some("grass"), Some(true)), off, "no part's name");
         assert_eq!(parts(), off, "a test draws every plant in full");
     }

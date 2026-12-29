@@ -109,13 +109,23 @@ fn card_hash(p: vec3<f32>) -> f32 {
 }
 
 // How many times as large the leaf card at `local` is drawn, on the tree at `origin` (world):
-// 1 near, 0 when it is dropped. Views without perspective keep every card: the sun's shadow
-// cascades and the minimap.
-@if(!TREE_THIN)
+// 1 near, 0 when it is dropped. Only sun cascades use texel size.
+// [design] 2.4 / 1.25 = 1.92 game units per texel before the first card shrinks.
+const THIN_TEXEL: f32 = 2.4;
+@if(NVF_SHADOW_THIN)
+fn card_keep(local: vec3<f32>, origin: vec3<f32>) -> f32 {
+    let whole = 1.0 / (1.0 - THIN_EDGE);
+    let f = clamp(THIN_TEXEL * 0.5 * view.viewport.z * abs(view.clip_from_view[0][0]), THIN_MIN, whole);
+    if f >= whole {
+        return 1.0;
+    }
+    return saturate((f - card_hash(local)) / (THIN_EDGE * f)) / sqrt(min(f, 1.0));
+}
+@if(!TREE_THIN && !NVF_SHADOW_THIN)
 fn card_keep(local: vec3<f32>, origin: vec3<f32>) -> f32 {
     return 1.0;
 }
-@if(TREE_THIN)
+@if(TREE_THIN && !NVF_SHADOW_THIN)
 fn card_keep(local: vec3<f32>, origin: vec3<f32>) -> f32 {
     if view.clip_from_view[3][3] == 1.0 {
         return 1.0;

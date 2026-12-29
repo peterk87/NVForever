@@ -2624,10 +2624,10 @@ graphics preset leaves the switch off. Enhanced turns it on.
   distance, all from the player's own files: from 3,072 game units with fewer and larger leaf
   cards, from 4,500 with fewer triangles in the same branches, from 5,120 with smaller leaf
   meshes, and there, once a plant is about 44 pixels high, as one flat card with its picture
-  (never under Physical lighting). Nearer plants do not change, and shadows keep every leaf
-  card. Through a scope far plants look a little sparser. Off by default and in every preset.
+  (never under Physical lighting). Sun cascades above 1.92 units per texel use fewer,
+  larger leaf cards. Lamp shadows keep every card. Through a scope far plants look a little sparser. Off by default and in every preset.
   Read once at the start, so a change applies at the next start. The test aid `NVF_FAR_PLANTS`
-  (`1` on, `0` off, or some of `leaves,bark,meshes,card`) overrides the saved row for a run.
+  (`1` on, `0` off, or some of `leaves,bark,meshes,card,shadows`) overrides the saved row for a run.
 - Registered in `engine/nvforever/src/far_plants.rs`
 
 ### `smooth-terrain`: Smooth terrain

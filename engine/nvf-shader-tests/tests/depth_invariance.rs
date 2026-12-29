@@ -105,6 +105,7 @@ fn production_grass_and_tree_positions_are_invariant_in_both_passes() {
         ("nvforever/tree.wesl", &[][..]),
         ("nvforever/tree.wesl", &["TREE_LEAVES"][..]),
         ("nvforever/tree.wesl", &["TREE_LEAVES", "TREE_THIN", "VERTEX_UVS_A", "VERTEX_UVS_B"][..]),
+        ("nvforever/tree.wesl", &["TREE_LEAVES", "NVF_SHADOW_THIN", "VERTEX_UVS_A", "VERTEX_UVS_B"][..]),
         ("nvforever/tree.wesl", &["TREE_BILLBOARD"][..]),
         // A far tree on one card (tree_far.rs).
         ("nvforever/tree.wesl", &["TREE_FAR", "VERTEX_UVS_A", "VERTEX_UVS_B"][..]),

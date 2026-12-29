@@ -8,7 +8,7 @@ use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::NoAutoAabb;
 use bevy::ecs::system::SystemParam;
 use bevy::mesh::MeshVertexBufferLayoutRef;
-use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MeshPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::shader::ShaderRef;
@@ -17,6 +17,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::far_plants;
+
+/// [design] Allow for larger cards in the second sun cascade when avoiding self-shadow.
+const SHADOW_GROWTH: f32 = 1.5;
+
+fn shadow_thin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    far_plants::parts().shadows && *ON.get_or_init(|| std::env::var("NVF_SHADOW_THIN").map_or(true, |v| v.trim() != "0"))
+}
+
 use crate::tree_far;
 use crate::world::WorldData;
 
@@ -127,7 +136,9 @@ impl MaterialExtension for LeafCards {
         let far = key.bind_group_data.far;
         descriptor.vertex.shader_defs.push(if far { "TREE_FAR" } else { "TREE_LEAVES" }.into());
         // Fewer, larger cards with distance (Lighter distant plants).
-        if !far && far_plants::parts().leaves {
+        if !far && key.mesh_key.contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO) && shadow_thin() {
+            descriptor.vertex.shader_defs.push("NVF_SHADOW_THIN".into());
+        } else if !far && far_plants::parts().leaves {
             descriptor.vertex.shader_defs.push("TREE_THIN".into());
         }
         // Trees fade in and out with their cells (fade.rs).
@@ -581,7 +592,7 @@ fn build(
         debug!("{}: leaf cards cut to {:.0} % of their area", rec.model, 100.0 * kept_area / whole_area.max(1e-6));
         LEAF_AREA.lock().unwrap_or_else(|e| e.into_inner()).add(whole_area, kept_area);
         let aabb = bounds(pos.iter().copied(), reach + sway);
-        let crown = crown_sphere(cards.iter().map(|c| c.1), reach);
+        let crown = crown_sphere(cards.iter().map(|c| c.1), if shadow_thin() { SHADOW_GROWTH * reach } else { reach });
         let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nor);
