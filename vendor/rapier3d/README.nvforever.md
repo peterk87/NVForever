@@ -4,7 +4,7 @@
 `033e2edc815d61ab97bd74ed5d1cbea5ebe575218774a7cfedbd3551f0033317`.
 Its published VCS metadata names `475caa3ff4646fd9a796b67d14116256f4962bc7`
 and records `dirty: true`; the package checksum identifies the exact published
-source. All 326 published files are retained. Only the five Rust files listed
+source. All 326 published files are retained. Only the Rust files listed
 below differ from that package, each with a modification notice. The standard
 Apache-2.0 LICENSE text is retained unchanged from the earlier vendored baseline.
 No global Cargo registry source is modified.
@@ -47,6 +47,18 @@ repair the lifecycle of this supported step:
   may sleep, and its bodies fall for a step meanwhile [observed: fnv-phys test
   `what_lies_on_a_disabled_loose_support_does_not_move_at_all`]. NVForever uses it for a
   reference that is disabled (docs/spec-notes/physics.md §4.3.1).
+
+[design] A pair without contacts, which changes results
+(`src/geometry/narrow_phase/pair_update.rs`, `src/geometry/contact_pair.rs`): the published
+step takes over a pair's last contact result while the two have not come nearer than a
+distance, the prediction distance for a pair without contacts. All that is known of such a
+pair is that it was farther apart than that. A body falling at 80 units a second could be 1.5
+units over a floor at one step, be passed over at the next, 1.3 units nearer, and be through
+the floor at the one after; a card less than a unit thick then has its middle under the mesh,
+and is pushed down. For a pair of a moving and a fixed body the distance it may go in
+the coming step is counted too now (`may_meet`), so it is looked at before it can meet. Two
+moving bodies are left as published. `crates/fnv-phys/tests/keep_sides.rs`,
+`a_falling_card_meets_the_floor_before_it_is_through`.
 
 [implementation evidence] Compared with the exact official 0.36.0 package,
 0.36.1 changes only published VCS/package-version metadata, its internal lock's

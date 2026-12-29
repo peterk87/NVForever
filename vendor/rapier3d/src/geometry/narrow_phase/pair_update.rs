@@ -1,3 +1,4 @@
+// Modified by NVForever: a pair without contacts is looked at again before it can meet; see README.nvforever.md.
 //! The per-pair contact-update kernel shared by `compute_contacts`' serial and
 //! parallel dispatch paths: contact recycling, pair filtering, manifold
 //! computation, solver-contact generation, and begin/end-touch bookkeeping.
@@ -142,7 +143,26 @@ pub(super) fn process_pair(
                             &co2.pos.rotation,
                         ));
 
-                if drift <= state.max_drift && rot_cos > 0.98 {
+                // NVForever: a pair without contacts is only known to be farther apart than
+                // the prediction distance. Against something fixed, which nothing else would
+                // keep a body from passing, what is left of that distance after the drift
+                // has to hold for the step to come too: a fast body is otherwise through in
+                // that step, with no contact found.
+                let may_meet = state.apart && {
+                    let motion = |co: &crate::geometry::Collider| match co.parent {
+                        Some(p) if !bodies[p.handle].is_fixed() => {
+                            let rb = &bodies[p.handle];
+                            Some(rb.ccd.max_point_velocity(&rb.vels, rb.mprops.max_extent()) * dt)
+                        }
+                        _ => None,
+                    };
+                    match (motion(co1), motion(co2)) {
+                        (Some(m), None) | (None, Some(m)) => drift + m > state.max_drift,
+                        _ => false,
+                    }
+                };
+
+                if drift <= state.max_drift && rot_cos > 0.98 && !may_meet {
                     // Recycling can't change the qualified-manifold count: only recompute
                     // a count-cleared hint (pair slept, or state was deserialized).
                     // SAFETY: each pair is processed at most once per update (disjoint slots).
@@ -722,7 +742,8 @@ pub(super) fn process_pair(
             // A pair without contacts has an (unknown) separation larger than
             // the prediction distance. Cap its recycle window by the
             // prediction distance so an incoming contact can't be missed.
-            let max_drift = if rigid.has_any_active_contact() {
+            let apart = !rigid.has_any_active_contact();
+            let max_drift = if !apart {
                 contact_recycle_distance
             } else {
                 contact_recycle_distance.min(prediction_distance)
@@ -733,6 +754,7 @@ pub(super) fn process_pair(
                 rot2: co2.pos.rotation,
                 max_extent,
                 max_drift,
+                apart,
             });
         }
     }
