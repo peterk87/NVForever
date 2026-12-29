@@ -563,6 +563,13 @@ pub(crate) fn label_places(font: &Font) -> [(f32, f32); 4] {
 
 // ---- reading the game ------------------------------------------------------------------
 
+/// `NVF_SNEAK_WORD=0`: who is behind the sneak word is put into words, and the player's Health
+/// worked out by its formula, in every frame and not only where they are used, to compare.
+fn asks_only_what_is_used() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_SNEAK_WORD").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// Read what the HUD shows. Health and action points come from the script runtime's
 /// actor values; until it runs they read full.
 #[allow(clippy::too_many_arguments)]
@@ -660,8 +667,9 @@ fn gather(
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
         let why = sneaking.then(|| sneak_why(&rt.game));
         now.sneak = why.map(|w| w.0);
-        // Who is behind the word, for its log line.
-        sneak_who = why.and_then(|w| w.1).map(|who| {
+        // Who is behind the word, for its log line, which is written when the word changes.
+        let told = (now.sneak != view.sneak && now.shown) || !asks_only_what_is_used();
+        sneak_who = why.and_then(|w| w.1).filter(|_| told).map(|who| {
             let name = sim.ref_name(Some(&rt.game), who.0).map_or_else(String::new, |n| format!("{n} "));
             let place = match rt.game.world.peek(who).and_then(|s| s.cell) {
                 Some(c) if rt.game.loaded_cells.contains(&c) => "in a loaded cell".to_string(),
@@ -681,9 +689,14 @@ fn gather(
             let temporary = |g: &fnv_game::Game, code| fnv_game::functions::actor_value_temporary(g, FormId::PLAYER_REF, code);
             // The whole is base + modifiers + temporary, as the Pip-Boy's HP and the most
             // healing gives back: not the Health formula alone, which a SetActorValue's base
-            // or an ability's modifier leaves behind (#9002).
-            let fallback = rt.game.max_health(FormId::PLAYER_REF) + temporary(&rt.game, fnv_game::actor_values::HEALTH);
-            let (health, max) = fnv_game::functions::health_and_whole(&mut rt.game, FormId::PLAYER_REF).unwrap_or((fallback, fallback));
+            // or an ability's modifier leaves behind (#9002). The formula stands in when
+            // there is no such value.
+            let formula = |g: &fnv_game::Game| g.max_health(FormId::PLAYER_REF) + temporary(g, fnv_game::actor_values::HEALTH);
+            let ahead = (!asks_only_what_is_used()).then(|| formula(&rt.game));
+            let (health, max) = fnv_game::functions::health_and_whole(&mut rt.game, FormId::PLAYER_REF).unwrap_or_else(|_| {
+                let whole = ahead.unwrap_or_else(|| formula(&rt.game));
+                (whole, whole)
+            });
             let health_share = if max > 0.0 { (health / max) as f32 } else { 0.0 };
             // Log tick changes even under the console [design: smoke hud-bars-partial].
             let n = lit(health_share, PIPS);

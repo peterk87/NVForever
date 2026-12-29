@@ -540,6 +540,13 @@ impl Detection {
 /// Seconds of game time an actor the player woke stays up ([`Game::wake`]) [our choice].
 pub const WAKE_SECONDS: f64 = 30.0;
 
+/// `NVF_SNEAK_WORD=0`: who has an actor in sight is looked for among all pairs, as before
+/// [`Detections::of_target`], to compare (the same switch as `nvf_play::hud`'s).
+fn goes_by_detector() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_SNEAK_WORD").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// The latest detection of each (detector, target) pair the engine measured, and when.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Detections {
@@ -567,21 +574,39 @@ impl Detections {
         self.highest_among(target, |_| true)
     }
 
+    /// The pairs with `target`, by detector. A crowd has as many pairs as its number squared,
+    /// and the table keeps each detector's together, by target: one look-up finds a detector's
+    /// pair with `target` or, past all its others, the next detector's. The sneak word asks
+    /// this in every frame.
+    fn of_target(&self, target: FormId) -> impl Iterator<Item = (FormId, &Detection)> + '_ {
+        let quick = goes_by_detector();
+        let all = (!quick).then(|| self.pairs.iter().filter(move |((_, t), _)| *t == target).map(|((d, _), (det, _))| (*d, det)));
+        let mut from = quick.then_some(FormId(0));
+        let next = std::iter::from_fn(move || {
+            while let Some(detector) = from {
+                let (&(d, t), (det, _)) = self.pairs.range((detector, target)..).next()?;
+                // The first pair of a detector further on may lie before its pair with the target.
+                from = if d != detector && t < target { Some(d) } else { d.0.checked_add(1).map(FormId) };
+                if t == target {
+                    return Some((d, det));
+                }
+            }
+            None
+        });
+        all.into_iter().flatten().chain(next)
+    }
+
     /// The detectors `keep` accepts that have `target` in the detected band, the highest
     /// detection value first.
     pub fn detected_by(&self, target: FormId, keep: impl Fn(FormId) -> bool) -> Vec<FormId> {
-        let mut v: Vec<(FormId, f32)> = self.pairs.iter().filter(|((d, t), (det, _))| *t == target && det.band == Band::Detected && keep(*d)).map(|((d, _), (det, _))| (*d, det.value as f32)).collect();
+        let mut v: Vec<(FormId, f32)> = self.of_target(target).filter(|(d, det)| det.band == Band::Detected && keep(*d)).map(|(d, det)| (d, det.value as f32)).collect();
         v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         v.into_iter().map(|(d, _)| d).collect()
     }
 
     /// [`Detections::highest`] among the detectors `keep` accepts.
     pub fn highest_among(&self, target: FormId, keep: impl Fn(FormId) -> bool) -> Option<(FormId, Detection)> {
-        self.pairs
-            .iter()
-            .filter(|((d, t), _)| *t == target && keep(*d))
-            .max_by(|a, b| a.1 .0.value.total_cmp(&b.1 .0.value))
-            .map(|((d, _), (det, _))| (*d, *det))
+        self.of_target(target).filter(|(d, _)| keep(*d)).max_by(|a, b| a.1.value.total_cmp(&b.1.value)).map(|(d, det)| (d, *det))
     }
 
     /// Forget every pair involving `r` after unload or disable.
@@ -677,11 +702,9 @@ impl Game<'_> {
         }
         let mut out: Vec<FormId> = self
             .detection
-            .pairs
-            .iter()
-            .filter_map(|(&(detector, seen), (det, _))| {
-                (seen == target
-                    && detector != target
+            .of_target(target)
+            .filter_map(|(detector, det)| {
+                (detector != target
                     && det.band == Band::Detected
                     && !self.is_dead(detector)
                     && (detector == FormId::PLAYER_REF || self.present(detector)))
@@ -948,6 +971,36 @@ mod tests {
         d.pairs.insert((FormId(13), FormId(99)), pair(99.0, Band::Detected));
         assert_eq!(d.detected_by(me, |_| true), vec![FormId(11), FormId(10)]);
         assert_eq!(d.detected_by(me, |x| x != FormId(11)), vec![FormId(10)]);
+    }
+
+    /// Going from detector to detector finds the pairs a walk past all of them finds, in the
+    /// same order: with and without a pair with the target, before and after a detector's
+    /// others, and at both ends of the table.
+    #[test]
+    fn the_pairs_with_a_target_are_found_by_detector() {
+        let ids = [0, 1, 5, 0x14, 0x15, 900, 901, u32::MAX - 1, u32::MAX].map(FormId);
+        let mut seed = 7u32;
+        let mut roll = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 16
+        };
+        for round in 0..200 {
+            let mut d = Detections::default();
+            for detector in ids {
+                for target in ids {
+                    if roll() % 200 < round {
+                        let band = if roll() % 2 == 0 { Band::Detected } else { Band::Noticed };
+                        // Few values, so that some are the same.
+                        d.pairs.insert((detector, target), (Detection { value: f64::from(roll() % 4), band, ..Default::default() }, 0.0));
+                    }
+                }
+            }
+            for target in ids.into_iter().chain([FormId(3)]) {
+                let all: Vec<(FormId, Detection)> = d.pairs.iter().filter(|((_, t), _)| *t == target).map(|((by, _), (det, _))| (*by, *det)).collect();
+                assert_eq!(d.of_target(target).map(|(by, det)| (by, *det)).collect::<Vec<_>>(), all, "round {round}, {target}");
+                assert_eq!(d.highest(target), all.iter().copied().max_by(|a, b| a.1.value.total_cmp(&b.1.value)));
+            }
+        }
     }
 
     #[test]

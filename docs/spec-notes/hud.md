@@ -520,6 +520,11 @@ the player's cell, enabled by a script, fought the player "in no cell" and the w
 `[HIDDEN]` (player report R-F2K2KYA3); why it had no game-side cell is not known; observer
 check 9285-danger-from-script-enabled-foes]. A cell-less actor of another cell, or one
 far off, does not count (#8268 kept).
+The word is asked for in every frame it shows. Who has the player in the detected band is
+found by going from detector to detector in the table of pairs, one look-up each
+(`Detections::of_target`), not past every pair: a crowd has as many as its number squared.
+Who is behind the word is put into words only for the log's line on a change [design].
+`NVF_SNEAK_WORD=0` walks all pairs and makes the text in every frame, to compare.
 The whole rule is `Game::player_sneak_state`, which GetPCDetectionState reads too (#9519:
 Modern Minimap's red for caution showed under `[HIDDEN]`, from a neutral that only noticed
 the player; jip-traits-4.md §10).
