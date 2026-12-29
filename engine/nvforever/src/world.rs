@@ -523,7 +523,7 @@ pub fn stream(
     time: Res<Time>,
     (actor_world, sim, mut ahead, pace, seamless): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
-    loading: Option<Res<nvf_play::loading::Loading>>,
+    (loading, door): (Option<Res<nvf_play::loading::Loading>>, Option<Res<nvf_play::seamless::Staged>>),
     children: Query<&Children>,
 ) {
     // A handoff's new run loads nothing while the old run still holds its game.
@@ -589,7 +589,8 @@ pub fn stream(
     // the frame they load, as before; after it, over frames within a time budget, hidden
     // until all their references are in, then faded in (module docs of `CellSpawn`).
     let deadline = frame_start + if paced { pace.time(SPAWN_BUDGET) } else { LOADING_SCREEN_FRAME };
-    let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, pool_start, pool_travel };
+    let black = door.as_deref().and_then(|d| d.crossing).is_some_and(|c| c.black());
+    let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, pool_start, pool_travel, black, staged: false };
     let radius = streamer.radius;
     stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, ajar_doors);
     if paced {
@@ -605,6 +606,8 @@ pub fn stream(
 /// start's, which wait for the read pool ([`start_pool_cells`]).
 #[derive(Clone, Copy)]
 struct CellFrame {
+    black: bool,
+    staged: bool,
     start: std::time::Instant,
     deadline: std::time::Instant,
     budgeted: bool,
@@ -616,7 +619,7 @@ struct CellFrame {
 /// The exterior cells within `r` steps of `centre` drawn by `streamer` under `root`: those
 /// beyond one more step unloaded (faded out first), the ring beyond read ahead
 /// ([`read_ahead`]), the cells under way spawned on and the missing ones begun once their
-/// models are prepared (or after waiting [`MAX_WAIT_SECS`]), nearest first, as `frame`
+/// models are prepared (or after waiting, [`wait_over`]), nearest first, as `frame`
 /// allows; settled once every cell wanted is in. [`stream`] runs it for the current place
 /// around the camera (or a travel's arrival), [`stream_staged`] for the staged place
 /// around the far door's arrival (#5771).
@@ -638,7 +641,7 @@ fn stream_cells(
     actors: &mut Option<ActorDraw<'_, '_>>,
     ajar_doors: bool,
 ) {
-    let CellFrame { start: frame_start, deadline, budgeted, behind_screen, pool_start, pool_travel } = frame;
+    let CellFrame { start: frame_start, deadline, budgeted, behind_screen, pool_start, pool_travel, black, staged } = frame;
     streamer.centre = Some(centre);
     let want: HashSet<(i32, i32)> =
         (-r..=r).flat_map(|dx| (-r..=r).map(move |dy| (centre.0 + dx, centre.1 + dy))).collect();
@@ -759,7 +762,12 @@ fn stream_cells(
         let on_pool = (!budgeted && (pool_start || pool_travel)).then_some(pool_start);
         let done = pool_progress(models);
         let pool_wait = on_pool.map(|start| streamer.ahead.screen(start).pool_wait(frame_start, done, stream_pool_wait()));
-        let forced = !ready && wait_over(budgeted, now - since, pool_wait);
+        let forced = !ready
+            && if budgeted && !black && (staged || steps(&c) > 0) {
+                seen_wait_over(now - since, streamer.ahead.pool.idle(frame_start, done))
+            } else {
+                wait_over(budgeted, now - since, pool_wait)
+            };
         if !ready && !forced {
             // Nearer cells first: a farther one does not jump the queue.
             break;
@@ -844,6 +852,7 @@ pub fn stream_staged(
     despawn_dying_up_to(&mut commands, &mut s.dying, &children, (pace.count(DESPAWN_PER_FRAME) / 2).max(1));
     let (Some(p), Ok(root)) = (place.place.as_ref(), root.single()) else { return };
     let holding = place.crossing.is_some_and(|c| c.swapped.is_none());
+    let black = place.crossing.is_some_and(|c| c.black());
     if render.dest != Some(p.link.dest) || (!holding && (!streamer.settled || !streamer.spawning.is_empty())) || loading.is_some_and(|l| l.active()) {
         return;
     }
@@ -853,10 +862,10 @@ pub fn stream_staged(
     let mut actors = actor_world.as_deref().map(|w| (w, &mut *actor_parts, sim.as_deref().map(|s| &s.world), &mut *ahead));
     let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
     match s.interior {
-        Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64()), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors, ajar_doors),
+        Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64(), black), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors, ajar_doors),
         None => {
             let [x, y, _] = p.link.arrival.0;
-            let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, pool_start: false, pool_travel: false };
+            let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, pool_start: false, pool_travel: false, black, staged: true };
             stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, ajar_doors);
         }
     }
@@ -865,10 +874,11 @@ pub fn stream_staged(
 }
 
 /// [design, #5771] [`stream_staged`] for interior `id`: its references' models read ahead
-/// first ([`read_ahead_interior`], or waited for [`MAX_WAIT_SECS`]), then its one cell
+/// first ([`read_ahead_interior`], or waited for, [`seen_wait_over`]), then its one cell
 /// begun hidden under [`INTERIOR_KEY`] and its references spawned until `deadline` each
 /// frame; shown and settled once all are in. Never [`load_cell`], whose whole cell in one
-/// frame would be a hitch in play. `now`: real seconds ([`stream_staged`]).
+/// frame would be a hitch in play. `now`: real seconds ([`stream_staged`]); `black`: the
+/// crossing's full black hides these frames.
 #[allow(clippy::too_many_arguments)]
 fn stream_staged_interior(
     commands: &mut Commands,
@@ -876,7 +886,7 @@ fn stream_staged_interior(
     s: &mut Streamer,
     root: Entity,
     id: u32,
-    (deadline, now): (std::time::Instant, f64),
+    (deadline, now, black): (std::time::Instant, f64, bool),
     models: &mut ModelCtx,
     terrain: &mut TerrainMaterials,
     water: &mut WaterCtx,
@@ -894,7 +904,8 @@ fn stream_staged_interior(
         None => {
             let ready = read_ahead_interior(world, &mut s.ahead, id, &s.hide, models);
             let since = *s.ahead.waiting.entry(INTERIOR_KEY).or_insert(now);
-            let forced = !ready && wait_over(true, now - since, None);
+            let done = pool_progress(models);
+            let forced = !ready && if black { wait_over(true, now - since, None) } else { seen_wait_over(now - since, s.ahead.pool.idle(t0, done)) };
             if !ready && !forced {
                 return;
             }
@@ -992,6 +1003,21 @@ fn wait_over(budgeted: bool, waited: f64, pool_wait: Option<PoolWait>) -> bool {
         pool_wait.is_none_or(PoolWait::over)
     }
 }
+
+/// [`wait_over`] for cells the player does not stand in, in frames that are seen: the place
+/// behind a door while no crossing's black waits for it, and in play every cell but the
+/// player's own. What is missing far off or behind a door is not missed for a moment longer,
+/// and a model prepared on the main thread stops the picture [observed 2026-12-24: the shop
+/// behind its door drawn after [`MAX_WAIT_SECS`] while the pool was busy with the travel
+/// before, 14 models on the main thread, frames of 38, 30 and 24 ms]. So they wait as long
+/// as the pool finishes work (`idle`: seconds since it last did), at most [`SEEN_WAIT_SECS`].
+fn seen_wait_over(waited: f64, idle: f64) -> bool {
+    waited >= MAX_WAIT_SECS && idle >= MAX_WAIT_SECS || waited >= SEEN_WAIT_SECS
+}
+
+/// The longest a cell waits by [`seen_wait_over`], seconds [design: at a run, less than the
+/// way to a cell just come into the loaded square].
+const SEEN_WAIT_SECS: f64 = 10.0;
 
 /// Work the read pool has finished for the world so far: models prepared
 /// (`ModelCache::pool_completions`) and cell listings and texture warms
@@ -1257,6 +1283,8 @@ pub struct ReadAhead {
     /// The last travel's cells, waiting for the read pool behind its screen
     /// ([`travel_pool_cells`]); made anew by each travel.
     travel: StartPrep,
+    /// For the cells that wait in frames that are seen ([`seen_wait_over`]).
+    pool: PoolWatch,
     interior: Option<InteriorAhead>,
     /// Shared by reference spawning and waiting actor admission in one interior frame.
     interior_deadline: Option<std::time::Instant>,
@@ -1288,9 +1316,22 @@ struct StartPrep {
     waited: f64,
     /// The line has been logged.
     logged: bool,
-    /// The read pool's work finished when it was last seen to change ([`pool_progress`]),
-    /// and when that was.
-    progress: Option<(u64, std::time::Instant)>,
+    pool: PoolWatch,
+}
+
+/// The read pool's work finished when it was last seen to change ([`pool_progress`]), and
+/// when that was.
+#[derive(Default)]
+struct PoolWatch(Option<(u64, std::time::Instant)>);
+
+impl PoolWatch {
+    /// Seconds by `now` since the pool last finished work (`done`: [`pool_progress`] now).
+    fn idle(&mut self, now: std::time::Instant, done: u64) -> f64 {
+        if self.0.is_none_or(|(d, _)| d != done) {
+            self.0 = Some((done, now));
+        }
+        self.0.map_or(0.0, |(_, at)| now.saturating_duration_since(at).as_secs_f64())
+    }
 }
 
 impl StartPrep {
@@ -1302,15 +1343,7 @@ impl StartPrep {
     /// How long the cells have waited for the read pool by `now`, in all and since it last
     /// finished work (`done`: [`pool_progress`] now); `by_progress`: [`stream_pool_wait`].
     fn pool_wait(&mut self, now: std::time::Instant, done: u64, by_progress: bool) -> PoolWait {
-        let total = self.waited(now);
-        let at = match self.progress {
-            Some((d, at)) if d == done => at,
-            _ => {
-                self.progress = Some((done, now));
-                now
-            }
-        };
-        PoolWait { total, idle: now.saturating_duration_since(at).as_secs_f64(), by_progress }
+        PoolWait { total: self.waited(now), idle: self.pool.idle(now, done), by_progress }
     }
 
     /// One of the start's cells is drawn, its models all `ready` or not.
@@ -4360,6 +4393,23 @@ pub(crate) mod tests {
         // ...drawn once it stalls, or at the cap.
         assert!(wait_over(false, 0.0, wait(2.0, MAX_WAIT_SECS)));
         assert!(wait_over(false, 0.0, wait(POOL_WAIT_CAP_SECS, 0.0)));
+    }
+
+    /// In frames that are seen a cell waits as long as the pool finishes work, at most
+    /// [`SEEN_WAIT_SECS`]; a pool that stands still is not waited for longer than before.
+    #[test]
+    fn a_cell_in_view_waits_for_a_busy_pool() {
+        assert!(!seen_wait_over(0.5, 0.5));
+        assert!(!seen_wait_over(MAX_WAIT_SECS * 3.0, 0.1));
+        assert!(!seen_wait_over(0.5, 60.0), "a pool that had nothing to do before");
+        assert!(seen_wait_over(MAX_WAIT_SECS, MAX_WAIT_SECS));
+        assert!(seen_wait_over(SEEN_WAIT_SECS, 0.0));
+        let mut pool = PoolWatch::default();
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(pool.idle(t0, 3), 0.0);
+        assert!((pool.idle(at(900), 3) - 0.9).abs() < 1e-9);
+        assert_eq!(pool.idle(at(1000), 4), 0.0);
     }
 
     /// The pool's wait clock restarts each time it finishes work, and not otherwise;
