@@ -664,6 +664,11 @@ impl FormStore {
         store
     }
 
+    /// Whether every form is as the plugins define it: no Code Mod defines or patches one now.
+    pub fn as_authored(&self) -> bool {
+        !self.has_runtime_overlay.load(Ordering::Acquire)
+    }
+
     pub fn get(&self, id: FormId) -> Option<FormRef<'_>> {
         if self.has_runtime_overlay.load(Ordering::Acquire) {
             if let Ok(ov) = self.runtime_overlay.read() {
