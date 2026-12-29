@@ -606,13 +606,22 @@ impl Game<'_> {
     /// [`Game::ownership`] with the references' state of `world` (the engine keeps the
     /// world outside the game between script runs).
     pub fn ownership_in(&self, world: &World<'_>, r: FormId) -> Option<Ownership> {
-        if let Some(owner) = Self::ref_owner_in(world, r) {
-            return Some(Ownership { owner, rank: self.owner_rank(r), from_cell: false });
+        if let Some(own) = self.own_ownership_in(world, r) {
+            return Some(own);
         }
         let state = world.peek(r);
         let placed = world.placed.get(r)?;
         let cell = state.and_then(|s| s.cell).or(placed.cell)?;
         self.cell_ownership(cell)
+    }
+
+    /// A reference's own owner; none when it would be its cell's ([`Game::ownership`]).
+    pub fn own_ownership(&self, r: FormId) -> Option<Ownership> {
+        self.own_ownership_in(&self.world, r)
+    }
+
+    fn own_ownership_in(&self, world: &World<'_>, r: FormId) -> Option<Ownership> {
+        Self::ref_owner_in(world, r).map(|owner| Ownership { owner, rank: self.owner_rank(r), from_cell: false })
     }
 
     /// Whether `actor` (the player, or an actor reference) counts as an owner: the owner

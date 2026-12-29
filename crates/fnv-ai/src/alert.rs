@@ -1058,12 +1058,16 @@ impl Ai {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn close_in(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId, at: [f32; 3], away: f32, stop: f32) {
         let in_combat = game.awareness.state(actor).in_combat();
-        let params = self.path_params(game, actor);
-        let params = if in_combat { within(params, FIGHT_SEARCH_LIMIT) } else { params };
+        let now = game.time;
+        // No way found to this target a moment ago: hold, without searching again.
+        let retry_later = self.agents[&actor].no_way_to.is_some_and(|(t, until, _)| t == target && now < until);
+        let params = (!retry_later).then(|| {
+            let params = self.path_params(game, actor);
+            if in_combat { within(params, FIGHT_SEARCH_LIMIT) } else { params }
+        });
         let aiming = game.awareness.aiming.contains(&actor);
         let own = self.alert_speeds(actor);
         let speed = if aiming { own.walk } else { own.run * game.awareness.pace_of(actor) };
-        let now = game.time;
         // A way that ends short of an actor the AI walks does not count it out of reach,
         // only no way at all (§24): such an actor stands on the navmesh or where a script
         // put it, and its place in the game can keep the height a script gave it while
@@ -1084,21 +1088,19 @@ impl Ai {
         // Led only while it has ground to make up: at its distance it keeps there.
         let ahead = if away > stop { lead(at, drift.speed) } else { at };
         let goal = chase_goal(a.walker.feet, [ahead[0], ahead[1], at[2]], stop);
-        // No way found to this target a moment ago: hold, without searching again.
-        let retry_later = a.no_way_to.is_some_and(|(t, until, _)| t == target && now < until);
-        let point = if retry_later { None } else { nav.nearest(space, goal, 512.0).map(|(_, p)| p) };
+        let point = params.as_ref().and_then(|_| nav.nearest(space, goal, 512.0)).map(|(_, p)| p);
         (a.walker.speed, a.walk_pace) = (speed, None);
-        let path = point.and_then(|p| {
+        let path = params.as_ref().zip(point).and_then(|(params, p)| {
             let (from, to) = (Place { space, pos: a.walker.feet }, Place { space, pos: p });
             // Searched for from here before, and nothing has changed since: still no way.
-            if in_combat && self.lost_ways.knows(nav, actor, from, to, &params, now) {
+            if in_combat && self.lost_ways.knows(nav, actor, from, to, params, now) {
                 return None;
             }
-            match a.walker.go_to(nav, to, &params) {
+            match a.walker.go_to(nav, to, params) {
                 Ok(path) => Some(path.length),
                 Err(e) => {
                     if in_combat {
-                        self.lost_ways.add(nav, actor, from, to, &params, &e, now);
+                        self.lost_ways.add(nav, actor, from, to, params, &e, now);
                     }
                     None
                 }
@@ -1116,7 +1118,7 @@ impl Ai {
         // attacks from its distance (not one it does not see) that found no way, or a way
         // ending beyond that distance, twice in a row.
         let fights = game.awareness.state(actor) == State::Combat && game.awareness.engage.get(&actor).is_some_and(|e| (e.0 - stop).abs() < 1e-3);
-        if fights && !retry_later {
+        if let Some(params) = params.filter(|_| fights) {
             let why = match (point, path) {
                 // Measured from where it aimed (the target's place, led), so a target
                 // on the move does not count as out of reach.
@@ -1260,7 +1262,13 @@ impl Ai {
     /// [design, #3224]. Public so that the combat AI can ask for a post it can reach
     /// (a run from a grenade, docs/design/combat-ai.md §17.7).
     pub fn post_params(&self, game: &mut Game, actor: FormId) -> fnv_nav::PathParams {
-        within(fnv_nav::PathParams { doors: false, ..self.path_params(game, actor) }, POST_SEARCH_LIMIT)
+        // A fallback built for a particular body still considers load doors.
+        let params = if self.nav_bodies.contains_key(&actor) {
+            fnv_nav::PathParams { doors: false, ..self.path_params(game, actor) }
+        } else {
+            self.path_params_here(game, actor)
+        };
+        within(params, POST_SEARCH_LIMIT)
     }
 
     /// Go to the combat AI's `post`, or stand there facing `target` (at `at`). Returns

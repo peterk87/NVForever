@@ -552,6 +552,69 @@ impl AdmitRead<'_, '_> {
     }
 }
 
+/// Whom the conditions round an `Activate` in a script's OnActivate blocks may name
+/// ([`Guard::named`]), whatever the variables are when they are asked: what
+/// [`Game::door_script_admits`] can say for every actor without a walk through the blocks.
+/// A way is planned past every locked door of the game, and nearly none of their scripts
+/// names anybody [design].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MayName {
+    /// These, by the forms the script itself gives; none: nobody.
+    These(Vec<FormId>),
+    /// Left to the walk: a variable, `GetActionRef` or the block's own parameter names.
+    Anyone,
+}
+
+impl MayName {
+    fn of(c: &crate::data::Compiled) -> MayName {
+        use fnv_script::ir::{Arg, Stmt, Token};
+        use fnv_script::unit::RefSlot;
+        /// The conditions [`AdmitRead::walk`] may read in `body`, and whether it may come
+        /// to an `Activate`.
+        fn scan<'p>(body: &'p [Stmt], conds: &mut Vec<&'p fnv_script::ir::Expr>) -> bool {
+            let mut activates = false;
+            for st in body {
+                match st {
+                    Stmt::Call { call } => activates |= call.opcode == ACTIVATE,
+                    Stmt::If { arms, otherwise } => {
+                        for arm in arms {
+                            conds.push(&arm.cond);
+                            activates |= scan(&arm.body, conds);
+                        }
+                        activates |= otherwise.as_deref().is_some_and(|o| scan(o, conds));
+                    }
+                    Stmt::While { body, .. } | Stmt::ForEach { body, .. } => activates |= scan(body, conds),
+                    _ => {}
+                }
+            }
+            activates
+        }
+        let mut these = Vec::new();
+        for b in c.program.blocks.iter().filter(|b| b.event == event::ON_ACTIVATE) {
+            let mut conds = Vec::new();
+            if !scan(&b.body, &mut conds) {
+                continue;
+            }
+            if matches!(b.params.as_deref(), Some([Arg::Ref(_), ..])) {
+                return MayName::Anyone;
+            }
+            for t in conds.iter().flat_map(|e| &e.0) {
+                let Token::Call { call } = t else { continue };
+                match (call.opcode, call.args.first()) {
+                    (GET_ACTION_REF, _) | (IS_ACTION_REF, Some(Arg::Var(_))) => return MayName::Anyone,
+                    (IS_ACTION_REF, Some(Arg::Ref(r))) => match c.unit.slot(*r) {
+                        Some(RefSlot::Form(f)) => these.push(FormId(f)),
+                        Some(RefSlot::Local(_)) => return MayName::Anyone,
+                        Some(RefSlot::Unmapped(_)) | None => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        MayName::These(these)
+    }
+}
+
 impl Game<'_> {
     /// Whether `door`'s own OnActivate block lets `actor` through by name, read from the
     /// script without running it (docs/spec-notes/doors.md §5.3, #8055): a call of
@@ -567,9 +630,29 @@ impl Game<'_> {
         if self.activation_refused(door) {
             return false;
         }
-        let Some(unit) = self.ref_script(door).and_then(|s| self.data.enabled_script(s)) else { return false };
+        let Some(script) = self.ref_script(door) else { return false };
+        // None: a script with no OnActivate block, or one that is not enabled.
+        if self.may_name().get(&script).is_none_or(|m| matches!(m, MayName::These(t) if !t.contains(&actor))) {
+            return false;
+        }
+        self.door_script_admits_walked(actor, door, script)
+    }
+
+    /// The answer of [`Game::door_script_admits`], by a walk through `script`'s blocks.
+    fn door_script_admits_walked(&self, actor: FormId, door: FormId, script: FormId) -> bool {
+        let Some(unit) = self.data.enabled_script(script) else { return false };
         let read = AdmitRead { game: self, unit, subject: door, actor, want: Want::Activate, named_only: true, set_in_block: Vec::new(), holds_actor: Vec::new() };
         unit.program.blocks.iter().filter(|b| b.event == event::ON_ACTIVATE).any(|b| read.walk(&b.body, read.block_param(b)).0)
+    }
+
+    /// [`MayName`] of every enabled script with an OnActivate block, read once: the load
+    /// order's scripts do not change while the game holds them.
+    fn may_name(&self) -> &std::collections::HashMap<FormId, MayName> {
+        self.door_names.get_or_init(|| {
+            let scripts = self.data.scripts.keys();
+            let units = scripts.filter_map(|&s| Some((s, self.data.enabled_script(s)?)));
+            units.filter(|(_, c)| c.has_block(event::ON_ACTIVATE)).map(|(s, c)| (s, MayName::of(c))).collect()
+        })
     }
 
     /// Whether `furniture`'s own OnActivate block keeps `actor` (an NPC or creature the
