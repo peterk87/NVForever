@@ -2059,7 +2059,12 @@ impl Game<'_> {
     /// its loudness and distance [observed: same comment, job det_07b_shots].
     pub fn measure_event(&mut self, settings: &crate::detection::Settings, detector: FormId, ev: &DetectionEvent, s: &crate::detection::Situation) -> Detection {
         let pair = self.detection_pair(detector, ev.owner);
-        let mut det = settings.evaluate(&pair, s);
+        self.measure_event_pair(settings, detector, ev, s, &pair)
+    }
+
+    /// As [`Game::measure_event`], using inputs read in event order before casting hearing rays.
+    pub fn measure_event_pair(&self, settings: &crate::detection::Settings, detector: FormId, ev: &DetectionEvent, s: &crate::detection::Situation, pair: &crate::detection::Pair) -> Detection {
+        let mut det = settings.evaluate(pair, s);
         let sees = self.detection.get(detector, ev.owner).is_some_and(|d| d.seen);
         if ev.scripted && ev.level > 0.0 && det.attenuation > 0.0 && !sees {
             det.value = settings.noticed_min + 1.0;
@@ -2068,19 +2073,28 @@ impl Game<'_> {
         det
     }
 
+    /// Whether `detector` is in a state to act on what it hears.
+    fn heeds_events(&self, detector: FormId) -> bool {
+        // [design] A noise by itself does not interrupt a waiting Ambush.
+        // SetActorsAI 0: it processes no detection [documented: GECK wiki SetActorsAI].
+        !self.ai_off(detector) && self.awareness.state(detector) != State::Combat && !self.waiting_to_ambush(detector)
+    }
+
+    /// Whether `detector` may act on an event of `owner`'s if it hears it
+    /// ([`Game::hear_event`], which asks again): for the engine to ask before it casts the
+    /// ray that hearing takes. The round's other events change the answer for nobody but a
+    /// passive companion, who attacks whoever has come to fight the player's side
+    /// ([`Game::fights_the_players_side`]), as an alarmed searcher may: always true for one.
+    pub fn may_act_on_event(&mut self, detector: FormId, owner: FormId) -> bool {
+        self.heeds_events(detector) && (self.is_passive_teammate(detector) || self.would_attack(detector, owner))
+    }
+
     /// `detector` measured `ev` at `det`: one that would attack the event's owner, is not
     /// in Combat and detects it (above −20) is alarmed [documented: Category:Detection,
     /// "Actors ignore the event if they would not act aggressively toward its owner, or if
     /// they are already in Combat"]. Returns whether it was.
     pub fn hear_event(&mut self, detector: FormId, ev: &DetectionEvent, det: &Detection) -> bool {
-        // [design] A noise by itself does not interrupt a waiting Ambush.
-        // SetActorsAI 0: it processes no detection [documented: GECK wiki SetActorsAI].
-        if det.band == Band::Hidden
-            || self.ai_off(detector)
-            || self.awareness.state(detector) == State::Combat
-            || self.waiting_to_ambush(detector)
-            || !self.would_attack(detector, ev.owner)
-        {
+        if det.band == Band::Hidden || !self.heeds_events(detector) || !self.would_attack(detector, ev.owner) {
             return false;
         }
         if self.neutral_out_of_reach(detector, ev.owner, ev.at) {

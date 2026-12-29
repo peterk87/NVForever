@@ -1431,12 +1431,19 @@ fn measure(
         let evs: Vec<DetectionEvent> = g.take_detection_events().into_iter().filter(|ev| !((unseen() || g.toggles.detection_off) && ev.owner == FormId::PLAYER_REF)).collect();
         // Actors hear events; the player (first) does not take part, nor actors with
         // their AI off (SetActorsAI 0: no detection [documented: GECK wiki SetActorsAI]).
-        let mut hearers: Vec<(usize, usize, f32)> = Vec::new();
+        // Nor does anyone who would not act on the owner's noise: in a battle that is nearly
+        // everybody, and each would get a ray for every shot. The pair's detection inputs are
+        // read for them all the same: a reference first read then rolls what it carries, and
+        // the random numbers after it must not depend on who is left out here.
+        let mut hearers: Vec<(usize, usize, f32, fnv_game::detection::Pair)> = Vec::new();
         for (e, ev) in evs.iter().enumerate() {
             for (i, d) in people.iter().enumerate().skip(1) {
                 let dist = distance(d.feet, ev.at);
                 if !ai_off[i] && FormId(d.id) != ev.owner && dist <= reach {
-                    hearers.push((e, i, dist));
+                    let pair = g.detection_pair(FormId(d.id), ev.owner);
+                    if g.may_act_on_event(FormId(d.id), ev.owner) {
+                        hearers.push((e, i, dist, pair));
+                    }
                 }
             }
         }
@@ -1454,10 +1461,10 @@ fn measure(
         let asks: Vec<_> = beside.iter().map(|&(l, i, _)| (people[i].eyes, [landings[l].0, landings[l].0])).collect();
         let in_view_of = sights(phys.as_deref_mut(), land, world, exterior, &asks, &mut counts);
         beside = beside.into_iter().zip(in_view_of).filter_map(|(b, clear)| clear.then_some(b)).collect();
-        let asks: Vec<_> = hearers.iter().map(|&(e, i, _)| (people[i].eyes, [evs[e].at, evs[e].at])).collect();
+        let asks: Vec<_> = hearers.iter().map(|&(e, i, ..)| (people[i].eyes, [evs[e].at, evs[e].at])).collect();
         let heard_sight = sights(phys.take(), land, world, exterior, &asks, &mut counts);
         events += evs.len();
-        for (&(e, i, dist), clear) in hearers.iter().zip(heard_sight) {
+        for (&(e, i, dist, pair), clear) in hearers.iter().zip(heard_sight) {
             let (ev, d) = (evs[e], &people[i]);
             {
                 let sit = Situation {
@@ -1473,7 +1480,7 @@ fn measure(
                     detector_asleep: g.asleep(FormId(d.id)),
                     ..Default::default()
                 };
-                let det = g.measure_event(&settings, FormId(d.id), &ev, &sit);
+                let det = g.measure_event_pair(&settings, FormId(d.id), &ev, &sit, &pair);
                 if g.hear_event(FormId(d.id), &ev, &det) {
                     heard.push((d.label.clone(), ev, det.value, dist));
                 }

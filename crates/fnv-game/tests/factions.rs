@@ -74,6 +74,8 @@ const NAMELESS: u32 = 0x872;
 const HOUND: u32 = 0x873;
 const HOUND_REF: u32 = 0x331;
 const PELT: u32 = 0x880;
+/// A leveled list that gives a pelt or nothing; nobody of the fixture carries it.
+const POCKETS: u32 = 0x881;
 
 const CELL: u32 = 0x200;
 const OTHER_CELL: u32 = 0x201;
@@ -260,6 +262,20 @@ fn plugin_bytes() -> Vec<u8> {
         tes4(),
         top(b"FACT", &factions),
         top(b"MISC", &record(b"MISC", 0, PELT, &[sub(b"EDID", z("Pelt")), sub(b"DATA", [1i32.to_le_bytes(), 1f32.to_le_bytes()].concat())])),
+        top(
+            b"LVLI",
+            &record(
+                b"LVLI",
+                0,
+                POCKETS,
+                &[
+                    sub(b"EDID", z("Pockets")),
+                    sub(b"LVLD", vec![50]),
+                    sub(b"LVLF", vec![0]),
+                    sub(b"LVLO", [1i16.to_le_bytes().to_vec(), vec![0; 2], PELT.to_le_bytes().to_vec(), 1i16.to_le_bytes().to_vec(), vec![0; 2]].concat()),
+                ],
+            ),
+        ),
         top(b"NPC_", &npcs),
         top(
             b"PACK",
@@ -696,6 +712,9 @@ fn an_ally_that_sees_a_fight_helps() {
     assert!(!g.would_attack(helper, FormId(SPAWN_HIGH_REF)));
 }
 
+/// The NPCs of the fixture, no creature among them.
+const PEOPLE: [u32; 10] = [LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF];
+
 /// Random fights among `actors` and with the player, with grudges, teammates, the dead,
 /// cowards and frenzied actors among them, and who detects whom.
 fn random_battle<'f>(f: &'f Fixture, seed: u64, actors: &[u32]) -> Game<'f> {
@@ -800,7 +819,6 @@ fn allies_by_the_plain_rule(g: &mut Game) -> usize {
 #[test]
 fn allies_join_as_the_rule_asked_of_every_foe_says() {
     // People alone: the relay rule for creatures (#3459) is not in the plain rule above.
-    const PEOPLE: [u32; 10] = [LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF];
     let f = fixture();
     let (mut joins, mut stayed_out) = (0, 0);
     for seed in 0..300u64 {
@@ -816,6 +834,137 @@ fn allies_join_as_the_rule_asked_of_every_foe_says() {
         stayed_out += plain.provocations.stayed_out.len();
     }
     assert!(joins > 100 && stayed_out > 20, "too little happened: {joins} joins, {stayed_out} stayed out");
+}
+
+/// The engine casts a ray only for whoever [`Game::may_act_on_event`] says may act on a
+/// noise, all of them asked before the first is alarmed. Whom that leaves out would have
+/// done nothing: random noises alarm the same actors, and leave everybody as they would.
+#[test]
+fn whoever_is_not_asked_about_a_noise_would_not_have_acted_on_it() {
+    use fnv_game::awareness::{DetectionEvent, EventType};
+    let f = fixture();
+    let (mut heard, mut left_out) = (0, 0);
+    for seed in 0..60u64 {
+        let run = |ask_first: bool| {
+            let mut g = random_battle(&f, seed, &PEOPLE);
+            for (k, a) in g.awareness.actors.values_mut().enumerate() {
+                a.state = [State::Combat, State::Alert, State::Lost][k % 3];
+            }
+            g.begin_detection_round();
+            // Everybody made a noise, and everybody is near it.
+            let mut asked: Vec<(FormId, FormId)> = [PLAYER].into_iter().chain(PEOPLE).flat_map(|owner| PEOPLE.map(|d| (FormId(owner), FormId(d)))).filter(|(owner, d)| owner != d).collect();
+            let all = asked.len();
+            if ask_first {
+                asked.retain(|&(owner, d)| g.may_act_on_event(d, owner));
+            }
+            let mut alarmed = Vec::new();
+            for &(owner, d) in &asked {
+                let noise = DetectionEvent { owner, at: [100.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet, scripted: false };
+                if g.hear_event(d, &noise, &Detection { value: 5.0, band: Band::Detected, ..Default::default() }) {
+                    alarmed.push((owner, d));
+                }
+            }
+            g.end_detection_round();
+            (alarmed, g.awareness.actors.clone(), all - asked.len())
+        };
+        let (some, everybody) = (run(true), run(false));
+        assert_eq!((&some.0, &some.1), (&everybody.0, &everybody.1), "seed {seed}");
+        heard += some.0.len();
+        left_out += some.2;
+    }
+    assert!(heard > 100 && left_out > 100, "too little happened: {heard} heard, {left_out} left out");
+}
+
+/// The engine reads the detection inputs of everybody near a noise, and asks who may act on
+/// it, before the first is alarmed; before, it read each pair just before that one heard the
+/// noise. An actor read for the first time rolls what it carries. Loud and silent noises in
+/// turn, among people nobody has read yet: the same ones hear them, everybody carries the
+/// same, and the random numbers go on from the same place.
+#[test]
+fn reading_every_hearer_before_the_first_is_alarmed_rolls_the_same() {
+    use fnv_game::awareness::{DetectionEvent, EventType};
+    use fnv_game::detection::{Pair, Settings, Situation};
+    const BASES: [u32; 10] = [LEADER, MEMBER, SECOND, OWN, HELPER, BANDIT, WATCHMAN, LOAFER, GANGER_A, GANGER_B];
+    struct Near {
+        noise: DetectionEvent,
+        hearer: FormId,
+        distance: f64,
+        clear: bool,
+    }
+    let f = fixture();
+    let (mut heard, mut hidden, mut left_out) = (0, 0, 0);
+    for seed in 0..60u64 {
+        let run = |all_first: bool| {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) % n
+            };
+            // Not `game`: the player entering the cell dresses its actors, which reads them.
+            let world = World::new(&f.forms, &f.refs, SimConfig::default());
+            let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+            for (r, base) in PEOPLE.into_iter().zip(BASES) {
+                assert!(g.world.edit_base_entries(FormId(base), |e| e.push(fnv_sim::forms::Entry::new(FormId(POCKETS), 1))));
+                g.extra.entry(FormId(r)).or_default().actor_values.insert(av::AGGRESSION, below(4) as f64);
+                g.awareness.actors.entry(FormId(r)).or_default().state = [State::Normal, State::Alert, State::Combat, State::Lost][below(4) as usize];
+            }
+            // Six noises, the first loud, the next silent and so on, each near some of them.
+            let mut near = Vec::new();
+            for k in 0..6 {
+                let owner = FormId(PEOPLE.get(below(11) as usize).copied().unwrap_or(PLAYER));
+                let noise = DetectionEvent { owner, at: [0.0; 3], level: if k % 2 == 0 { 100.0 } else { 0.0 }, kind: EventType::Bullet, scripted: false };
+                for hearer in PEOPLE.map(FormId) {
+                    if hearer != owner && below(3) > 0 {
+                        near.push(Near { noise, hearer, distance: 200.0 * (1 + below(10)) as f64, clear: below(2) == 0 });
+                    }
+                }
+            }
+            assert!(PEOPLE.iter().all(|&r| g.world.peek(FormId(r)).is_none()), "somebody was read already");
+            let start = g.world.simulation_rng_state();
+            let settings = Settings::read(&g);
+            g.begin_detection_round();
+            let mut asked: Vec<(&Near, Option<Pair>)> = Vec::new();
+            for n in &near {
+                if all_first {
+                    let pair = g.detection_pair(n.hearer, n.noise.owner);
+                    if g.may_act_on_event(n.hearer, n.noise.owner) {
+                        asked.push((n, Some(pair)));
+                    }
+                } else {
+                    asked.push((n, None));
+                }
+            }
+            let (mut alarmed, mut unheard) = (Vec::new(), 0);
+            for &(n, read) in &asked {
+                let sit = Situation {
+                    distance: n.distance,
+                    line_of_sight: n.clear,
+                    action_sound: n.noise.level,
+                    detector_alert: g.awareness.state(n.hearer).in_combat(),
+                    ..Default::default()
+                };
+                let pair = read.unwrap_or_else(|| g.detection_pair(n.hearer, n.noise.owner));
+                let det = settings.evaluate(&pair, &sit);
+                unheard += usize::from(det.band == Band::Hidden);
+                if g.hear_event(n.hearer, &n.noise, &det) {
+                    alarmed.push((n.noise.owner, n.hearer, det.value));
+                }
+            }
+            g.end_detection_round();
+            let end = g.world.simulation_rng_state();
+            assert_ne!(end, start, "seed {seed}: nobody rolled anything");
+            let carried = PEOPLE.map(|r| g.world.peek(FormId(r)).and_then(|s| s.inventory.clone()));
+            ((alarmed, g.awareness.actors.clone(), carried, end), unheard, near.len() - asked.len())
+        };
+        let ((all_first, unheard, not_asked), (one_by_one, ..)) = (run(true), run(false));
+        assert_eq!(all_first, one_by_one, "seed {seed}");
+        heard += all_first.0.len();
+        hidden += unheard;
+        left_out += not_asked;
+    }
+    assert!(heard > 50 && hidden > 50 && left_out > 50, "too little happened: {heard} heard, {hidden} hidden, {left_out} left out");
 }
 
 /// A detection round keeps each actor's Aggression and kinship facts while allies take up

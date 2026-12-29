@@ -402,6 +402,29 @@ fn a_passive_companion_fights_only_who_fights_the_players_side() {
 }
 
 #[test]
+fn a_passive_companion_may_act_on_the_noise_of_one_alarmed_in_the_same_round() {
+    // Who hears an event is settled for all of a round's events before any of them alarms
+    // anybody (`Game::may_act_on_event`). A searcher that hears the player's shot comes to
+    // fight the player by it, and so becomes the passive companion's foe between the two.
+    use fnv_game::awareness::{DetectionEvent, EventType, State};
+    use fnv_game::detection::{Band, Detection};
+    let f = fixture();
+    let mut g = game(&f);
+    let (c, other) = (companion(), FormId(OTHER_REF));
+    g.extra.entry(c).or_default().teammate = true;
+    g.store(fnv_game::game::InstKey::Ref { reference: c }, Some(FormId(SCRIPT)), AGGRESSIVE, fnv_script::vm::Value::Num(0.0), "test", false);
+    assert!(g.attacked_by(other, FormId::PLAYER_REF));
+    g.awareness.actors.entry(other).or_default().state = State::Alert;
+    g.begin_detection_round();
+    assert!(g.may_act_on_event(other, FormId::PLAYER_REF) && g.may_act_on_event(c, other));
+    let noise = |owner| DetectionEvent { owner, at: [0.0; 3], level: 50.0, kind: EventType::Bullet, scripted: false };
+    let heard = Detection { value: 5.0, band: Band::Detected, ..Detection::default() };
+    assert!(!g.fights_the_players_side(other));
+    assert!(g.hear_event(other, &noise(FormId::PLAYER_REF), &heard));
+    assert!(g.hear_event(c, &noise(other), &heard));
+}
+
+#[test]
 fn a_following_teammate_sneaks_with_the_player_and_says_so() {
     let f = fixture();
     let mut g = game(&f);
