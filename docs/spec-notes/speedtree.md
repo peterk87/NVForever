@@ -183,6 +183,12 @@ the rule above.
 
 ### Wind [hypothesis; amplitudes and speeds chosen by eye]
 
+[design] All four vertices of a generated leaf card share a position.
+When its distance rule gives it exactly zero size, both triangles collapse.
+The vertex shader can place them outside the clip volume before evaluating
+the wind in colour and depth passes. Sun cascades use their own rule and skip no wind.
+`NVF_LEAF_ZERO=0` restores wind evaluation for collapsed cards.
+
 The records give a wind strength and two speeds, not the motion: WTHR DATA wind speed
 (0-255; 50 for most weathers, 127 HVDustStorm, 130 NVHooverFinalBattle [observed]) and
 TREE CNAM rock speed and rustle speed (WastelandShrub01 0.07 and 0.35; EuonymusBush01

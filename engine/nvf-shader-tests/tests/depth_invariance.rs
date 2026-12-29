@@ -209,3 +209,24 @@ fn shared_production_position_structs_validate_as_fragment_inputs() {
         .expect("shared position input compiles to SPIR-V");
     }
 }
+
+#[test]
+fn collapsed_leaf_cards_can_exit_before_wind_in_both_passes() {
+    let mut compiler = Compiler::new(&[]);
+    for pass in [&[][..], &["PREPASS_PIPELINE"][..], &["PREPASS_PIPELINE", "MOTION_VECTOR_PREPASS"][..]] {
+        for early in [false, true] {
+            let mut defs = pass.to_vec();
+            defs.extend(["TREE_LEAVES", "TREE_THIN", "VERTEX_UVS_A", "VERTEX_UVS_B", "VISIBILITY_RANGE_DITHER"]);
+            if early {
+                defs.push("NVF_LEAF_ZERO");
+            }
+            let tree = compiler.compile("nvforever/tree.wesl", &defs);
+            invariant_position(&tree).unwrap();
+            assert_spirv_position_invariant(&tree);
+            let vertex = tree.wgsl.split_once("fn vertex(").unwrap().1;
+            let before_wind = vertex.split_once("rock(").unwrap().0;
+            assert_eq!(before_wind.contains("if keep == 0.0 {"), early);
+            assert_eq!(before_wind.contains("return out;"), early);
+        }
+    }
+}

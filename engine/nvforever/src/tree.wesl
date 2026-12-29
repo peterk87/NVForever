@@ -171,6 +171,13 @@ fn far_uv(origin: vec3<f32>, eye: vec2<f32>, uv: vec2<f32>) -> vec2<f32> {
 fn vertex(vertex: Vertex) -> VertexOutput {
     var out: VertexOutput;
     let world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
+    // Each triangle uses just one card, with one position shared by all
+    // corners (tree.rs leaf_indices). At zero size it covers no samples.
+    @if(NVF_LEAF_ZERO && TREE_LEAVES && VERTEX_UVS_B) let keep = card_keep(vertex.position, world_from_local[3].xyz);
+    @if(NVF_LEAF_ZERO && TREE_LEAVES && VERTEX_UVS_B) if keep == 0.0 {
+        out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
     let base = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0)).xyz;
     var world = base + rock(world_from_local, vertex.position, tree_wind.wind, globals.time);
 
@@ -191,7 +198,7 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     @if(TREE_FAR && VERTEX_UVS_B) out.uv_b = vertex.uv_b;
 
     // Rustle: each card (all four corners share its position) gets its own phase.
-    @if(TREE_LEAVES && VERTEX_UVS_B) let keep = card_keep(vertex.position, world_from_local[3].xyz);
+    @if(!NVF_LEAF_ZERO && TREE_LEAVES && VERTEX_UVS_B) let keep = card_keep(vertex.position, world_from_local[3].xyz);
     @if(TREE_LEAVES && VERTEX_UVS_B) let s = length(world_from_local[0].xyz) * keep;
     @if(TREE_LEAVES && VERTEX_UVS_B) let phase = dot(vertex.position, vec3<f32>(311.7, 173.3, 237.1));
     @if(TREE_LEAVES && VERTEX_UVS_B) let r = sin(globals.time * tree_wind.motion.z + phase);

@@ -141,6 +141,10 @@ impl MaterialExtension for LeafCards {
         } else if !far && far_plants::parts().leaves {
             descriptor.vertex.shader_defs.push("TREE_THIN".into());
         }
+        static SKIP_ZERO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !far && far_plants::parts().leaves && !key.mesh_key.contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO) && *SKIP_ZERO.get_or_init(|| !std::env::var("NVF_LEAF_ZERO").is_ok_and(|v| v.trim() == "0")) {
+            descriptor.vertex.shader_defs.push("NVF_LEAF_ZERO".into());
+        }
         // Trees fade in and out with their cells (fade.rs).
         nvf_assets::fade_prepass(descriptor, key.mesh_key);
         nvf_assets::enable_foliage_canopy(descriptor);
