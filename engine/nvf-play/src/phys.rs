@@ -2710,6 +2710,8 @@ impl PhysState {
     /// finds them where physics put them. Logs each one coming to rest (its body asleep).
     /// Returns the references whose pose changed.
     pub fn settle_created(&mut self, index: &WorldIndex, world_id: u32, sim: &mut World) -> Vec<u32> {
+        static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let once = *ONCE.get_or_init(|| !std::env::var("NVF_CREATED_POSE_ONCE").is_ok_and(|v| v.trim() == "0"));
         let mut moved = Vec::new();
         let mut lost = Vec::new();
         // Moving bodies to check against the terrain, and those that woke after resting
@@ -2755,7 +2757,8 @@ impl PhysState {
                 let dist = (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt();
                 dist > 0.01 || max_diff(&ref_rotation(s.rot), &rot) > 1e-4
             };
-            if sim.peek(FormId(id)).is_none_or(differs) {
+            let existing = sim.peek(FormId(id));
+            if existing.is_none_or(differs) {
                 // Outdoors the reference is in the grid cell containing it (as an actor
                 // is after a teleport into a worldspace [observed, simulation.md §5]).
                 let cell_there = |s: &fnv_sim::world::RefState| {
@@ -2764,9 +2767,11 @@ impl PhysState {
                     grid.and_then(|g| g.get(&cell_of(pos[0], pos[1]))).map_or(s.cell, |&cell| Some(FormId(cell)))
                 };
                 // Within its cell and square it is the same item to who draws it.
-                let stays = sim.peek(FormId(id)).is_some_and(|s| cell_there(s) == s.cell && cell_of(s.pos[0], s.pos[1]) == cell_of(pos[0], pos[1]));
+                let known = once && existing.is_some();
+                let before = if once { existing } else { sim.peek(FormId(id)) };
+                let stays = before.is_some_and(|s| cell_there(s) == s.cell && cell_of(s.pos[0], s.pos[1]) == cell_of(pos[0], pos[1]));
                 let Ok(s) = (if stays { sim.get_to_move(FormId(id)) } else { sim.get(FormId(id)) }) else { continue };
-                if differs(s) {
+                if created_pose_changed(known, || differs(s)) {
                     s.cell = cell_there(s);
                     s.pos = pos;
                     s.rot = ref_angles(&rot);
@@ -4052,6 +4057,20 @@ pub(crate) fn piles_pass_their_corpses(mut phys: ResMut<PhysState>, script: Opti
             info!("ash pile 0x{id:08X} passes through the body of {source}");
         }
     }
+}
+
+// World::get and get_to_move mark an existing entry as touched but
+// leave its pose alone. A newly materialised entry still needs comparison.
+fn created_pose_changed(known_different: bool, compare: impl FnOnce() -> bool) -> bool {
+    known_different || compare()
+}
+
+#[cfg(test)]
+#[test]
+fn only_materialising_a_pose_needs_another_comparison() {
+    assert!(created_pose_changed(true, || unreachable!()));
+    assert!(!created_pose_changed(false, || false));
+    assert!(created_pose_changed(false, || true));
 }
 
 /// The settle write-back for dropped items ([`PhysState::settle_created`]) after the
