@@ -343,3 +343,14 @@ killed Gibson's dogs.
   passed over [design: not measured].
 - **Not as observed yet**: one that joined and never detected the player searches after the fight as any
   Lost fighter does, up to 5 minutes [hypothesis].
+
+## 6. Keeping answers while allies join
+
+[design] During one call for help, actors in the same space share the list of
+foes present there and their ghost flags. When a helper joins against an NPC,
+only that helper loses that foe from its list of possible fights. A grudge
+against a player (including a guest) can also change who defends the party,
+so all helpers reconsider.
+The creature relay rule still reads each new grudge in order. An Ally alarm
+does not change a combat target or a Hurt alarm. No answers carry over to the
+next call. NVF_DETECTION_ASSISTS=0 restores the full reset after every join.

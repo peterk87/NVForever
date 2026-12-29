@@ -758,28 +758,32 @@ impl Game<'_> {
                 self.keep_round_hostility(answers);
             }
         }
-        let mut helper_of: HashMap<FormId, (i64, bool)> = HashMap::new();
+        let mut helper_of: HashMap<FormId, (i64, bool)> = Default::default();
+        // A round already remembers hostility. In that case the list of open
+        // foes below also answers the inner loop, until a player grudge clears it.
+        let keep = keep_assists() && self.detection_round.is_some();
+        let mut present = BTreeMap::new();
+        // Outside a round or for comparison, use the original memo.
         // Who would attack whom, worked out once per pair while no grudge is added: a
         // grudge is the only thing this loop changes that it depends on (`Game::would_attack`),
         // so the memo is emptied when one is. Asked again for every victim, it was 10 ms of
         // a 50-a-side battle's measurement: ~12,000 asks for ~2,500 pairs [observed
         // 2026-11-07, #1799].
         let mut attacks: HashMap<(FormId, FormId), bool> = HashMap::new();
-        // Of all the fights' foes, those a helper could still take up a fight with, whoever
-        // their victim is; kept as long as `attacks`. In a battle that goes on, nearly
-        // everybody fights all of them already: with none left, a helper need not be led
-        // past every foe again for every comrade it sees.
-        let all_foes = everybody;
-        let mut open_foes: HashMap<FormId, Vec<FormId>> = HashMap::new();
+        // Of `everybody`, the foes a helper could still take up a fight with, whoever is their victim, kept
+        // as long as the memo above. Once a battle is under way it is none for nearly
+        // everybody: they fight those foes already, and need not be led past every one of
+        // them again for every comrade they see.
+        let mut open_to: HashMap<FormId, Vec<FormId>> = Default::default();
         for (victim, mut foes) in fights {
-            // Nor before it has the target a script's StartCombat gave it (#10064).
+            // Allies wait until the victim has the target a script's StartCombat gave it (#10064).
             foes.retain(|&(foe, _)| !self.allies_stay_out(victim, foe) && !self.awaits_target(victim));
             if foes.is_empty() {
                 continue;
             }
             let Some(watchers) = watching.get(&victim) else { continue };
             for &helper in watchers {
-                if open_foes.get(&helper).is_some_and(Vec::is_empty) {
+                if open_to.get(&helper).is_some_and(Vec::is_empty) {
                     continue;
                 }
                 if helper == FormId::PLAYER_REF || self.is_dead(helper) || !self.present(helper) || self.combat_disabled(helper) {
@@ -808,22 +812,42 @@ impl Game<'_> {
                 // [design] A stored fight only recruits help against a foe in
                 // the loaded space, as for the player's teammates.
                 let space = self.space_of(helper);
-                // A coward joins nobody, but that it stays out of this fight is noted below.
-                if !cowardly {
-                    let open = open_foes.entry(helper).or_insert_with(|| {
-                        // What the loop over the foes below asks of each of them.
-                        let could_join = |&foe: &FormId| {
+                // A coward's are not asked for: it is noted that it stays out.
+                if !cowardly && !open_to.contains_key(&helper) {
+                    if keep && assistance < 1 {
+                        continue;
+                    }
+                    // The place, enabled state and ghost flag of every foe stay
+                    // fixed here. Share those reads across helpers in one space.
+                    let open = if keep {
+                        let local = present.entry(space).or_insert_with(|| {
+                            everybody.iter().copied()
+                                .filter(|&f| self.present_in_loaded_space(f, space))
+                                .map(|f| (f, self.is_ghost(f)))
+                                .collect::<Vec<_>>()
+                        });
+                        local.iter().filter_map(|&(foe, ghost)| {
+                            // As in would_attack, a ghost is never attacked. It
+                            // still goes through the ordinary assistance rules.
+                            (foe != helper
+                                && !self.provocations.holds(helper, foe)
+                                && (ghost || !self.hostile_to(helper, foe))
+                                && !matches!(self.reaction_to(helper, foe), ALLY | FRIEND))
+                                .then_some(foe)
+                        }).collect()
+                    } else {
+                        everybody.iter().copied().filter(|&foe| {
                             foe != helper
                                 && !self.provocations.holds(helper, foe)
                                 && self.present_in_loaded_space(foe, space)
                                 && !*attacks.entry((helper, foe)).or_insert_with(|| self.would_attack(helper, foe))
                                 && !matches!(self.reaction_to(helper, foe), ALLY | FRIEND)
-                        };
-                        all_foes.iter().copied().filter(could_join).collect()
-                    });
-                    if !foes.iter().any(|f| open.contains(&f.0)) {
-                        continue;
-                    }
+                        }).collect()
+                    };
+                    open_to.insert(helper, open);
+                }
+                if open_to.get(&helper).is_some_and(|open| !foes.iter().any(|(foe, _)| open.contains(foe))) {
+                    continue;
                 }
                 if !helps(assistance, self.help_reaction(helper, victim)) {
                     continue;
@@ -833,7 +857,12 @@ impl Game<'_> {
                     continue;
                 }
                 for &(attacker, at) in &foes {
-                    if attacker == helper || self.provocations.holds(helper, attacker) || !self.present_in_loaded_space(attacker, space) {
+                    let known = open_to.get(&helper).filter(|_| keep);
+                    if let Some(open) = known {
+                        if !open.contains(&attacker) {
+                            continue;
+                        }
+                    } else if attacker == helper || self.provocations.holds(helper, attacker) || !self.present_in_loaded_space(attacker, space) {
                         continue;
                     }
                     // Narrowed to the #3459 HELIOS One cross-faction creature bridge:
@@ -843,30 +872,25 @@ impl Game<'_> {
                     if victim != FormId::PLAYER_REF && self.cross_faction_creature_assist_relay(victim, attacker, helper) {
                         continue;
                     }
-                    let would = match attacks.get(&(helper, attacker)) {
-                        Some(&w) => w,
-                        None => {
-                            let w = self.would_attack(helper, attacker);
-                            attacks.insert((helper, attacker), w);
-                            w
+                    if known.is_none() {
+                        let would = *attacks.entry((helper, attacker)).or_insert_with(|| self.would_attack(helper, attacker));
+                        if would || matches!(self.reaction_to(helper, attacker), ALLY | FRIEND) {
+                            continue;
                         }
-                    };
-                    if would {
-                        continue;
-                    }
-                    // Never against its own allies and friends [documented: they "cannot
-                    // attack each other under any circumstances"].
-                    if matches!(self.reaction_to(helper, attacker), ALLY | FRIEND) {
-                        continue;
                     }
                     let now = self.time;
                     self.provocations.grudges.insert((helper, attacker), Grudge { why: Why::Assist { victim }, since: now });
                     attacks.clear();
-                    open_foes.clear();
+                    let player = self.as_player(attacker) == FormId::PLAYER_REF;
+                    if let Some(hostile) = self.detection_round.as_mut().filter(|_| keep).and_then(|r| r.hostile.as_mut()) {
+                        joined_fight(&mut open_to, hostile, helper, attacker, player);
+                    } else {
+                        open_to.clear();
+                        self.forget_hostility_answers();
+                    }
                     self.provocations.notes.push(Note::Assists { helper, victim, attacker });
                     let t = self.awareness.timers.unwrap_or_default();
                     self.awareness.actors.entry(helper).or_default().alarm(attacker, at, 0.0, Cause::Ally, now, &t);
-                    self.forget_hostility_answers();
                     joined += 1;
                 }
             }
@@ -1076,6 +1100,33 @@ pub fn get_attacked(g: &mut Game, ctx: &crate::functions::Ctx, _a: &crate::funct
     crate::functions::yes(g.provocations.attacked.contains(&r))
 }
 
+fn keep_assists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_DETECTION_ASSISTS").map_or(true, |v| v.trim() != "0"))
+}
+
+// An Ally alarm only writes the alarm list. Hostility reads Hurt alarms, combat
+// targets and forced orders, none of which that changes. The grudge changes
+// just this directed pair, unless it is against a player: the party and
+// harmless-scripted-foe rules can ask about a player from another pair.
+fn joined_fight(
+    open: &mut HashMap<FormId, Vec<FormId>>,
+    hostile: &mut HashMap<(FormId, FormId), bool>,
+    helper: FormId,
+    foe: FormId,
+    against_player: bool,
+) {
+    if against_player {
+        open.clear();
+        hostile.clear();
+    } else {
+        if let Some(foes) = open.get_mut(&helper) {
+            foes.retain(|&f| f != foe);
+        }
+        hostile.remove(&(helper, foe));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,4 +1148,22 @@ mod tests {
         assert!(helps(2, ALLY) && helps(2, FRIEND));
         assert!(!helps(2, NEUTRAL) && !helps(2, ENEMY));
     }
+    #[test]
+    fn a_new_assist_only_closes_its_own_pair_unless_against_a_player() {
+        let (a, b, c) = (FormId(1), FormId(2), FormId(3));
+        let mut open = HashMap::new();
+        open.insert(a, vec![b, c]);
+        open.insert(c, vec![b]);
+        let mut hostile = HashMap::new();
+        hostile.extend([((a, b), false), ((a, c), true), ((c, b), false)]);
+        joined_fight(&mut open, &mut hostile, a, b, false);
+        assert_eq!(open[&a], [c]);
+        assert_eq!(open[&c], [b]);
+        assert!(!hostile.contains_key(&(a, b)));
+        assert!(hostile[&(a, c)]);
+        assert!(!hostile[&(c, b)]);
+        joined_fight(&mut open, &mut hostile, a, FormId::PLAYER_REF, true);
+        assert!(open.is_empty() && hostile.is_empty());
+    }
+
 }
