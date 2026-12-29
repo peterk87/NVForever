@@ -710,13 +710,33 @@ pub(super) fn map_bodies_parallel<T: Send>(
     }
 }
 
-/// Serial fallback for non-`parallel` builds. Keeps the same shape as the parallel one so
-/// both call sites read alike; nothing here needs the hooks to be `Sync`.
+/// NVForever: from how many fast bodies on others are asked to help with their sweeps. A few
+/// are done before a helper wakes.
+#[cfg(all(feature = "std", not(feature = "parallel")))]
+const SHARED_FROM: usize = 4;
+
+/// Without the `parallel` feature: one body after another, or, NVForever, among the threads the
+/// program lends (`crate::nvf_share`), each body's answer in its own place.
 #[cfg(not(feature = "parallel"))]
-pub(super) fn map_bodies_parallel<T>(
+pub(super) fn map_bodies_parallel<T: Send>(
     handles: &[RigidBodyHandle],
     hooks: &dyn PhysicsHooks,
-    f: impl Fn(RigidBodyHandle, &dyn PhysicsHooks) -> T,
+    f: impl Fn(RigidBodyHandle, &dyn PhysicsHooks) -> T + Sync,
 ) -> Vec<T> {
+    #[cfg(all(feature = "std", not(feature = "unsync-callbacks")))]
+    if let Some(share) = (handles.len() >= SHARED_FROM)
+        .then(crate::nvf_share::wanted)
+        .flatten()
+    {
+        let mut answers: Vec<Option<T>> = handles.iter().map(|_| None).collect();
+        let places = &crate::utils::SyncPtr(answers.as_mut_ptr());
+        crate::nvf_share::run(share, handles.len(), &|n| {
+            let answer = f(handles[n], hooks);
+            // SAFETY: each number comes once, so each place is written once, by one thread,
+            //         and nobody reads them before every call is over.
+            unsafe { *places.add(n) = Some(answer) };
+        });
+        return answers.into_iter().flatten().collect();
+    }
     handles.iter().map(|h| f(*h, hooks)).collect()
 }

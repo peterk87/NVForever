@@ -61,6 +61,14 @@ repair the lifecycle of this supported step:
   `crates/fnv-phys/tests/shared_contacts.rs` runs ten ragdolls and thirty boxes for 400 steps
   both ways and compares every body, to the bit.
 
+[design] Continuous collision:
+
+- `src/dynamics/ccd/sweeps.rs`: the sweeps of four fast bodies and more are worked out by the
+  stepping thread and whoever the program names with `set_share`, as contacts are; each body's
+  answer goes to its own place. They only read the bodies, and what they find is applied
+  afterwards, as before. `crates/fnv-phys/tests/shared_contacts.rs` throws drums among its
+  ragdolls for it.
+
 [implementation evidence] Compared with the exact official 0.36.0 package,
 0.36.1 changes only published VCS/package-version metadata, its internal lock's
 package version, and adds `NarrowPhase::set_query_dispatcher`. The two lifecycle files

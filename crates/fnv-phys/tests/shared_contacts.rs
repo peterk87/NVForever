@@ -1,6 +1,6 @@
-//! The contacts of a step worked out on several threads ([`fnv_phys::set_share`]) are the ones
-//! worked out on one: a crowd of ragdolls and boxes on a hill and a triangle mesh, every body's
-//! pose compared to the bit after every step. Hand-built world, no game data. A file of its own:
+//! The contacts of a step worked out on several threads ([`fnv_phys::set_share`]), and the sweeps
+//! of its fast bodies, are the ones worked out on one: a crowd of ragdolls, boxes and thrown
+//! drums on a hill and a triangle mesh, every body's pose compared to the bit after every step. Hand-built world, no game data. A file of its own:
 //! who helps is set for the whole process.
 
 use fnv_collide::ragdoll::{JointKind, Ragdoll, RagdollBody, RagdollJoint};
@@ -13,6 +13,8 @@ use std::sync::Arc;
 const ID: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 const RAGDOLLS: u32 = 10;
 const BOXES: u32 = 30;
+/// Their shape is swept the long way when they are fast.
+const DRUMS: u32 = 12;
 
 fn iso(p: [f32; 3]) -> Iso {
     Iso { translation: p, rotation: ID }
@@ -110,10 +112,21 @@ fn scene() -> PhysWorld {
     w
 }
 
+/// Drums thrown at the ground.
+fn throw(w: &mut PhysWorld) {
+    let rim = |z: f32| (0..12).map(move |i| std::f32::consts::TAU * i as f32 / 12.0).map(move |a| [7.0 * a.cos(), 7.0 * a.sin(), z]);
+    let drum = [object(Shape::ConvexHull { points: rim(-9.0).chain(rim(9.0)).collect() }, Motion::Dynamic, layers::CLUTTER, 5.0)];
+    for i in 0..DRUMS {
+        let (x, y) = (1010.0 + (i % 4) as f32 * 90.0, 1010.0 + (i / 4) as f32 * 110.0);
+        w.add_ref(&RefPose { form_id: 0x400 + i, position: [x, y, hill(x, y) + 400.0], rotation: ID, scale: 1.0 }, &drum);
+        assert_eq!(w.set_ref_velocity_vec(0x400 + i, [40.0 * i as f32, -300.0, -2500.0]), 1);
+    }
+}
+
 /// Every moving body's pose, to the bit.
 fn poses(w: &PhysWorld) -> Vec<u32> {
     let rag = (0..RAGDOLLS).flat_map(|i| w.ragdoll_nodes(0x200 + i).unwrap()).flatten().flat_map(|n| n.translation.into_iter().chain(n.rotation));
-    let boxes = (0..BOXES).flat_map(|i| w.ref_bodies(0x300 + i)).flat_map(|b| b.translation.into_iter().chain(b.rotation));
+    let boxes = (0..BOXES).map(|i| 0x300 + i).chain((0..DRUMS).map(|i| 0x400 + i)).flat_map(|r| w.ref_bodies(r)).flat_map(|b| b.translation.into_iter().chain(b.rotation));
     rag.chain(boxes).map(f32::to_bits).collect()
 }
 
@@ -145,6 +158,10 @@ fn contacts_found_on_several_threads_are_those_found_on_one() {
     let (mut alone, mut shared) = (scene(), scene());
     let start = poses(&alone);
     for step in 0..400 {
+        if step == 100 {
+            throw(&mut alone);
+            throw(&mut shared);
+        }
         set_share(None);
         alone.step();
         set_share(Some(helpers));
@@ -152,7 +169,7 @@ fn contacts_found_on_several_threads_are_those_found_on_one() {
         assert!(poses(&alone) == poses(&shared), "apart after step {step}");
     }
     set_share(None);
-    assert_ne!(start, poses(&alone), "they fell");
+    assert_ne!(start, poses(&alone)[..start.len()], "they fell");
     let (times, by) = (SHARED.load(Relaxed), BY_HELPERS.load(Relaxed));
     assert!(times > 200 && by > 200, "{times} steps shared, {by} pieces done by the helpers");
 }
