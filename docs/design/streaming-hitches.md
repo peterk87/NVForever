@@ -245,6 +245,9 @@ uGridsToLoad=5).
   used: the embedded shaders load on it at the same moment, and sound decodes went there
   to get away from these reads [design]. Size test aid: `NVF_PLAY_TEST_READ_THREADS`.
   Not run or measured yet when this was written.
+  Until a loading screen begins settling more threads work on the pool's
+  tasks, all the logical threads but one, eight at most (`read_pool::under_cover`,
+  `NVF_COVER_HANDS=<n>`, 0 for none) [design].
 
 ## 3. Left to do
 
