@@ -342,7 +342,9 @@ pub(crate) fn large_actor_cascades(
     let Some(mut out) = out else { return };
     let mut mask = 0;
     if let (Some(phys), true) = (phys, large_actors_drawn()) {
-        for body in phys.world.actor_volumes().filter_map(|id| phys.world.actor_volume(id)) {
+        // Without waiting for a physics step under way, which moves none of them
+        // (`nvf_play::phys::deferred`): this runs in every frame, after `Update`.
+        for body in phys.world.hit_volumes_now() {
             let Some((centre, radius)) = large_body(&body) else { continue };
             for (_, eye, frustum) in cams.iter().filter(|(c, _, _)| c.is_active) {
                 if !frustum.intersects_sphere(&Sphere { center: centre.into(), radius }, true) {
