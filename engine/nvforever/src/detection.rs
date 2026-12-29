@@ -301,10 +301,31 @@ impl LandCache {
     }
 }
 
+/// What the log calls an actor, written out only for a line that is logged: "the player", or
+/// its editor id, if it has one, and its reference.
+#[derive(Clone, Copy)]
+enum Label<'a> {
+    Player,
+    Actor(Option<&'a Name>, u32),
+}
+
+impl std::fmt::Display for Label<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Label::Player => f.write_str("the player"),
+            // "Actor 0010634A EasyPete" → "EasyPete 0010634A".
+            Label::Actor(name, id) => match name.and_then(|n| n.as_str().split_whitespace().nth(2)) {
+                Some(edid) => write!(f, "{edid} {id:08X}"),
+                None => write!(f, "{id:08X}"),
+            },
+        }
+    }
+}
+
 /// An actor taking part in a measurement.
-struct Person {
+struct Person<'a> {
     id: u32,
-    label: String,
+    label: Label<'a>,
     feet: [f32; 3],
     eyes: [f32; 3],
     /// Where it looks, horizontal unit vector (game space): the body's facing.
@@ -335,7 +356,7 @@ fn puppet_light(
     pip.filter(|_| lit.is_some_and(|l| l.contains(&id))).map(|(radius, lum)| (chest, radius, lum))
 }
 
-impl Person {
+impl Person<'_> {
     fn chest(&self) -> [f32; 3] {
         let h = self.eyes[2] - self.feet[2];
         [self.feet[0], self.feet[1], self.feet[2] + h * CHEST]
@@ -1067,7 +1088,7 @@ fn measure(
     });
     people.push(Person {
         id: FormId::PLAYER_REF.0,
-        label: "the player".into(),
+        label: Label::Player,
         feet: player.feet,
         eyes: player.eye(),
         forward: [player.heading.sin(), player.heading.cos()],
@@ -1097,13 +1118,10 @@ fn measure(
         let flat = Vec2::new(ahead.x, ahead.y).normalize_or_zero();
         let scale = g.affine().transform_vector3(Vec3::Z).length().max(0.1);
         let speed = motion(rig.reference, feet, &mut state.last);
-        // "Actor 0010634A EasyPete" → "EasyPete 0010634A".
-        let edid = name.and_then(|n| n.as_str().split_whitespace().nth(2)).unwrap_or("");
-        let label = format!("{edid} {:08X}", rig.reference).trim().to_string();
         let eyes = eyes_of(phys.as_deref(), rig.reference, feet, EYE_HEIGHT * scale);
         people.push(Person {
             id: rig.reference,
-            label,
+            label: Label::Actor(name, rig.reference),
             feet,
             eyes,
             forward: [flat.x, flat.y],
@@ -1233,7 +1251,7 @@ fn measure(
     let mut raised = [0usize; 3];
     let hits = std::mem::take(&mut state.hits);
     let (mut events, mut hurt) = (0, 0);
-    let mut heard: Vec<(String, DetectionEvent, f64, f32)> = Vec::new();
+    let mut heard: Vec<Heard> = Vec::new();
     let player_shot = shots.get(&FormId::PLAYER_REF.0).copied().unwrap_or(0.0);
     let mut player_noise = 0.0;
     let mut player_cover = 0.0;
@@ -1336,7 +1354,7 @@ fn measure(
             if cast.len() > budget.max(firsts) {
                 counts.over_budget += 1;
                 let age = |key: &(u32, u32, bool)| last_answers.get(key).map_or(u32::MAX, |s| s.age);
-                cast.sort_by_key(|&(k, _, key, ..)| (!first[k], std::cmp::Reverse(age(&key))));
+                cast.sort_by_cached_key(|&(k, _, key, ..)| (!first[k], std::cmp::Reverse(age(&key))));
                 for (k, _, key, ..) in cast.split_off(budget.max(firsts)) {
                     match last_answers.get(&key) {
                         Some(s) => {
@@ -1499,7 +1517,7 @@ fn measure(
                 };
                 let det = g.measure_event_pair(&settings, FormId(d.id), &ev, &sit, &pair);
                 if g.hear_event(FormId(d.id), &ev, &det) {
-                    heard.push((d.label.clone(), ev, det.value, dist));
+                    heard.push((i, e, ev, det.value, dist));
                 }
             }
         }
@@ -1585,7 +1603,8 @@ fn measure(
     st.most_pairs = st.most_pairs.max(pairs);
     for (i, j, dist, before, det, sight) in changes {
         let (d, t) = (&people[i], &people[j]);
-        let line = format!(
+        // Written out only for a line that is logged: those between two actors are most often not.
+        let line = || format!(
             "detection: {} → {}: {} → {} (value {:.1}: sound {:.1}, visual {:.1}, skills {:.1} against {:.1}; {:.0} units, {}, light {:.0}{}{})",
             d.label,
             t.label,
@@ -1611,16 +1630,16 @@ fn measure(
         let k = det.band as usize;
         if j == 0 {
             st.player_changes[k] += 1;
-            info!("{line}");
+            info!("{}", line());
         } else if i == 0 {
             st.own_changes[k] += 1;
             if det.band == Band::Detected {
                 st.player_saw.insert(t.id);
             }
-            debug!("{line}");
+            debug!("{}", line());
         } else {
             st.actor_changes[k] += 1;
-            debug!("{line}");
+            debug!("{}", line());
         }
     }
     log_alerts(st, &people, &alert_changes, &barks, &heard, events, hurt);
@@ -1685,7 +1704,7 @@ fn combat_holders_text(g: &fnv_game::Game) -> String {
 
 /// The log line of a fighter's knowledge of a foe it does not detect (#9215).
 fn hold_line(people: &[Person], h: &HoldChange) -> String {
-    let label = |id: FormId| people.iter().find(|p| p.id == id.0).map_or_else(|| format!("{:08X}", id.0), |p| p.label.clone());
+    let label = |id: FormId| people.iter().find(|p| p.id == id.0).map_or_else(|| format!("{:08X}", id.0), |p| p.label.to_string());
     let (who, foe, after) = (label(h.actor), label(h.target), h.after);
     match h.hold {
         Hold::Keeps => format!("alert: {who} does not detect {foe} now, but knows of it"),
@@ -1696,14 +1715,26 @@ fn hold_line(people: &[Person], h: &HoldChange) -> String {
 
 type Bark = (&'static str, FormId, Option<FormId>);
 
+/// Who heard an event (index into the people), which of the round's events, the event, its
+/// detection value and how far it was.
+type Heard = (usize, usize, DetectionEvent, f64, f32);
+
 /// The `alert:` log lines and their counts.
-fn log_alerts(st: &mut Stats, people: &[Person], changes: &[(Change, Option<String>)], barks: &[Bark], heard: &[(String, DetectionEvent, f64, f32)], events: usize, hurt: usize) {
-    let label = |id: FormId| people.iter().find(|p| p.id == id.0).map_or_else(|| format!("{:08X}", id.0), |p| p.label.clone());
+fn log_alerts(st: &mut Stats, people: &[Person], changes: &[(Change, Option<String>)], barks: &[Bark], heard: &[Heard], events: usize, hurt: usize) {
+    let label = |id: FormId| people.iter().find(|p| p.id == id.0).map_or_else(|| format!("{:08X}", id.0), |p| p.label.to_string());
     st.events += events;
     st.events_heard += heard.len();
     st.hurt_alarms += hurt;
-    for (who, ev, value, dist) in heard {
-        info!("alert: {who} heard a {} event of {} (level {:.0}, value {value:.1}, {dist:.0} units away)", ev.kind.name(), label(ev.owner), ev.level);
+    // One line an event: a shot is heard by a dozen, and a battle has many shots.
+    for all in heard.chunk_by(|a, b| a.1 == b.1) {
+        let &(who, _, ev, value, dist) = &all[0];
+        let who = people[who].label;
+        let mut others = String::new();
+        for &(who, _, _, value, dist) in &all[1..] {
+            let who = people[who].label;
+            let _ = std::fmt::Write::write_fmt(&mut others, format_args!("; so did {who} (value {value:.1}, {dist:.0} units away)"));
+        }
+        info!("alert: {who} heard a {} event of {} (level {:.0}, value {value:.1}, {dist:.0} units away){others}", ev.kind.name(), label(ev.owner), ev.level);
     }
     for (c, why) in changes {
         *st.changes.entry((c.from, c.to)).or_default() += 1;
