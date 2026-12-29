@@ -10,7 +10,12 @@
 //! One weapon is looked up and one file is on a worker thread at a time, [`GAP`] apart, so
 //! the reads never crowd out world streaming. A clip played before its turn is read where it
 //! is played, as before. Off with `NVF_ASYNC_ARM=0`.
+//!
+//! Looking a weapon up makes some hundred file names and asks the archives and the folders on
+//! disk for each: that is a worker's too.
+//! `NVF_CLIP_LOOKUP=0` looks the weapons up on the main thread, for comparison.
 
+use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
 use super::*;
 use fnv_combat::data::WeaponStats;
 use std::collections::{HashSet, VecDeque};
@@ -20,18 +25,65 @@ use std::collections::{HashSet, VecDeque};
 /// wheel in some 15 s].
 pub(super) const GAP: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// `NVF_CLIP_LOOKUP` (on unless `=0`): the module notes.
+fn looks_up_aside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_CLIP_LOOKUP").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Where the files of a weapon looked up go: before all else, after the hotkeys' weapons
+/// looked up before it, or after everything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Held,
+    Hotkey,
+    Carried,
+}
+
 #[derive(Default)]
 pub(super) struct ClipsAhead {
     /// The rigs' folders the reads are for: a body with others starts over.
     folders: Vec<String>,
-    /// Weapons looked up (`None`: the fists).
+    /// Weapons looked up (`None`: the fists), the one being looked up among them.
     seen: HashSet<Option<FormId>>,
+    /// The weapon a worker thread is looking up.
+    looking: Option<(Place, Task<Vec<String>>)>,
     /// Files of the weapon in hand and the hotkeys' weapons, and those of the rest.
     urgent: VecDeque<String>,
     pending: VecDeque<String>,
     in_flight: Option<String>,
     read: usize,
     reported: bool,
+}
+
+impl ClipsAhead {
+    /// The files `found` for a weapon take their place among those to read.
+    fn queue(&mut self, place: Place, found: Vec<String>) {
+        match place {
+            // Before all else, its draw first.
+            Place::Held => found.into_iter().rev().for_each(|p| self.urgent.push_front(p)),
+            Place::Hotkey => self.urgent.extend(found),
+            Place::Carried => self.pending.extend(found),
+        }
+    }
+
+}
+
+/// What the files of one weapon follow from, for a worker thread to look them up.
+struct Lookup {
+    prefix: &'static str,
+    grip: Option<u8>,
+    stats: Option<WeaponStats>,
+    female: bool,
+    folders: Vec<String>,
+}
+
+impl Lookup {
+    /// The files that play with the weapon, those of each folder in turn.
+    fn files(&self, exists: impl Fn(&str) -> bool) -> Vec<String> {
+        let choices = choices(self.prefix, self.grip, self.stats.as_ref(), self.female);
+        self.folders.iter().flat_map(|folder| files(&choices, folder, &exists)).collect()
+    }
 }
 
 /// The clip choices of a weapon of kind `prefix`: file names in a rig's folder, the first one
@@ -123,11 +175,17 @@ pub(super) fn read_ahead(
     if !rigs().map(|r| &r.folder).eq(&ahead.folders) {
         *ahead = ClipsAhead { folders: rigs().map(|r| r.folder.clone()).collect(), ..default() };
     }
+    if let Some((place, task)) = ahead.looking.as_mut() {
+        let place = *place;
+        let Some(found) = check_ready(task) else { return };
+        ahead.looking = None;
+        ahead.queue(place, found);
+    }
     let Some(inventory) = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()) else { return };
     let weapons = &world.actors.weapons;
+    let slots = || hotkeys.iter().flat_map(|h| h.0.iter().flatten()).map(|s| FormId(s.item)).filter(|id| weapons.contains_key(id)).map(Some);
     let held = inventory.equipped().into_iter().find(|id| weapons.contains_key(id));
-    let slots = hotkeys.iter().flat_map(|h| h.0.iter().flatten()).map(|s| FormId(s.item)).filter(|id| weapons.contains_key(id)).map(Some);
-    let first = std::iter::once(held).chain(slots).find(|w| !ahead.seen.contains(w));
+    let first = std::iter::once(held).chain(slots()).find(|w| !ahead.seen.contains(w));
     let next = first.or_else(|| {
         let carried = || inventory.iter().map(|(id, _)| id).filter(|id| weapons.contains_key(id)).map(Some);
         (ahead.urgent.is_empty() && ahead.pending.is_empty()).then(|| carried().find(|w| !ahead.seen.contains(w))).flatten()
@@ -136,15 +194,24 @@ pub(super) fn read_ahead(
         ahead.seen.insert(weapon);
         let w = weapon.and_then(|w| weapons.get(&w));
         let prefix = w.and_then(|w| w.anim_type.as_deref()).and_then(AnimType::from_name).map_or(UNARMED, AnimType::prefix);
-        let choices = choices(prefix, w.and_then(|w| w.grip), weapon.and_then(|w| combat.forms.weapons.get(&w)), body.female);
-        let found: Vec<String> = ahead.folders.iter().flat_map(|folder| files(&choices, folder, |p| data.vfs.exists(p))).collect();
-        if first.is_none() {
-            ahead.pending.extend(found);
+        let stats = weapon.and_then(|w| combat.forms.weapons.get(&w)).cloned();
+        let look = Lookup { prefix, grip: w.and_then(|w| w.grip), stats, female: body.female, folders: ahead.folders.clone() };
+        let place = if first.is_none() {
+            Place::Carried
         } else if weapon == held {
-            // Before all else, its draw first.
-            found.into_iter().rev().for_each(|p| ahead.urgent.push_front(p));
+            Place::Held
         } else {
-            ahead.urgent.extend(found);
+            Place::Hotkey
+        };
+        let vfs = data.vfs.clone();
+        if looks_up_aside() {
+            let pool: &TaskPool = match IoTaskPool::try_get() {
+                Some(io) => io,
+                None => nvf_assets::read_pool::read_pool(),
+            };
+            ahead.looking = Some((place, pool.spawn(async move { look.files(|p| vfs.exists(p)) })));
+        } else {
+            ahead.queue(place, look.files(|p| vfs.exists(p)));
         }
         return;
     }
@@ -176,5 +243,28 @@ mod tests {
             assert_eq!(got.iter().filter(|g| g == p).count(), 1, "{p} once in {got:?}");
         }
         assert_eq!(got.len(), 5, "no other weapon's: {got:?}");
+    }
+
+    /// The worker retains the priority the weapon had at lookup.
+    #[test]
+    fn a_weapon_looked_up_aside_takes_its_place() {
+        let there = ["1\\2hrequip.kf", "1\\2hraim.kf", "3\\2hrequip.kf"];
+        let look = Lookup { prefix: "2hr", grip: None, stats: None, female: false, folders: vec!["3\\".into(), "1\\".into()] };
+        let task = nvf_assets::read_pool::read_pool().spawn(async move { look.files(|p| there.contains(&p)) });
+        let found = bevy::tasks::block_on(task);
+        let choices = choices("2hr", None, None, false);
+        let each: Vec<String> = ["3\\", "1\\"].iter().flat_map(|f| files(&choices, f, |p| there.contains(&p))).collect();
+        assert_eq!(found, each);
+        assert_eq!(found[0], "3\\2hrequip.kf");
+
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut a = ClipsAhead::default();
+        a.queue(Place::Hotkey, names(&["b1", "b2"]));
+        a.queue(Place::Carried, names(&["d"]));
+        a.queue(Place::Hotkey, names(&["c"]));
+        a.queue(Place::Held, names(&["a1", "a2"]));
+        assert_eq!(Vec::from(a.urgent.clone()), names(&["a1", "a2", "b1", "b2", "c"]));
+        assert_eq!(Vec::from(a.pending.clone()), names(&["d"]));
+
     }
 }
