@@ -14,9 +14,10 @@ use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, Speci
 use bevy::shader::ShaderRef;
 use nvf_assets::model::ModelCtx;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::far_plants;
+use crate::tree_far;
 use crate::world::WorldData;
 
 pub type LeafMaterial = ExtendedMaterial<StandardMaterial, LeafCards>;
@@ -36,11 +37,28 @@ const WIND_DIRECTION_DEG: f32 = 120.0;
 pub use nvf_shader_types::WindParams;
 
 /// Leaf cards: camera-facing, rocking and rustling (vertex shaders of the main pass and
-/// the prepass, so depth and shadows match).
+/// the prepass, so depth and shadows match). With `far_normals`, a far tree on one card
+/// (tree_far.rs).
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[bind_group_data(LeafKey)]
 pub struct LeafCards {
     #[uniform(100)]
     pub wind: WindParams,
+    /// The normals of a far tree's pictures.
+    #[texture(101)]
+    pub far_normals: Option<Handle<Image>>,
+}
+
+/// Whether a [`LeafMaterial`] draws a far tree on one card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LeafKey {
+    far: bool,
+}
+
+impl From<&LeafCards> for LeafKey {
+    fn from(l: &LeafCards) -> Self {
+        LeafKey { far: l.far_normals.is_some() }
+    }
 }
 
 /// Bark: rocking with the leaves.
@@ -106,9 +124,10 @@ impl MaterialExtension for LeafCards {
         _: &MeshVertexBufferLayoutRef,
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        descriptor.vertex.shader_defs.push("TREE_LEAVES".into());
+        let far = key.bind_group_data.far;
+        descriptor.vertex.shader_defs.push(if far { "TREE_FAR" } else { "TREE_LEAVES" }.into());
         // Fewer, larger cards with distance (Lighter distant plants).
-        if far_plants::parts().leaves {
+        if !far && far_plants::parts().leaves {
             descriptor.vertex.shader_defs.push("TREE_THIN".into());
         }
         // Trees fade in and out with their cells (fade.rs).
@@ -122,6 +141,9 @@ impl MaterialExtension for LeafCards {
         if !descriptor.vertex.shader_defs.contains(&"PREPASS_PIPELINE".into()) {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push("NVF_CROWN_SHADOW".into());
+                if far {
+                    fragment.shader_defs.push("TREE_FAR".into());
+                }
             }
         }
         Ok(())
@@ -249,10 +271,14 @@ fn wind(
                     }
                 }
                 PartMaterial::Leaves(h) => {
-                    // Read first: taking the asset mutably marks it changed.
-                    if leaves.get(h).is_some_and(|m| m.extension.wind.wind != dir) {
-                        if let Some(mut m) = leaves.get_mut(h) {
-                            set(&mut m.extension.wind);
+                    // And the tree's far card (tree_far.rs).
+                    let card = p.card.as_ref().and_then(|c| c.get()).map(|c| &c.material);
+                    for h in std::iter::once(h).chain(card) {
+                        // Read first: taking the asset mutably marks it changed.
+                        if leaves.get(h).is_some_and(|m| m.extension.wind.wind != dir) {
+                            if let Some(mut m) = leaves.get_mut(h) {
+                                set(&mut m.extension.wind);
+                            }
                         }
                     }
                 }
@@ -279,6 +305,9 @@ pub struct TreePart {
     pub coarse: Option<Handle<Mesh>>,
     /// Leaf cards: the meshes for far away (far_plants.rs), when the run uses them.
     pub tiers: Option<Arc<far_plants::LeafTiers>>,
+    /// Leaf cards: the whole tree on one card for far away (tree_far.rs), when the run uses it;
+    /// empty until its pictures are made.
+    pub card: Option<Arc<OnceLock<tree_far::Card>>>,
 }
 
 /// Headings around the trunk that leaf cards have a draw order for.
@@ -368,6 +397,8 @@ pub struct TreeCtx<'w> {
     cache: ResMut<'w, TreeCache>,
     leaf_materials: ResMut<'w, Assets<LeafMaterial>>,
     bark_materials: ResMut<'w, Assets<BarkMaterial>>,
+    /// The far cards' pictures being made; there in a run that uses them.
+    pictures: Option<ResMut<'w, tree_far::Pictures>>,
 }
 
 impl TreeCtx<'_> {
@@ -381,7 +412,7 @@ impl TreeCtx<'_> {
         if let Some(v) = self.cache.0.get(&tree) {
             return v.clone();
         }
-        let made = build(world, tree, models, &mut self.leaf_materials, &mut self.bark_materials).map(Arc::new);
+        let made = build(world, tree, models, &mut self.leaf_materials, &mut self.bark_materials, self.pictures.as_deref_mut()).map(Arc::new);
         if made.is_none() {
             warn!("TREE {tree:08X}: no generated geometry, drawing its billboard");
         }
@@ -396,6 +427,7 @@ fn build(
     models: &mut ModelCtx,
     leaf_materials: &mut Assets<LeafMaterial>,
     bark_materials: &mut Assets<BarkMaterial>,
+    pictures: Option<&mut tree_far::Pictures>,
 ) -> Option<TreeVisual> {
     let rec = fnv_world::placed::tree_record(world.lo, world.schema, tree)?;
     let bytes = models.data.read(&rec.model)?;
@@ -403,7 +435,7 @@ fn build(
     let (spt, g, coarse) = match nvf_assets::guard::guarded(|| {
         let spt = fnv_spt::Tree::parse(&bytes).map_err(|e| e.to_string())?;
         let mut g = fnv_spt::generate(&spt);
-        let coarse = far_plants::parts().bark.then(|| {
+        let coarse = (far_plants::parts().bark || pictures.is_some()).then(|| {
             // Game units to the tree's own: the inverse of `scale` below.
             let units = g.width().max(g.top()) / rec.size.unwrap_or(1.0).max(1e-6);
             fnv_spt::generate_coarse(&spt, far_plants::THIN_BRANCH * units)
@@ -428,6 +460,9 @@ fn build(
     // Room for the swing (tree.wesl ROCK: a quarter of the height at the top).
     let sway = 0.3 * g.top();
 
+    // The wood as the tree's far pictures show it.
+    let mut pictured = None;
+
     if !g.indices.is_empty() {
         let bark = bark_texture(&spt.bark_texture);
         let image = bark.and_then(|b| models.textures.get(&b, true, &models.data, &mut models.images, models.formats.as_deref()));
@@ -446,7 +481,7 @@ fn build(
         };
         let mat = bark_materials.add(BarkMaterial {
             base: StandardMaterial {
-                base_color: if image.is_some() { Color::WHITE } else { Color::srgb(0.3, 0.25, 0.2) },
+                base_color: if image.is_some() { Color::WHITE } else { PLAIN_BARK },
                 base_color_texture: image,
                 perceptual_roughness: 0.9,
                 reflectance: 0.2,
@@ -454,10 +489,14 @@ fn build(
             },
             extension: BarkWind { wind },
         });
+        let coarse = coarse.filter(|c| !c.indices.is_empty());
+        if pictures.is_some() {
+            pictured = Some(mesh_of(coarse.as_ref().unwrap_or(&g)));
+        }
         // Wood of 3-sided branches hardly gets lighter: only a third fewer triangles are worth a
         // second mesh.
-        let coarse = coarse.filter(|c| !c.indices.is_empty() && 3 * c.indices.len() <= 2 * g.indices.len()).map(|c| models.meshes.add(mesh_of(&c)));
-        parts.push(TreePart { mesh: models.meshes.add(mesh_of(&g)), material: PartMaterial::Bark(mat), aabb, leaf_orders: None, coarse, tiers: None });
+        let coarse = coarse.filter(|c| far_plants::parts().bark && 3 * c.indices.len() <= 2 * g.indices.len()).map(|c| models.meshes.add(mesh_of(&c)));
+        parts.push(TreePart { mesh: models.meshes.add(mesh_of(&g)), material: PartMaterial::Bark(mat), aabb, leaf_orders: None, coarse, tiers: None, card: None });
     }
 
     if !g.leaves.is_empty() {
@@ -567,9 +606,13 @@ fn build(
                 reflectance: 0.1,
                 ..default()
             },
-            extension: LeafCards { wind: WindParams { crown, ..wind } },
+            extension: LeafCards { wind: WindParams { crown, ..wind }, far_normals: None },
         });
-        parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)), coarse: None, tiers });
+        let card = pictures.map(|p| {
+            let model = tree_far::Model::new(pictured.as_ref(), &mesh, scale);
+            p.start(model, models.data.clone(), bark_texture(&spt.bark_texture), texture.to_string(), mat.clone())
+        });
+        parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)), coarse: None, tiers, card });
     }
     (!parts.is_empty()).then_some(TreeVisual { parts, scale })
 }
@@ -621,6 +664,9 @@ impl LeafArea {
 
 pub static LEAF_AREA: std::sync::Mutex<LeafArea> = std::sync::Mutex::new(LeafArea { whole: 0.0, kept: 0.0, trees: 0 });
 
+/// The colour of bark without a texture.
+pub const PLAIN_BARK: Color = Color::srgb(0.3, 0.25, 0.2);
+
 /// Vertex colour for a dimming brightness. The brightness is a display-space factor (the
 /// original shades in display space [hypothesis]); this renderer lights in linear space,
 /// where the same darkening is the factor to the power 2.2.
@@ -652,6 +698,7 @@ fn bounds(points: impl Iterator<Item = [f32; 3]>, pad: f32) -> Aabb {
 /// relative to the parent). Returns the number of parts.
 pub fn spawn(commands: &mut Commands, parent: Entity, v: &TreeVisual, rt: Mat4, extra: impl Bundle + Clone) -> usize {
     let t = Transform::from_matrix(rt * Mat4::from_scale(Vec3::splat(v.scale)));
+    let mut wood = None;
     for p in &v.parts {
         let common = (Mesh3d(p.mesh.clone()), t, p.aabb, NoAutoAabb, extra.clone(), crate::shadow_rate::TreePart);
         match &p.material {
@@ -660,6 +707,7 @@ pub fn spawn(commands: &mut Commands, parent: Entity, v: &TreeVisual, rt: Mat4, 
                 if let Some(coarse) = &p.coarse {
                     bark.insert(far_plants::BarkDetail::new(p.mesh.clone(), coarse.clone()));
                 }
+                wood = Some(bark.id());
             }
             // Leaf cards cast shadows (onto the ground and other objects) but receive
             // none: in the shadow pass they face the light, in the main pass the camera,
@@ -672,8 +720,8 @@ pub fn spawn(commands: &mut Commands, parent: Entity, v: &TreeVisual, rt: Mat4, 
                 if let Some(orders) = &p.leaf_orders {
                     leaves.insert(LeafOrder { meshes: orders.clone(), current: 0 });
                 }
-                if let Some(tiers) = &p.tiers {
-                    leaves.insert(far_plants::FarLeaves::new(tiers.clone()));
+                if p.tiers.is_some() || p.card.is_some() {
+                    leaves.insert(far_plants::FarLeaves::new(p.tiers.clone(), p.card.clone(), wood));
                 }
             }
         }

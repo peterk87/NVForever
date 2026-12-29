@@ -10,6 +10,7 @@
 //! | `leaves` | 3,072 | fewer leaf cards with distance, each one larger (tree.wesl `card_keep`) |
 //! | `bark` | 4,500 | the same branches with fewer triangles ([`BarkDetail`]) |
 //! | `meshes` | 5,120 | leaf meshes without the cards the shader drops there ([`LEAF_TIERS`]) |
+//! | `card` | 5,120, once a plant is 44 pixels high | the whole plant as one card with its picture (tree_far.rs); not under Physical lighting |
 //!
 //! The distances and shares are [design], chosen by eye. Nearer plants are drawn as before, and
 //! the sun's shadow maps keep every leaf card at any distance; far wood casts the shadow of its
@@ -25,6 +26,8 @@
 use crate::place_layers::{restored, PlaceLayered, PlaceSlots, Slot, SlotAware};
 use crate::sky::SHADOW_LAYER;
 use crate::tree::{leaf_indices, order_leaves, LeafMaterial, LeafOrder, LEAF_ORDERS};
+use crate::tree_far::{self, Card};
+use crate::world::LateMeshes;
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::{NoAutoAabb, RenderLayers, VisibilityRange, VisibilitySystems};
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
@@ -52,10 +55,11 @@ pub struct Parts {
     pub bark: bool,
     /// Never without `leaves`: the meshes lack the cards which that part's shader drops.
     pub meshes: bool,
+    pub card: bool,
 }
 
 impl Parts {
-    const ALL: Parts = Parts { leaves: true, bark: true, meshes: true };
+    const ALL: Parts = Parts { leaves: true, bark: true, meshes: true, card: true };
 }
 
 /// The run's state, decided once.
@@ -82,7 +86,7 @@ fn decide(aid: Option<&str>, stored: Option<bool>) -> Parts {
         Some("0") => Parts::default(),
         Some(names) if !names.is_empty() => {
             let has = |n: &str| names.split(',').any(|p| p.trim().eq_ignore_ascii_case(n));
-            Parts { leaves: has("leaves") || has("meshes"), bark: has("bark"), meshes: has("meshes") }
+            Parts { leaves: has("leaves") || has("meshes"), bark: has("bark"), meshes: has("meshes"), card: has("card") }
         }
         _ if stored == Some(true) => Parts::ALL,
         _ => Parts::default(),
@@ -126,7 +130,11 @@ impl Plugin for FarPlantsPlugin {
         if parts.bark {
             app.add_systems(PostUpdate, choose_bark.after(TransformSystems::Propagate));
         }
-        if parts.meshes {
+        // Under Physical lighting light also comes through the leaves, which a picture does not show.
+        if parts.card && !nvf_assets::authored::physical_pbr() {
+            app.init_resource::<tree_far::Pictures>().add_systems(Update, tree_far::finish_pictures);
+        }
+        if parts.meshes || parts.card {
             app.add_systems(PostUpdate, draw_far_leaves.after(order_leaves).before(VisibilitySystems::CheckVisibility));
         }
     }
@@ -141,6 +149,8 @@ struct Eye {
     at: Vec3,
     /// For a view without perspective (the minimap's, from above): from the world to its picture.
     flat: Option<Mat4>,
+    /// Pixels that one game unit covers at a distance of one, straight ahead.
+    pixels_at_one: f32,
 }
 
 impl Eye {
@@ -151,6 +161,12 @@ impl Eye {
         let p = clip_from_world.project_point3(plant);
         if p.x.abs().max(p.y.abs()) < 1.2 && (0.0..=1.0).contains(&p.z) { 0.0 } else { f32::INFINITY }
     }
+
+    /// Whether the plant at `at` may be drawn as its card for this camera; `now`: it is.
+    fn takes_card(&self, card: &Card, at: Vec3, now: bool) -> bool {
+        let d = self.distance(at);
+        tree_far::wants_card(card.size * self.pixels_at_one / d, d, self.at.y - at.y, now)
+    }
 }
 
 /// The active cameras. The minimap's counts between its pictures too: it is active only in the
@@ -160,7 +176,9 @@ fn eyes_of(cameras: &Cameras) -> Vec<Eye> {
     for (place, camera, projection) in cameras {
         let flat = matches!(projection, Projection::Orthographic(_)).then(|| camera.clip_from_view() * place.to_matrix().inverse());
         if camera.is_active || flat.is_some() {
-            eyes.push(Eye { at: place.translation(), flat });
+            // Without perspective the size does not follow the distance: `Eye::distance` decides.
+            let height = if flat.is_some() { 0.0 } else { camera.physical_viewport_size().map_or(f32::INFINITY, |s| s.y as f32) };
+            eyes.push(Eye { at: place.translation(), flat, pixels_at_one: 0.5 * height * camera.clip_from_view().y_axis.y.abs() });
         }
     }
     eyes
@@ -238,7 +256,7 @@ fn card_hash(p: Vec3) -> f32 {
 
 /// tree.wesl `card_keep` for the leaf card at `place` (the plant's own space) seen from `d` game
 /// units away: how many times as large it is drawn, 0 when it is dropped.
-fn card_keep(place: Vec3, d: f32) -> f32 {
+pub fn card_keep(place: Vec3, d: f32) -> f32 {
     let f = (THIN_NEAR / d.max(1.0)).clamp(THIN_MIN, 1.0);
     if f >= 1.0 {
         return 1.0;
@@ -294,6 +312,11 @@ fn tiers_passed(d: f32, now: usize) -> usize {
     LEAF_TIERS.iter().enumerate().take_while(|&(i, &t)| d > t + if i < now { LEAF_TIER_GAP / 2.0 } else { LEAF_TIER_GAP }).count()
 }
 
+/// Frames for which a plant is still drawn under a card it has just taken. The first plants to use
+/// a card need them: until its textures and its shaders' pipelines are ready the card is not drawn,
+/// and the plant would be gone for a moment.
+const OVERLAP: u8 = 60;
+
 /// What is seen of a plant.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Drawn {
@@ -302,26 +325,44 @@ enum Drawn {
     Itself,
     /// One of its [`LeafTiers`] in place of its leaves.
     Tier { tier: usize, order: usize },
+    /// Its [`Card`], for this many frames now ([`OVERLAP`] at most).
+    Card { frames: u8 },
+}
+
+impl Drawn {
+    /// Whether the leaves, the wood and the stand-in are seen.
+    fn seen(self) -> [bool; 3] {
+        match self {
+            Drawn::Itself => [true, true, false],
+            Drawn::Tier { .. } => [false, true, true],
+            Drawn::Card { frames } => [frames < OVERLAP, frames < OVERLAP, true],
+        }
+    }
 }
 
 /// On a plant's leaves: what is drawn in their place far away ([`draw_far_leaves`]).
 #[derive(Component)]
 pub struct FarLeaves {
-    tiers: Arc<LeafTiers>,
+    tiers: Option<Arc<LeafTiers>>,
+    /// The species' card, empty until its pictures are made.
+    card: Option<Arc<OnceLock<Card>>>,
+    /// The plant's wood, which the card shows too.
+    wood: Option<Entity>,
     drawn: Drawn,
     /// Made when it is first needed.
     stand_in: Option<Entity>,
 }
 
 impl FarLeaves {
-    pub fn new(tiers: Arc<LeafTiers>) -> FarLeaves {
-        FarLeaves { tiers, drawn: Drawn::Itself, stand_in: None }
+    pub fn new(tiers: Option<Arc<LeafTiers>>, card: Option<Arc<OnceLock<Card>>>, wood: Option<Entity>) -> FarLeaves {
+        FarLeaves { tiers, card, wood, drawn: Drawn::Itself, stand_in: None }
     }
 }
 
-/// What is seen in place of a far plant's leaves: a child of them, so it goes when they do.
+/// What is seen in place of a far plant's leaves, and as its card of its wood too: a child of the
+/// leaves, so it goes when they do.
 ///
-/// While it is seen the leaves are on [`SHADOW_LAYER`], which the sun and the lamps draw their
+/// What it is seen in place of is on [`SHADOW_LAYER`], which the sun and the lamps draw their
 /// shadow maps from and no camera draws. So the shadows are the whole plant's, with every setting
 /// of Sun shadows [design].
 #[derive(Component)]
@@ -329,38 +370,56 @@ struct StandIn;
 
 type FarPlant<'a> = (Entity, &'a GlobalTransform, &'a LeafOrder, &'a MeshMaterial3d<LeafMaterial>, &'a Aabb, Option<&'a PlaceLayered>, Option<&'a VisibilityRange>, &'a mut FarLeaves);
 
+type Look<'a> = (&'a mut Mesh3d, &'a mut MeshMaterial3d<LeafMaterial>);
+
 /// Show each far plant's [`StandIn`] in place of its leaves, with the mesh for the distance and the
-/// heading of the camera.
-fn draw_far_leaves(mut commands: Commands, cameras: Cameras, slots: Res<PlaceSlots>, mut plants: Query<FarPlant>, mut stand_ins: Query<&mut Mesh3d, With<StandIn>>) {
+/// heading of the camera, or in place of all of it as its card.
+fn draw_far_leaves(
+    mut commands: Commands,
+    cameras: Cameras,
+    slots: Res<PlaceSlots>,
+    mut late: Option<ResMut<LateMeshes>>,
+    mut plants: Query<FarPlant>,
+    mut stand_ins: Query<Look, (With<StandIn>, Without<FarLeaves>)>,
+) {
     let eyes = eyes_of(&cameras);
     if eyes.is_empty() {
         return;
     }
     for (e, at, order, material, aabb, placed, fade, mut far) in &mut plants {
-        let now = match far.drawn {
-            Drawn::Itself => 0,
+        let beyond = match far.drawn {
             Drawn::Tier { tier, .. } => tier + 1,
+            _ => 0,
         };
         // The plants of another place behind a seamless door stay themselves: the lights of this
         // one draw from SHADOW_LAYER too.
         let here = placed.map_or(Slot::A, |p| p.0) == slots.current;
-        let passed = if here { tiers_passed(nearest(&eyes, at.translation()), now) } else { 0 };
-        let want = match passed.checked_sub(1) {
-            Some(tier) => Drawn::Tier { tier, order: order.current / 2 },
-            None => Drawn::Itself,
+        let at = at.translation();
+        let frames = match far.drawn {
+            Drawn::Card { frames } => Some(frames),
+            _ => None,
+        };
+        let card = far.card.as_ref().and_then(|c| c.get()).filter(|c| here && eyes.iter().all(|e| e.takes_card(c, at, frames.is_some())));
+        let tier = far.tiers.as_ref().filter(|_| here).and_then(|t| Some((t, tiers_passed(nearest(&eyes, at), beyond).checked_sub(1)?)));
+        let card_wanted = card.is_some();
+        // What is wanted, and its mesh and material.
+        let (want, look) = if let Some(card) = card {
+            let frames = frames.map_or(0, |f| (f + 1).min(OVERLAP));
+            (Drawn::Card { frames }, Some((Mesh3d(card.mesh.clone()), MeshMaterial3d(card.material.clone()))))
+        } else if let Some((tiers, tier)) = tier {
+            let order = order.current / 2;
+            (Drawn::Tier { tier, order }, Some((Mesh3d(tiers[tier][order].clone()), material.clone())))
+        } else {
+            (Drawn::Itself, None)
         };
         if want == far.drawn {
             continue;
         }
-        let mesh = match want {
-            Drawn::Itself => None,
-            Drawn::Tier { tier, order } => Some(Mesh3d(far.tiers[tier][order].clone())),
-        };
         let Some(stand_in) = far.stand_in else {
-            let Some(mesh) = mesh else { continue };
+            let Some(look) = look else { continue };
             // Seen from the next frame on: a new entity is not drawn in its first.
             let unseen = (StandIn, RenderLayers::none(), NotShadowCaster, NotShadowReceiver);
-            let mut made = commands.spawn((mesh, material.clone(), Transform::IDENTITY, *aabb, NoAutoAabb, unseen, ChildOf(e)));
+            let mut made = commands.spawn((look, Transform::IDENTITY, *aabb, NoAutoAabb, unseen, ChildOf(e)));
             // As far faded in as its cell is; fade.rs gives it the later steps.
             if let Some(fade) = fade {
                 made.insert(fade.clone());
@@ -368,14 +427,21 @@ fn draw_far_leaves(mut commands: Commands, cameras: Cameras, slots: Res<PlaceSlo
             far.stand_in = Some(made.id());
             continue;
         };
-        if let Some(mesh) = mesh {
-            let Ok(mut has) = stand_ins.get_mut(stand_in) else { continue };
-            has.set_if_neq(mesh);
+        if let Some((mesh, material)) = look {
+            let Ok((mut has_mesh, mut has_material)) = stand_ins.get_mut(stand_in) else { continue };
+            let other_mesh = has_mesh.set_if_neq(mesh);
+            // A card's mesh may be made long after the stand-in, and not be uploaded yet.
+            if let Some(late) = late.as_mut().filter(|_| other_mesh && card_wanted) {
+                late.replaced(stand_in);
+            }
+            has_material.set_if_neq(material);
         }
-        let itself = want == Drawn::Itself;
-        if itself != (far.drawn == Drawn::Itself) {
-            show(&mut commands, e, itself, placed, RenderLayers::layer(SHADOW_LAYER));
-            show(&mut commands, stand_in, !itself, placed, RenderLayers::none());
+        let (was, now) = (far.drawn.seen(), want.seen());
+        let parts = [(Some(e), RenderLayers::layer(SHADOW_LAYER)), (far.wood, RenderLayers::layer(SHADOW_LAYER)), (Some(stand_in), RenderLayers::none())];
+        for (i, (part, unseen)) in parts.into_iter().enumerate() {
+            if let Some(part) = part.filter(|_| was[i] != now[i]) {
+                show(&mut commands, part, now[i], placed, unseen);
+            }
         }
         far.drawn = want;
     }
@@ -407,6 +473,7 @@ mod tests {
         assert_eq!(decide(Some(" Leaves"), None), Parts { leaves: true, ..off });
         assert_eq!(decide(Some("bark, leaves"), None), Parts { leaves: true, bark: true, ..off });
         assert_eq!(decide(Some("meshes"), None), Parts { leaves: true, meshes: true, ..off }, "never the meshes alone");
+        assert_eq!(decide(Some("card"), None), Parts { card: true, ..off });
         assert_eq!(decide(Some("grass"), Some(true)), off, "no part's name");
         assert_eq!(parts(), off, "a test draws every plant in full");
     }
@@ -437,12 +504,15 @@ mod tests {
         assert_eq!(app.world().get::<Mesh3d>(wood).unwrap().0, full);
     }
 
-    /// A plant with a mesh for each tier and draw order, at the origin, and a camera.
+    /// A plant with a mesh for each tier and draw order, at the origin, and a camera. Its card is
+    /// not made yet.
     struct Plant {
         app: App,
         eye: Entity,
         leaves: Entity,
+        wood: Entity,
         tiers: Arc<LeafTiers>,
+        card: Arc<OnceLock<Card>>,
     }
 
     impl Plant {
@@ -457,8 +527,11 @@ mod tests {
             let world = app.world_mut();
             let eye = world.spawn((Camera::default(), Projection::default(), SlotAware, GlobalTransform::IDENTITY)).id();
             let order = LeafOrder { meshes: near.clone(), current: 2 };
-            let leaves = world.spawn((Mesh3d(near[2].clone()), MeshMaterial3d(material), GlobalTransform::IDENTITY, Aabb::default(), order, FarLeaves::new(tiers.clone()))).id();
-            Plant { app, eye, leaves, tiers }
+            let wood = world.spawn_empty().id();
+            let card = Arc::new(OnceLock::new());
+            let far = FarLeaves::new(Some(tiers.clone()), Some(card.clone()), Some(wood));
+            let leaves = world.spawn((Mesh3d(near[2].clone()), MeshMaterial3d(material), GlobalTransform::IDENTITY, Aabb::default(), order, far)).id();
+            Plant { app, eye, leaves, wood, tiers, card }
         }
 
         /// The camera `d` units away, and a frame later.
@@ -520,6 +593,30 @@ mod tests {
     }
 
     #[test]
+    fn a_new_card_is_drawn_over_the_plant_before_it_replaces_leaves_and_wood() {
+        let mut p = Plant::new();
+        // A picture of 1,440 lines; a camera without a size takes no cards.
+        let eye = p.eye;
+        let viewport = bevy::camera::Viewport { physical_size: UVec2::new(2560, 1440), ..default() };
+        p.app.world_mut().get_mut::<Camera>(eye).unwrap().viewport = Some(viewport);
+        let shadow = Some(RenderLayers::layer(SHADOW_LAYER));
+        p.seen_from(BEYOND).frame();
+        assert_eq!((p.both(), p.layers(p.wood)), (far_away(), None), "no card yet: a mesh with fewer leaf cards");
+        let mesh = p.app.world_mut().resource_mut::<Assets<Mesh>>().add(Cuboid::default());
+        let material = p.app.world_mut().resource_mut::<Assets<LeafMaterial>>().add(LeafMaterial::default());
+        assert!(p.card.set(Card { mesh: mesh.clone(), material: material.clone(), size: 100.0 }).is_ok());
+        for _ in 0..OVERLAP {
+            assert_eq!((p.frame().both(), p.layers(p.wood)), ([None, None], None));
+        }
+        let world = p.app.world();
+        let stand_in = p.stand_in().unwrap();
+        assert_eq!((&world.get::<Mesh3d>(stand_in).unwrap().0, &world.get::<MeshMaterial3d<LeafMaterial>>(stand_in).unwrap().0), (&mesh, &material));
+        assert_eq!((p.frame().both(), p.layers(p.wood)), (far_away(), shadow.clone()));
+        assert_eq!((p.frame().both(), p.layers(p.wood)), (far_away(), shadow));
+        assert_eq!((p.seen_from(100.0).both(), p.layers(p.wood)), (itself(), None));
+    }
+
+    #[test]
     fn a_plant_near_any_camera_or_in_another_place_is_drawn_itself() {
         let mut p = Plant::new();
         p.seen_from(BEYOND).frame();
@@ -546,11 +643,14 @@ mod tests {
         // 2,000 units wide and high, 500 above the ground.
         let view = OrthographicProjection { near: 0.0, far: 1000.0, area: Rect::new(-1000.0, -1000.0, 1000.0, 1000.0), ..OrthographicProjection::default_3d() };
         let at = GlobalTransform::from(Transform::from_xyz(0.0, 500.0, 0.0).looking_to(Vec3::NEG_Y, Vec3::NEG_Z));
-        let eye = Eye { at: at.translation(), flat: Some(bevy::camera::CameraProjection::get_clip_from_view(&view) * at.to_matrix().inverse()) };
+        let eye = Eye { at: at.translation(), flat: Some(bevy::camera::CameraProjection::get_clip_from_view(&view) * at.to_matrix().inverse()), pixels_at_one: 0.0 };
         assert_eq!(eye.distance(Vec3::new(900.0, 0.0, -900.0)), 0.0);
         assert_eq!(eye.distance(Vec3::new(1100.0, 0.0, 0.0)), 0.0, "its crown may reach in");
         assert_eq!(eye.distance(Vec3::new(1300.0, 0.0, 0.0)), f32::INFINITY);
         assert_eq!(eye.distance(Vec3::new(0.0, 600.0, 0.0)), f32::INFINITY, "above the camera");
+        // A card stands upright: it must not be in the picture, and may be elsewhere.
+        let card = Card { mesh: Handle::default(), material: Handle::default(), size: 100.0 };
+        assert!(!eye.takes_card(&card, Vec3::ZERO, true) && eye.takes_card(&card, Vec3::new(1300.0, 0.0, 0.0), false));
     }
 
     #[test]
