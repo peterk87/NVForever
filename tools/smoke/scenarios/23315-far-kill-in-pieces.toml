@@ -1,0 +1,16 @@
+[[scenario]]
+name = "far-kill-in-pieces"
+source = "a player's report: actors sniped from afar vanished. A shot that blows the torso apart takes the whole body with it, and the pieces, all that is left to be seen, were taken for lost in the frame they were thrown where physics is not loaded: outdoors it loads only in the player's square and one ring (engine/nvf-play/src/phys/cells.rs RADIUS). There they now fall by themselves (engine/nvforever/src/dismember/afar.rs)"
+note = "far-kill-falls' settler and place: GoodspringsSettler01Ref (0x00104F03) is moved 8,400 units north at 6 s, two squares off, drawn (radius 2) but without physics. The hit aid kills it at 8 s with a sniper rifle on the torso, with every dismemberment roll 0 and the Bloody Mess perk, without which a person's torso does not explode (crates/fnv-combat/src/dismember.rs), so the torso blows apart. Its pieces come down by themselves and lie there; at 16 s the player is moved to them, physics loads there and they have bodies again. None is lost, all are there at the end"
+areas = ["combat", "physics"]
+paths = ["engine/nvforever/src/dismember.rs", "engine/nvforever/src/dismember/afar.rs", "engine/nvf-play/src/phys/cells.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_DISMEMBER_ROLL = "0", NVF_PLAY_TEST_CONSOLE = "4:player.addperk BloodyMess;4.3:close;6:00104F03.moveto player 0 8400 0;6.3:close;16:player.moveto 00104F03;16.3:close", NVF_PLAY_TEST_HIT = "8:GoodspringsSettler01Ref:1000:WeapSniperRifle:limb=EnduranceCondition" }
+args = ["--cell", "Goodsprings", "--pos=-45600,65000,7000", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 30
+order = [[
+  { re = 'dismember: .* 0x00104F03: Torso exploded', label = "the shot blows the settler's torso apart two squares off" },
+  { re = 'dismember: gore for 00104F03 Torso exploded: [1-9][0-9]* pieces .*falling by themselves \(no physics there\)', label = "its pieces fly without physics" },
+  { re = 'dismember: gore of 00104F03 is down where no physics is loaded', label = "they come down and lie there" },
+  { re = 'dismember: [1-9][0-9]* gore pieces have a body as physics loads where they are, 0 lie on', label = "once the player is there physics has them" },
+  { re = 'dismember summary: .* [1-9][0-9]* gore pieces thrown, 0 lost .* [1-9][0-9]* still out', label = "none was lost" },
+]]
