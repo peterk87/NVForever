@@ -496,8 +496,26 @@ pub fn depth_equal(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipe
         if depth_stencil.depth_write_enabled == Some(true) && depth_stencil.depth_compare == Some(CompareFunction::GreaterEqual) {
             depth_stencil.depth_write_enabled = Some(false);
             depth_stencil.depth_compare = Some(CompareFunction::Equal);
+            if fade_in_prepass_only() {
+                if let Some(fragment) = descriptor.fragment.as_mut() {
+                    fragment.shader_defs.push(FADED_IN_PREPASS_DEF.into());
+                }
+            }
         }
     }
+}
+
+/// The main pass's def where [`depth_equal`] applies: the prepass has left out the pixels a
+/// fade leaves out, and this pass draws only what the prepass drew, so Bevy's
+/// `visibility_range_dither` has nothing left to throw away and is not called. Every shape
+/// of a streamed cell keeps the fading pipeline (nvforever fade.rs), and with it had a
+/// `discard` in nearly every opaque pixel.
+pub const FADED_IN_PREPASS_DEF: &str = "NVF_FADED_IN_PREPASS";
+
+/// `NVF_FADE_TWICE=1`: the main pass goes over the fades again, as before.
+fn fade_in_prepass_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_FADE_TWICE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The shader def under which the lighting takes the ambient occlusion on the ambient light
@@ -3073,10 +3091,13 @@ mod tests {
         let mut d = main_pipeline(4, None);
         depth_equal(&mut d, MeshPipelineKey::DEPTH_PREPASS);
         assert_eq!(depth_state(&d), EQUAL_DEPTH);
+        let faded = |d: &RenderPipelineDescriptor| d.fragment.as_ref().unwrap().shader_defs.contains(&FADED_IN_PREPASS_DEF.into());
+        assert!(faded(&d), "the prepass has left out what a fade leaves out");
         // No prepass in the view: nothing wrote the depth to be equal to.
         let mut d = main_pipeline(4, None);
         depth_equal(&mut d, MeshPipelineKey::NONE);
         assert_eq!(depth_state(&d), UPSTREAM_DEPTH);
+        assert!(!faded(&d));
         // A blended pipeline, an alpha-to-coverage one, and a prepass or shadow pipeline.
         let mut d = main_pipeline(4, Some(bevy::render::render_resource::BlendState::ALPHA_BLENDING));
         depth_equal(&mut d, MeshPipelineKey::DEPTH_PREPASS);

@@ -178,7 +178,7 @@ fn fragment(
     in: VertexOutput,
     @builtin(front_facing) is_front: bool,
 ) -> FragmentOutput {
-    @if(!PREPASS_PIPELINE && VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
+    @if(!PREPASS_PIPELINE && VISIBILITY_RANGE_DITHER && !NVF_FADED_IN_PREPASS) visibility_range_dither(in.position, in.visibility_range_dither);
     var pbr_input = pbr_input_from_standard_material(in, is_front);
     // The share of the pixel's samples the leaf covers: 1 at the cutoff and above, falling
     // to 0 within a pixel outside it.
