@@ -235,6 +235,10 @@ pub(crate) struct RagdollBodies {
     through: Vec<(u16, u32)>,
     /// The joints it last found parted (by stored index).
     parted: Vec<usize>,
+    /// Bodies, a bit each, of parts that blew apart ([`PhysWorld::set_ragdoll_undrawn`]).
+    undrawn: u64,
+    /// The parts gone it was last told of ([`PhysWorld::ragdoll_parts_changed`]).
+    gone: [usize; 2],
 }
 
 /// A joint whose two pivots are farther apart than this, game units, is held open by what
@@ -284,7 +288,19 @@ impl PhysicsHooks for RagdollHooks<'_> {
             let alive_or_corpse = matches!(other, Some(Owner::Character { .. } | Owner::Actor { .. })) && !PhysWorld::is_gore(other);
             return (!alive_or_corpse).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES);
         }
-        match (rag(c.rigid_body1), rag(c.rigid_body2)) {
+        let (r1, r2) = (rag(c.rigid_body1), rag(c.rigid_body2));
+        // Nothing comes to rest on what is not there to be seen.
+        let loose = |b: Option<RigidBodyHandle>| b.and_then(|h| c.bodies.get(h)).is_some_and(|b| b.is_dynamic());
+        if match (r1, r2) {
+            (Some((fa, _)), Some((fb, _))) if fa == fb => false,
+            (Some(a), Some(b)) => self.undrawn(a) || self.undrawn(b),
+            (Some(a), None) => loose(c.rigid_body2) && self.undrawn(a),
+            (None, Some(b)) => loose(c.rigid_body1) && self.undrawn(b),
+            (None, None) => false,
+        } {
+            return None;
+        }
+        match (r1, r2) {
             (Some((fa, ia)), Some((fb, ib))) if fa == fb => {
                 let row = self.ragdolls.get(&fa).and_then(|r| r.collide.get(ia as usize)).copied().unwrap_or(0);
                 (ib < 64 && row & (1 << ib) != 0).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES)
@@ -301,6 +317,11 @@ impl PhysicsHooks for RagdollHooks<'_> {
 }
 
 impl RagdollHooks<'_> {
+    /// Whether nothing is drawn any more of body `i` of actor `rag`'s ragdoll.
+    fn undrawn(&self, (rag, i): (u32, u16)) -> bool {
+        i < 64 && self.ragdolls.get(&rag).is_some_and(|r| r.undrawn & (1 << i) != 0)
+    }
+
     /// Whether body `i` of actor `rag`'s ragdoll has contacts with a collider of `other`:
     /// not with characters or actor hit volumes, nor with a reference set to pass through
     /// it, nor with one that holds the body off its joint. A placed object's parts do not
@@ -583,35 +604,42 @@ pub fn cone_joints(j: &RagdollJoint, s: f32) -> Vec<GenericJoint> {
 impl PhysWorld {
     /// Add (or replace) the ragdoll of actor `s.form_id`: a dynamic body per ragdoll body
     /// at its bone's pose, joined by the ragdoll's constraints. The joints dismemberment
-    /// cut stay cut: those of the ragdoll it replaces, or of one set aside
-    /// ([`PhysWorld::set_ragdoll_aside`]).
+    /// cut stay cut, and what it left undrawn stays so: those of the ragdoll it replaces, or
+    /// of one set aside ([`PhysWorld::set_ragdoll_aside`]).
     pub fn add_ragdoll(&mut self, s: &RagdollStart) -> RagdollReport {
         let nodes: Vec<Option<Iso>> = (0..s.ragdoll.bodies.len()).map(|i| s.nodes.get(i).copied()).collect();
-        let cut = self.kept_cuts.remove(&s.form_id).or_else(|| self.ragdolls.get(&s.form_id).map(|r| r.cut.clone())).unwrap_or_default();
+        let (cut, undrawn) = self.kept_cuts.remove(&s.form_id).or_else(|| self.ragdolls.get(&s.form_id).map(|r| (r.cut.clone(), r.undrawn))).unwrap_or_default();
         let cut = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
-        self.build_ragdoll(s.form_id, s.ragdoll.clone(), s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false)
+        let report = self.build_ragdoll(s.form_id, s.ragdoll.clone(), s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false);
+        if let Some(r) = self.ragdolls.get_mut(&s.form_id) {
+            r.undrawn = undrawn;
+        }
+        report
     }
 
     /// Take actor `form_id`'s ragdoll out of the world to build it again later (its ground
     /// unloaded, or it is lifted out of the terrain): as [`PhysWorld::remove_ragdoll`], but
-    /// the joints dismemberment cut stay cut in the next [`PhysWorld::add_ragdoll`] (#6140:
+    /// the joints dismemberment cut stay cut in the next [`PhysWorld::add_ragdoll`], and
+    /// the bodies nothing is drawn of are still those (#6140:
     /// built again whole, a radscorpion whose limbs lay apart from it was yanked together
     /// and flung before dismemberment cut them again). Returns false without a ragdoll; one
     /// set aside already stays so, its cuts still kept (#10272).
     pub fn set_ragdoll_aside(&mut self, form_id: u32) -> bool {
-        let Some(cut) = self.ragdolls.get(&form_id).map(|r| r.cut.clone()) else { return false };
+        let Some((cut, undrawn)) = self.ragdolls.get(&form_id).map(|r| (r.cut.clone(), r.undrawn)) else { return false };
         let removed = self.remove_ragdoll(form_id);
-        self.keep_ragdoll_cuts(form_id, &cut);
+        if !cut.is_empty() || undrawn != 0 {
+            self.kept_cuts.insert(form_id, (cut, undrawn));
+        }
         removed
     }
 
     /// Leave the joints `cut` out of the next [`PhysWorld::add_ragdoll`] of actor `form_id`,
     /// in place of any kept from a ragdoll set aside (those stay when `cut` is empty): what the game knows to be severed from
-    /// a corpse this world has not held, one from a save (#10272). Nothing while its ragdoll
-    /// is in the world ([`PhysWorld::cut_ragdoll`]).
+    /// a corpse this world has not held, one from a save (#10272). What it left undrawn is kept
+    /// too. Nothing while its ragdoll is in the world ([`PhysWorld::cut_ragdoll`]).
     pub fn keep_ragdoll_cuts(&mut self, form_id: u32, cut: &[usize]) {
         if !cut.is_empty() && !self.ragdolls.contains_key(&form_id) {
-            self.kept_cuts.insert(form_id, cut.to_vec());
+            self.kept_cuts.entry(form_id).or_default().0 = cut.to_vec();
         }
     }
 
@@ -637,7 +665,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new() };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new(), undrawn: 0, gone: [0; 2] };
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -795,10 +823,10 @@ impl PhysWorld {
         let nodes: Vec<Option<Iso>> = nodes.iter().map(|b| b.as_ref().map(|b| Iso { translation: b.translation, rotation: b.rotation })).collect();
         let Some(r) = self.ragdolls.get(&form_id) else { return false };
         let (data, scale, parts, cut, object) = (r.data.clone(), r.scale, r.parts.clone(), r.cut.clone(), r.object);
-        let through = r.through.clone();
+        let (through, undrawn) = (r.through.clone(), r.undrawn);
         self.build_ragdoll(form_id, data, scale, parts, cut, &nodes, [0.0; 3], at_rest, object);
         if let Some(r) = self.ragdolls.get_mut(&form_id) {
-            r.through = through;
+            (r.through, r.undrawn) = (through, undrawn);
         }
         true
     }
@@ -831,10 +859,49 @@ impl PhysWorld {
         newly
     }
 
+    /// Of these bodies of an actor's ragdoll nothing is drawn any more, as the part they
+    /// belong to blew apart. They stay jointed to the rest and lie on the ground with it, but
+    /// from now on, in later rebuilds too, they meet only what does not move: a dropped weapon
+    /// came to rest on them and hung in the air [design]. What lay on them falls. Returns
+    /// whether any of them was drawn before; false without a ragdoll.
+    pub fn set_ragdoll_undrawn(&mut self, form_id: u32, bodies: &[usize]) -> bool {
+        let Some(r) = self.ragdolls.get_mut(&form_id) else { return false };
+        let new = bodies.iter().filter(|&&i| i < 64).fold(0u64, |m, &i| m | 1 << i) & !r.undrawn;
+        r.undrawn |= new;
+        let on: Vec<ColliderHandle> = (r.bodies.iter().enumerate())
+            .filter(|(i, _)| *i < 64 && new & (1 << i) != 0)
+            .filter_map(|(_, b)| self.w.bodies.get((*b)?))
+            .flat_map(|b| b.colliders().iter().copied())
+            .collect();
+        let mut lay = Vec::new();
+        for c in on {
+            for pair in self.w.contact_pairs_with(c) {
+                let other = if pair.collider1 == c { pair.collider2 } else { pair.collider1 };
+                lay.extend(self.w.colliders.get(other).and_then(|o| o.parent()));
+            }
+        }
+        for b in lay {
+            if let Some(body) = self.w.bodies.get_mut(b).filter(|x| x.is_dynamic()) {
+                body.wake_up(true);
+                // As in [`PhysWorld::wake_ref`].
+                self.struck.push(b);
+            }
+        }
+        new != 0
+    }
+
+    /// Note how many parts of the actor are severed and blown apart by now (`gone`), for a
+    /// caller about to tell its ragdoll of them ([`PhysWorld::cut_ragdoll`],
+    /// [`PhysWorld::set_ragdoll_undrawn`]). Returns false when it was told of as many before
+    /// and has not been built anew since: there is nothing to tell. False without a ragdoll.
+    pub fn ragdoll_parts_changed(&mut self, form_id: u32, gone: [usize; 2]) -> bool {
+        self.ragdolls.get_mut(&form_id).is_some_and(|r| std::mem::replace(&mut r.gone, gone) != gone)
+    }
+
     /// The stored joints of the actor's ragdoll that dismemberment cut: of its ragdoll in
     /// the world, or of one set aside ([`PhysWorld::set_ragdoll_aside`]).
     pub fn ragdoll_cut(&self, form_id: u32) -> Vec<usize> {
-        self.ragdolls.get(&form_id).map(|r| r.cut.clone()).or_else(|| self.kept_cuts.get(&form_id).cloned()).unwrap_or_default()
+        self.ragdolls.get(&form_id).map(|r| r.cut.clone()).or_else(|| self.kept_cuts.get(&form_id).map(|k| k.0.clone())).unwrap_or_default()
     }
 
     /// Hold a ragdoll where it lies: fixed bodies take the place of its jointed ones, so
