@@ -880,6 +880,97 @@ fn placed_clutter_that_falls_out_of_the_world_is_put_back() {
     assert!(p.between.redraw.is_empty());
 }
 
+/// Put made-up cell (`gx`, 0) in, reference `id` with it when its data place it there, at the
+/// simulation's pose (the made-up cells have no records, so the job names it itself).
+fn load_with(p: &mut PhysState, d: &PlayData, sim: &SimState, gx: i32, refs: Vec<u32>) {
+    let cell = PhysCell::Exterior(gx, 0);
+    let job = with_poses(Job { cell, refs, land: None, lands: Default::default(), surface: fnv_world::land_surface::SurfaceSpec::Stored, poses: Vec::new(), scales: Vec::new(), models: Vec::new() }, sim);
+    p.insert(&LoadCtx { d, sim, data: None }, fake_cell(&job));
+}
+
+/// A tumbleweed the wind blew into the next square loads with the square its data place it
+/// in. While the one it lies in is not loaded there is nothing under it: it waits there.
+#[test]
+fn placed_clutter_over_a_square_not_loaded_waits_for_its_ground() {
+    let d = play_data();
+    let (mut sim, id, _) = sim_with_crate();
+    let over = [CELL_SIZE + 500.0, 2000.0, 120.0];
+    sim.world.get(FormId(id)).unwrap().pos = over;
+    let mut p = state(true);
+    let run = |p: &mut PhysState, sim: &mut SimState| {
+        for _ in 0..300 {
+            p.world.step();
+            p.settle_placed(&mut sim.world);
+        }
+        p.world.ref_bodies(id)[0]
+    };
+    load_with(&mut p, &d, &sim, 0, vec![id]);
+    let b = run(&mut p, &mut sim);
+    assert!(b.sleeping && (b.translation[2] - over[2]).abs() < 5.0, "it fell: {b:?}");
+    // Its ground comes in: it comes to rest on it.
+    load_with(&mut p, &d, &sim, 1, Vec::new());
+    let b = run(&mut p, &mut sim);
+    let on_ground = |b: &fnv_phys::BodyState| (b.translation[2] - (0.01 * b.translation[0] + 0.005 * b.translation[1])).abs() < 25.0;
+    assert!(on_ground(&b), "{b:?}");
+    // The ground goes again, and something wakes it.
+    p.unload(PhysCell::Exterior(1, 0));
+    assert_eq!(p.world.wake_ref(id), 1);
+    let b = run(&mut p, &mut sim);
+    assert!(b.sleeping && on_ground(&b), "it fell: {b:?}");
+}
+
+/// A save made after clutter fell out of the world has it far under the ground, where nobody
+/// can reach it: it is put back where the data place it. What rolled down a slope stays.
+#[test]
+fn clutter_a_save_has_under_the_ground_is_put_back() {
+    let d = play_data();
+    for (placed_z, saved, back) in [
+        (400.0, [CELL_SIZE + 500.0, 2000.0, -3_855_690.0], true),
+        (400.0, [3000.0, 2000.0, -2_300.0], true),
+        (3000.0, [3000.0, 2000.0, 60.0], false),
+        (400.0, [3000.0, 2000.0, 20.0], false),
+    ] {
+        let id = fake_ref(0, 0, 5);
+        let placed = [3300.0, 2400.0, placed_z];
+        let mut sim = sim_with_placed(id, placed, [0.0, 0.0, 2.0]);
+        {
+            let s = sim.world.get(FormId(id)).unwrap();
+            (s.pos, s.rot) = (saved, [1.0, 0.5, 0.0]);
+        }
+        let mut p = state(true);
+        load_with(&mut p, &d, &sim, 0, vec![id]);
+        let changed = p.settle_placed(&mut sim.world);
+        let s = sim.world.peek(FormId(id)).unwrap();
+        let b = p.world.ref_bodies(id)[0];
+        if back {
+            assert_eq!(changed, vec![id], "drawn there: {saved:?}");
+            assert!(sim.moved_pose(id).is_none(), "{:?}", s.pos);
+            assert!(b.sleeping && (0..3).all(|i| (b.translation[i] - placed[i]).abs() < 0.01), "{b:?}");
+        } else {
+            assert_eq!(s.pos, saved);
+            assert!((b.translation[2] - saved[2]).abs() < 1.0, "{b:?}");
+        }
+    }
+}
+
+/// What a script sent to another cell (MoveTo) is where the script wants it: the height of its
+/// place in the data, in the other cell's space, says nothing about the ground there.
+#[test]
+fn clutter_a_script_moved_to_another_cell_is_not_put_back() {
+    let d = play_data();
+    let id = fake_ref(0, 0, 5);
+    let mut sim = sim_with_placed(id, [3300.0, 2400.0, 400.0], [0.0; 3]);
+    let there = [3000.0, 2000.0, -9_000.0];
+    {
+        let s = sim.world.get(FormId(id)).unwrap();
+        (s.cell, s.pos) = (Some(FormId(0x0600_0001)), there);
+    }
+    let mut p = state(true);
+    load_with(&mut p, &d, &sim, 0, vec![id]);
+    p.settle_placed(&mut sim.world);
+    assert_eq!(sim.world.peek(FormId(id)).unwrap().pos, there);
+}
+
 /// Placed clutter falling under physics is drawn between its last two steps
 /// (`PhysState::drawn_ref_pose`, `fnv_phys::drawn`): at the share of a step the stepper
 /// holds, from the pose before the step to the one after it, while the simulation holds

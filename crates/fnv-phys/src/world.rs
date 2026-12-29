@@ -1304,6 +1304,22 @@ impl PhysWorld {
         woken
     }
 
+    /// Put reference `form_id`'s dynamic bodies to sleep where they are, the opposite of
+    /// [`PhysWorld::wake_ref`]: for a body with nothing loaded under it yet. Returns how many
+    /// bodies there were.
+    pub fn rest_ref(&mut self, form_id: u32) -> usize {
+        let mut rested = 0;
+        for &b in self.refs.get(&form_id).into_iter().flatten() {
+            if let Some(body) = self.w.bodies.get_mut(b).filter(|x| x.is_dynamic()) {
+                body.set_linvel(Vector::ZERO, false);
+                body.set_angvel(Vector::ZERO, false);
+                body.sleep();
+                rested += 1;
+            }
+        }
+        rested
+    }
+
     /// Strike a reference's dynamic body at `at` with `impulse` (mass × game units per
     /// second), as a shot that hits loose clutter does (combat) [design]: the body nearest
     /// to `at` gains `impulse ÷ mass` of speed, at most `max_dv`, and is turned as a blow
@@ -1815,7 +1831,8 @@ impl PhysWorld {
 
     /// How far down the first body of reference `form_id` could go, up to `reach` game units,
     /// before it touched something, and what that is; 0 for one that touches something now.
-    /// Diagnostics: the gap the level data left under an item.
+    /// For the gap the level data left under an item, and for a loose body over ground that is
+    /// not loaded.
     pub fn ref_gap_below(&self, form_id: u32, reach: f32) -> Option<(f32, Option<Owner>)> {
         let b = *self.refs.get(&form_id)?.first()?;
         let options = rapier3d::parry::query::ShapeCastOptions { max_time_of_impact: reach * self.k, compute_impact_geometry_on_penetration: false, ..Default::default() };

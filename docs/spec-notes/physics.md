@@ -618,6 +618,12 @@ the terrain under the first one), not a body under the ground; it now measures e
 its own x, y (ragdoll.md §4, Guard). Smoke probes `sinking-drop-*-spot` and `sinking-corpse-*-spot` run at the reported
 spots.
 
+**Loose bodies without ground (`phys/adrift.rs`) [design].** A placed or dropped body that is
+awake over a square that is not loaded, with nothing solid under it, is put to sleep where it
+is, and woken when the square comes in. A placed one that a save has far under the ground is put back where the data place
+it when its cell loads (`placed … lay … units under its place in the data`): 1,000 units or
+more under the land and under its place, or 10,000 under its place where no land says so. This lets clutter roll down a slope above the land.
+
 What the probes found [observed: smoke runs of 241f1581d, 2026-11-18, logs in the session's
 notes]:
 
