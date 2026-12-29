@@ -330,6 +330,22 @@ fn fight_centre(fighters: &[(FormId, Place)], actor: FormId, at: Place) -> [f32;
     }
 }
 
+fn check_spectators_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_SPECTATOR_FILTER").is_ok_and(|v| v.trim() == "0"))
+}
+
+// In a fight between two groups most actors have no quarrel with the
+// player. Only locate actual foes, and use the walker before the world.
+fn nearby_player_foe(
+    fighting_player: bool,
+    player: Place,
+    walker: impl FnOnce() -> Option<Place>,
+    world: impl FnOnce() -> Option<Place>,
+) -> bool {
+    fighting_player && foe_near(walker().or_else(world), None, player)
+}
+
 /// Whether the player's foe is within [`OBSERVE_DISTANCE`] of the player at `p`, in the
 /// same space: a resident by where it walks; another by `seen`, its place (cell and
 /// position) when it is present and alive. A foe with no place is near no one (#3223: a
@@ -603,11 +619,12 @@ impl Ai {
     /// allowing `behaviour`, not asleep, talking or in a combat state. Walking ones too: a
     /// shot or a fight is reacted to on the way.
     fn onlookers(&self, game: &Game, player: Place, behaviour: u16) -> Vec<(FormId, Place, f32)> {
+        let lazy = check_spectators_late();
         self.agents
             .iter()
-            .filter(|(id, a)| a.walker.space == player.space && self.is_high(**id) && here(game, **id) && a.chat.is_none() && a.talk.is_none())
+            .filter(|(id, a)| a.walker.space == player.space && self.is_high(**id) && (!lazy || !in_combat(game, **id)) && here(game, **id) && a.chat.is_none() && a.talk.is_none())
             .filter(|(id, a)| a.package.and_then(|p| game.package_def(&p)).is_some_and(|d| allows(d, behaviour) && d.ty != PackageType::Sleep && !asleep(game, **id, a)))
-            .filter(|(id, _)| !in_combat(game, **id) && !game.is_talking(**id))
+            .filter(|(id, _)| (lazy || !in_combat(game, **id)) && !game.is_talking(**id))
             .map(|(id, a)| (*id, Place { space: a.walker.space, pos: a.walker.feet }, dist(a.walker.feet, player.pos)))
             .filter(|(_, _, d)| *d <= REACT_DISTANCE)
             .collect()
@@ -619,14 +636,24 @@ impl Ai {
     /// a foe with no place, or in another space, is near no one: [`foe_near`]).
     fn fighters(&self, game: &Game, player: Option<Place>) -> Vec<(FormId, Place)> {
         use fnv_game::awareness::State;
+        let place = |a: &Agent| Place { space: a.walker.space, pos: a.walker.feet };
         let mut fighters: Vec<(FormId, Place)> = self
             .agents
             .iter()
             .filter(|(id, _)| game.awareness.state(**id) == State::Combat && here(game, **id))
             .map(|(id, a)| (*id, Place { space: a.walker.space, pos: a.walker.feet }))
             .collect();
+        let lazy = check_spectators_late();
         let fought = |p: Place| {
             game.awareness.actors.iter().any(|(id, w)| {
+                if lazy {
+                    return nearby_player_foe(
+                        w.state == State::Combat && w.targets.contains_key(&FormId::PLAYER_REF),
+                        p,
+                        || self.agents.get(id).map(place),
+                        || goal::place_of_ref(game, *id).filter(|_| here(game, *id)),
+                    );
+                }
                 let resident = self.agents.get(id).map(|a| Place { space: a.walker.space, pos: a.walker.feet });
                 // Where the world has it (its cell and position), while present and alive.
                 let seen = goal::place_of_ref(game, *id).filter(|_| here(game, *id));
@@ -677,12 +704,13 @@ impl Ai {
             }
         }
         // Spectators too close run, wherever the player is.
+        let lazy = check_spectators_late();
         let close: Vec<(FormId, FormId, [f32; 3], f32)> = self
             .agents
             .iter()
-            .filter(|(id, a)| self.is_high(**id) && here(game, **id) && a.chat.is_none() && a.talk.is_none() && a.search.is_none() && !self.social.fleeing.contains_key(id))
+            .filter(|(id, a)| self.is_high(**id) && (!lazy || !in_combat(game, **id)) && here(game, **id) && a.chat.is_none() && a.talk.is_none() && a.search.is_none() && !self.social.fleeing.contains_key(id))
             .filter(|(id, a)| a.package.and_then(|p| game.package_def(&p)).is_some_and(|d| allows(d, fallout::OBSERVE_COMBAT) && d.ty != PackageType::Sleep && !asleep(game, **id, a)))
-            .filter(|(id, _)| !in_combat(game, **id) && !game.is_talking(**id))
+            .filter(|(id, _)| (lazy || !in_combat(game, **id)) && !game.is_talking(**id))
             .filter_map(|(id, a)| {
                 let place = Place { space: a.walker.space, pos: a.walker.feet };
                 let (fighter, _, away) = nearest_fighter(&fighters, *id, place)?;
@@ -1017,6 +1045,15 @@ mod tests {
 
     fn def(ty: PackageType, general: u32, behaviour: u16, specific: u16) -> PackageDef {
         PackageDef { ty, flags: general, fallout_flags: behaviour, type_flags: specific, ..PackageDef::default() }
+    }
+
+    #[test]
+    fn spectators_locate_only_the_players_foes_and_prefer_the_walker() {
+        let player = Place { space: Space::World(1), pos: [0.0; 3] };
+        let far = Place { space: Space::Interior(2), ..player };
+        assert!(!nearby_player_foe(false, player, || panic!("no foe"), || panic!("no foe")));
+        assert!(!nearby_player_foe(true, player, || Some(far), || panic!("already located")));
+        assert!(nearby_player_foe(true, player, || None, || Some(player)));
     }
 
     #[test]

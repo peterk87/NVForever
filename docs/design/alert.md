@@ -291,6 +291,10 @@ original does: observer check 9602-fired-at-when-the-target-dies]:
   The alarm is the fighter's own; how far alarms reach is unchanged (#8021).
 - An actor someone in Combat is fighting (`Game::fought_by_someone`) says no ObserveCombat
   line (`fnv_ai::social`).
+  [design] Check combat state before reading a spectator's package. To decide
+  whether to include the player among the fighters, locate only actors in Combat
+  targeting the player, using their walker first. `NVF_SPECTATOR_FILTER=0`
+  restores the eager lookups.
 
 ## 5. What actors do
 
