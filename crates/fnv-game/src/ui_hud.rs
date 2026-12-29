@@ -74,9 +74,96 @@ pub const HIT_POINTS_AT: (f64, f64) = (40.0, 803.0);
 /// table; private job hud_hardcore2, hc0-hc11, the same in every mode].
 pub const HARDCORE_MODE_AT: (f64, f64) = (190.0, 803.0);
 
+/// Whether what the HUD's part of a frame works out is kept for the next, as long as what it was
+/// worked out from stays the same (`NVF_HUD_KEPT=0`: worked out in every frame, for a
+/// comparison).
+pub fn keeps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_HUD_KEPT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The HUD tiles [`write`] asked for last, over a hundred paths in each frame.
+///
+/// A path leads to the same tile, or to none, as long as the HUD menu has the same tiles
+/// ([`Ui::root_topology`]; an id is never used again), so its answer is kept. A tile made or
+/// unloaded, by a script or by the writer itself, has everything looked for anew. The writes
+/// are made in every frame as ever: what a script or a mod reads, and whose a trait is
+/// ([`Ui::trait_write_serial`]), does not change.
+#[derive(Default)]
+pub(crate) struct Paths {
+    /// The HUD menu, and its tiles' revision when these were found.
+    root: Option<TileId>,
+    instance: u64,
+    topology: u64,
+    /// Under which tile, which path, what was there: in the order asked, a path asked for twice
+    /// in one frame twice.
+    asked: Vec<(TileId, &'static str, Option<TileId>)>,
+    /// Where the next question is looked for: the frames ask in nearly the same order.
+    at: usize,
+    /// All is asked anew in this frame: nothing to look for.
+    anew: bool,
+    /// The paths walked, for the tests.
+    #[cfg(test)]
+    walked: usize,
+}
+
+impl Paths {
+    /// A frame's questions begin, all of them under the HUD menu `root`.
+    fn start(&mut self, ui: &Ui, root: TileId) {
+        self.at = 0;
+        self.anew = self.root != Some(root) || self.instance != ui.instance_id();
+        self.instance = ui.instance_id();
+        if self.anew {
+            self.root = Some(root);
+            self.asked.clear();
+        }
+    }
+
+    /// [`Ui::find_child_path`].
+    fn find(&mut self, ui: &Ui, parent: TileId, path: &'static str) -> Option<TileId> {
+        let topology = self.root.map_or(0, |root| ui.root_topology(root));
+        if self.topology != topology || !keeps() {
+            self.topology = topology;
+            self.asked.clear();
+            self.anew = true;
+        }
+        let known = if self.anew {
+            None
+        } else {
+            (self.at..self.asked.len()).chain(0..self.at).find(|&i| self.asked[i].0 == parent && self.asked[i].1 == path)
+        };
+        let i = known.unwrap_or_else(|| {
+            #[cfg(test)]
+            {
+                self.walked += 1;
+            }
+            self.asked.push((parent, path, ui.find_child_path(parent, path)));
+            self.asked.len() - 1
+        });
+        self.at = i + 1;
+        self.asked[i].2
+    }
+
+    /// [`copies::find_under`]: a tile our code made.
+    fn find_copy(&mut self, ui: &Ui, parent: TileId, path: &'static str) -> Option<TileId> {
+        self.find(ui, parent, path).filter(|id| copies::is_copy(ui, *id))
+    }
+
+    /// [`find_info`].
+    fn info(&mut self, ui: &Ui, root: TileId) -> Option<TileId> {
+        self.find(ui, root, "Info").or_else(|| self.find(ui, root, "InfoWrap/Info"))
+    }
+}
+
 /// Called after menu lifetime sync, before scripts [design: ui-tile-tree.md §4.1].
 pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
+    write_with(ui, &mut Paths::default(), shown, texts);
+}
+
+/// [`write`], with the tiles found in the frames before.
+fn write_with(ui: &mut Ui, paths: &mut Paths, shown: Shown, texts: &Texts) {
     let Some(root) = ui.find_tile("HUDMainMenu") else { return };
+    paths.start(ui, root);
     // Most HUD traits are written each frame (`set_trait`), so a script's SetUIFloat lasts
     // until the next frame's write [hypothesis: menu-xml.md §6, ui-tile-tree.md §4.2;
     // original overwrite frequency unobserved]. The pieces' `x`/`y` are written only on
@@ -128,7 +215,7 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
             ("AmmoTypeLabel", right - 236.0, 883.0, 1.0),
             ("CNDArrows", right - 253.0, 886.0, 1.0),
         ] {
-            if let Some(tile) = ui.find_child_path(root, name) {
+            if let Some(tile) = paths.find(ui, root, name) {
                 // Written only when the computed place changes (another resolution or UI
                 // scale), so a place a mod gives a piece once stays [design: as the
                 // `HardcoreMode` words' `write_changed` below]. Mods count on it: one that
@@ -140,11 +227,11 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
                 ui.write_changed(tile, "y", Value::Num(y + down(anchor)));
             }
         }
-        if let Some(tile) = ui.find_child_path(root, "Subtitles") {
+        if let Some(tile) = paths.find(ui, root, "Subtitles") {
             ui.set_trait(tile, "x", Value::Num(middle - 400.0));
         }
     }
-    if let Some(tile) = ui.find_child_path(root, "CNDArrows") {
+    if let Some(tile) = paths.find(ui, root, "CNDArrows") {
         ui.set_trait(tile, "height", Value::Num(20.0)); // [observed: hud.md §14].
     }
     // A piece's visible keeps its value whether or not the piece shows: SneakMeter,
@@ -178,7 +265,7 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
         ("AmmoTypeLabel", 1.0, true),
         ("CNDArrows", 1.0, true),
     ] {
-        if let Some(tile) = ui.find_child_path(root, name) {
+        if let Some(tile) = paths.find(ui, root, name) {
             let on = shown.root && (!corner || shown.corners);
             ui.set_trait(tile, "visible", Value::Num(if on { value } else { 0.0 }));
         }
@@ -192,7 +279,7 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
         ("RadiationMeter/radiation_pointer", shown.radiation),
         ("RadiationMeter/radiation_bracket", shown.radiation),
     ] {
-        if let Some(tile) = ui.find_child_path(root, path) {
+        if let Some(tile) = paths.find(ui, root, path) {
             ui.set_trait(tile, "alpha", Value::Num(if on { 255.0 } else { 0.0 }));
         }
     }
@@ -207,7 +294,7 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
         ("SneakMeter/sneak_nif", texts.sneak.as_deref()),
     ] {
         if let Some(value) = value {
-            if let Some(tile) = ui.find_child_path(root, path) {
+            if let Some(tile) = paths.find(ui, root, path) {
                 ui.set_trait_str(tile, "string", value);
             }
         }
@@ -218,18 +305,18 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
     // reading: the trait's value while a warning shows was not captured [hypothesis:
     // docs/handoff/observer-checks/9054-sneak-word-systemcolor.md].
     if texts.sneak.is_some() {
-        if let Some(tile) = ui.find_child_path(root, "SneakMeter/sneak_nif") {
+        if let Some(tile) = paths.find(ui, root, "SneakMeter/sneak_nif") {
             ui.set_trait(tile, "systemcolor", Value::Num(if texts.sneak_warning { 2.0 } else { 1.0 }));
         }
     }
-    if let Some(info) = find_info(ui, root) {
+    if let Some(info) = paths.info(ui, root) {
         for (path, value) in [
             ("justify_center_hotrect/PCShortcutLabel", texts.prompt_key.as_deref()),
             ("justify_center_hotrect", texts.prompt_verb.as_deref()),
             ("justify_center_hotrect/button_text", texts.prompt_verb.as_deref()),
         ] {
             if let Some(value) = value {
-                if let Some(tile) = ui.find_child_path(info, path) {
+                if let Some(tile) = paths.find(ui, info, path) {
                     ui.set_trait_str(tile, "string", value);
                 }
             }
@@ -255,7 +342,7 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
         if texts.prompt_verb.is_some() {
             let colour = if texts.target_crime { 2.0 } else { 1.0 };
             for path in ["justify_center_hotrect", "justify_center_hotrect/button_text", "justify_center_hotrect/PCShortcutLabel"] {
-                if let Some(tile) = ui.find_child_path(info, path) {
+                if let Some(tile) = paths.find(ui, info, path) {
                     ui.set_trait(tile, "systemcolor", Value::Num(colour));
                 }
             }
@@ -265,20 +352,20 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
     // SetUIString on one lasts until the HUD's own word changes [observed: the jip-probes
     // set gaps1, "NVF one" then "NVF 2" read back in later steps, "H20" only after the
     // probe wrote it; hypothesis: written on change, the stage changes not yet probed].
-    if let Some(hc) = ui.find_child_path(root, "HardcoreMode") {
-        for (name, word) in ["Dehydration", "Hunger", "Sleep", "Rads", "LMBs"].iter().zip(&texts.needs) {
-            if let Some(tile) = ui.find_child_path(hc, name) {
+    if let Some(hc) = paths.find(ui, root, "HardcoreMode") {
+        for (name, word) in ["Dehydration", "Hunger", "Sleep", "Rads", "LMBs"].into_iter().zip(&texts.needs) {
+            if let Some(tile) = paths.find(ui, hc, name) {
                 ui.write_changed(tile, "string", Value::Str(word.clone()));
             }
         }
     }
-    copies::write_under(ui, root, shown, texts);
+    copies::write_under(ui, paths, root, shown, texts);
     // The rest of the prompt box is code-made (§14.6): our own copies only, the paths
     // `copies::write_prompt` fills. Coloured after `write_under`, so a copy made this
     // frame draws in the prompt's colour from its first frame [design: maintainer's
     // review of #9118].
     if texts.prompt_verb.is_some() {
-        if let Some(info) = find_info(ui, root) {
+        if let Some(info) = paths.info(ui, root) {
             let colour = if texts.target_crime { 2.0 } else { 1.0 };
             for path in [
                 "info_seperator",
@@ -290,7 +377,7 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
                 "justify_center_text:1",
                 "justify_center_text:2",
             ] {
-                if let Some(tile) = copies::find_under(ui, info, path) {
+                if let Some(tile) = paths.find_copy(ui, info, path) {
                     ui.set_trait(tile, "systemcolor", Value::Num(colour));
                 }
             }
@@ -325,7 +412,7 @@ pub fn defer(game: &mut Game, shown: Shown, texts: Texts, widths: Option<Measure
 /// Write the ordinary HUD immediately, replacing any deferred frame.
 pub fn write_game(game: &mut Game, shown: Shown, texts: &Texts) {
     game.ui_hud_pending = None;
-    write(&mut game.ui_tree, shown, texts);
+    write_with(&mut game.ui_tree, &mut game.ui_hud_paths, shown, texts);
     // A prompt takes ownership of both strings by writing them. With no
     // prompt, roll back only the strings that still belong to the preview.
     std::mem::take(&mut game.ui_hud_item_preview).restore(&mut game.ui_tree);
@@ -455,9 +542,10 @@ pub const MEASURED_TEXTS: [&str; 3] = ["SneakMeter/sneak_nif", "Info/justify_cen
 /// [design] File texts with captured measurements plus the code-made prompt/enemy
 /// texts and XP readouts (hud.md §14.8). Only engine-owned copies are added here.
 pub fn measured_texts(ui: &Ui) -> Vec<fnv_ui::TileId> {
-    let mut tiles: Vec<_> = MEASURED_TEXTS.iter().filter_map(|p| ui.find_tile(&format!("HUDMainMenu/{p}"))).collect();
+    let Some(hud) = ui.find_tile("HUDMainMenu") else { return Vec::new() };
+    let mut tiles: Vec<_> = MEASURED_TEXTS.iter().filter_map(|p| ui.find_child_path(hud, p)).collect();
     for piece in ["Info", "EnemyHealth", "XPMeter"] {
-        if let Some(root) = ui.find_tile(&format!("HUDMainMenu/{piece}")) {
+        if let Some(root) = ui.find_child_path(hud, piece) {
             tiles.extend(ui.tile(root).children.iter().copied().filter(|id| {
                 let tile = ui.tile(*id);
                 tile.kind == "text" && (piece == "XPMeter" || tile.get("_NVFHudTemplate").is_some())
@@ -507,5 +595,106 @@ pub fn write_text_widths(ui: &mut Ui, measure: &dyn Fn(f64, &str) -> f64) {
         let font = t.get("font").map_or(0.0, Value::num);
         let width = measure(font, &string) * ui.text_zoom_scale(tile);
         ui.set_trait(tile, "width", Value::Num(width));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnv_ui::MemSource;
+
+    /// Some of the HUD's own tiles and templates, and one a mod could add later.
+    const HUD: &str = r#"<menu name="HUDMainMenu">
+        <template name="template_justify_center_text"><text name="justify_center_text"><string></string></text></template>
+        <template name="late"><rect name="CNDArrows"/></template>
+        <rect name="HitPoints"/>
+        <rect name="SneakMeter"><text name="sneak_nif"><string></string></text></rect>
+        <rect name="Info"><rect name="justify_center_hotrect"><text name="button_text"><string></string></text></rect></rect>
+        <rect name="HardcoreMode"><text name="Dehydration"><string></string></text></rect>
+        <rect name="Subtitles"/>
+    </menu>"#;
+
+    fn texts(prompt: Option<&str>) -> Texts {
+        Texts {
+            radiation_word: "RAD/SEC".into(),
+            radiation_value: "+0".into(),
+            xp_label: "XP".into(),
+            xp_level_up: "LEVEL UP".into(),
+            needs: ["H20", "FOD", "SLP", "RAD", "LMB"].map(String::from),
+            sneak: Some("[HIDDEN]".into()),
+            sneak_warning: false,
+            prompt_key: prompt.map(|_| "E)".into()),
+            prompt_verb: prompt.map(String::from),
+            target_crime: false,
+            frame: Frame {
+                prompt: prompt.map(|name| Prompt {
+                    name: name.into(),
+                    weight: "1".into(),
+                    value: "2".into(),
+                    empty: false,
+                    locked: false,
+                    lock_text: String::new(),
+                    item: true,
+                    height: 42.0,
+                }),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Every trait under the HUD menu with its value.
+    fn traits(ui: &Ui) -> Vec<String> {
+        let mut stack = vec![ui.find_tile("HUDMainMenu").unwrap()];
+        let mut out = Vec::new();
+        while let Some(id) = stack.pop() {
+            let tile = ui.tile(id);
+            out.extend(tile.traits.iter().map(|t| format!("{} {} {:?}", ui.path_of(id), t.name, t.value)));
+            stack.extend(tile.children.iter().copied());
+        }
+        out
+    }
+
+    /// The tiles found in the frames before take the same writes as tiles looked for in each
+    /// frame, a prompt coming and going, a tile unloaded and one made between two frames; and a
+    /// path is walked again only after such a change.
+    #[test]
+    fn a_path_is_walked_again_only_when_the_huds_tiles_changed() {
+        let files = MemSource::default().with("hud.xml", HUD);
+        let tree = || {
+            let mut ui = Ui::new();
+            ui.load_menu(&files, "hud.xml").unwrap();
+            build(&mut ui);
+            crate::ui_loading::ScreenView { width: 1706.0, height: 960.0, converter: 1.0 }.write(&mut ui);
+            ui
+        };
+        let (mut kept, mut anew) = (tree(), tree());
+        let mut paths = Paths::default();
+        let shown = Shown { root: true, corners: true, sneak: true, info: true, ..Default::default() };
+        // One frame of both; how many paths the first walked.
+        let mut frame = |kept: &mut Ui, anew: &mut Ui, prompt: Option<&str>| {
+            let before = paths.walked;
+            write_with(kept, &mut paths, shown, &texts(prompt));
+            write(anew, shown, &texts(prompt));
+            assert_eq!(traits(kept), traits(anew));
+            paths.walked - before
+        };
+        assert!(frame(&mut kept, &mut anew, None) > 30, "the first frame looks for all");
+        assert_eq!(frame(&mut kept, &mut anew, None), 0);
+        assert!(frame(&mut kept, &mut anew, Some("Take")) > 0, "a prompt has tiles of its own");
+        assert_eq!(frame(&mut kept, &mut anew, Some("Open")), 0);
+        assert_eq!(frame(&mut kept, &mut anew, None), 0);
+        kept = tree();
+        anew = tree();
+        assert!(frame(&mut kept, &mut anew, None) > 30, "new tree with the same tile numbers");
+        // A script unloads one of the tiles and makes another.
+        for ui in [&mut kept, &mut anew] {
+            let sneak = ui.find_tile("HUDMainMenu/SneakMeter/sneak_nif").unwrap();
+            ui.unload_tile(sneak);
+            assert!(ui.find_tile("HUDMainMenu/CNDArrows").is_none());
+            ui.add_code_tile_from_template(&files, "HUDMainMenu", "late", Some("CNDArrows")).unwrap();
+        }
+        assert!(frame(&mut kept, &mut anew, None) > 30, "the tiles changed: all looked for anew");
+        assert_eq!(kept.get_float("HUDMainMenu/CNDArrows/height"), Some(20.0));
+        assert_eq!(frame(&mut kept, &mut anew, None), 0);
     }
 }

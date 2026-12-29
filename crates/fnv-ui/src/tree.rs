@@ -2208,6 +2208,14 @@ impl Ui {
         }
     }
 
+    /// Whether the player character strings are `texts` already: [`Ui::set_player_text`] would
+    /// write nothing.
+    pub fn has_player_text(&self, texts: [&str; expr::PLAYER_TEXT_CODES.len()]) -> bool {
+        let Some(strings) = self.strings else { return true };
+        let tile = self.tile(strings);
+        expr::PLAYER_TEXT_CODES.into_iter().zip(texts).all(|(name, text)| matches!(tile.get(name), Some(Value::Str(old)) if old == text))
+    }
+
     /// Sets a tile's string trait without allocating a new `String` when the trait
     /// already holds the exact same text [design].
     #[track_caller]

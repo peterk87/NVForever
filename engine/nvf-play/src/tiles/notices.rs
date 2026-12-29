@@ -409,6 +409,7 @@ pub fn texts(ui: &Ui) -> Vec<TileId> {
 /// width, zoom and written width are all as they were is not measured again (#1062; seven or
 /// more text layouts a frame otherwise, with nothing changed).
 pub fn write_widths(ui: &mut Ui, last: &mut WidthsWritten, measure: &dyn Fn(f64, &str, Option<f64>) -> f64) {
+    let cjk = crate::cjk_font::revision();
     let tiles = texts(ui);
     last.retain(|id, _| tiles.contains(id));
     for tile in tiles {
@@ -419,20 +420,21 @@ pub fn write_widths(ui: &mut Ui, last: &mut WidthsWritten, measure: &dyn Fn(f64,
         let width = t.get("width").map(Value::num);
         let scale = ui.text_zoom_scale(tile);
         if let Some(w) = last.get(&tile) {
-            if w.string == string && w.font == font && w.wrap == wrap && w.scale == scale && Some(w.width) == width {
+            if w.cjk == cjk && w.string == string && w.font == font && w.wrap == wrap && w.scale == scale && Some(w.width) == width {
                 continue;
             }
         }
         // Made smaller first and wrapped then (menu-xml.md "Text and zoom").
         let width = measure(font, &string, wrap.map(|w| w / scale)) * scale;
         ui.set_trait(tile, "width", Value::Num(width));
-        last.insert(tile, Written { string, font, wrap, scale, width });
+        last.insert(tile, Written { cjk, string, font, wrap, scale, width });
     }
 }
 
 /// What a text copy's width was last measured from, and the width written.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Written {
+    cjk: u32,
     string: String,
     font: f64,
     wrap: Option<f64>,
