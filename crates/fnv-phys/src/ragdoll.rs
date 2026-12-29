@@ -1129,6 +1129,24 @@ impl PhysWorld {
         self.nodes_drawn(form_id, None)
     }
 
+    /// Where the bone of the first built body of the ragdoll's trunk is ([`cut_parts`]: not
+    /// of a part cut from it), or of its first built body when the trunk has none: one of
+    /// [`PhysWorld::ragdoll_nodes`], without working out the others.
+    pub fn ragdoll_trunk_bone(&self, form_id: u32) -> Option<[f32; 3]> {
+        let r = self.ragdolls.get(&form_id)?;
+        let bone = |(b, local): (&Option<RigidBodyHandle>, &Iso)| {
+            let body = self.w.bodies.get((*b)?)?;
+            Some(iso_of(body.position(), self.k).compose(&local.inverse()).translation)
+        };
+        let bodies = || r.bodies.iter().zip(&r.local);
+        if r.cut.is_empty() {
+            return bodies().find_map(bone);
+        }
+        let parts = cut_parts(&r.data, &r.cut);
+        let trunk = bodies().zip(&parts).filter(|(_, part)| **part == 0).find_map(|(b, _)| bone(b));
+        trunk.or_else(|| bodies().find_map(bone))
+    }
+
     /// How far each ragdoll body's shapes reach from its bone at most, game units, in body
     /// order (0 for a body that was not built): the farthest point of the spheres round its
     /// colliders. Empty without a ragdoll.

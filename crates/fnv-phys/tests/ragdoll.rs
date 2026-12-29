@@ -683,6 +683,21 @@ fn a_severed_part_is_told_from_the_trunk() {
     assert_eq!(cut_parts(&Ragdoll { bodies: vec![], joints: vec![], problems: vec![] }, &[]), Vec::<usize>::new());
 }
 
+/// The bone that says where a corpse lies is its trunk's first, not that of a part cut off,
+/// even when that part holds the ragdoll's first body.
+#[test]
+fn the_trunk_s_bone_is_not_a_severed_part_s() {
+    let mut w = ground();
+    let rag = figure();
+    let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([100.0, 100.0, 60.0]).compose(&b.rest())).collect();
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert_eq!(w.ragdoll_trunk_bone(0x10), Some(nodes(&w, 0x10)[0].translation), "whole: its first body's");
+    // The spine cut: the chest and the head are the trunk, the pelvis and the legs a part.
+    assert_eq!(w.cut_ragdoll(0x10, &[1, 2]), 1);
+    assert_eq!(w.ragdoll_trunk_bone(0x10), Some(nodes(&w, 0x10)[1].translation));
+    assert_eq!(w.ragdoll_trunk_bone(0x99), None);
+}
+
 /// A severed leg under the ground is raised alone, stopped and whole, and lands; the corpse
 /// it came from stays where it lies (#9270).
 #[test]
@@ -710,6 +725,7 @@ fn a_severed_part_is_raised_without_the_corpse() {
     }
     let before = nodes(&w, 0x10);
     assert!(before[3].translation[2] < -190.0, "the leg falls under the ground: {:?}", before[3].translation);
+    assert_eq!(w.ragdoll_trunk_bone(0x10), Some(before[0].translation));
     for up in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0] {
         assert_eq!(w.raise_ragdoll_bodies(0x10, &[3, 4], up), 0, "{up}");
     }

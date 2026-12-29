@@ -1272,6 +1272,35 @@ fn moved_pose(pose: &[Option<Iso>], parts: &[usize], to: [f32; 3]) -> Option<Vec
     Some(pose.iter().enumerate().map(shift).collect())
 }
 
+/// `NVF_CORPSE_POSE_REST` (on unless `=0`): [`pose`] leaves a corpse at rest alone
+/// ([`lies_still`]); `=0`: it reads and judges its bodies in every frame, as before.
+fn rest_untouched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_CORPSE_POSE_REST").is_none_or(|v| v != "0"))
+}
+
+/// Whether corpse `c` of actor `id` lies at rest with its bones in that pose already, on
+/// ground that is there, and nothing has happened to it since: [`pose`] has nothing to do.
+///
+/// Held at rest its bodies are fixed and stay where they were when it settled, and every
+/// question [`pose`] asks of them got its answer then. What changes one is asked here:
+/// a hit or a blast sets it moving and ends its rest (`PhysWorld::is_ragdoll_at_rest`, false
+/// too once its bodies are out of the world), the player's grab holds it, the frame after its settle still has that to end (`settle`),
+/// a lifted one still has its speed capped, one whose bones lay over cells not loaded yet is
+/// still to be measured against the ground (`measured`; `from_host`: not one that lies as the
+/// host's game has it), and its place or its trunk's cell can be gone. (The terrain under it
+/// comes and goes with the cell.)
+fn lies_still(phys: &PhysState, c: &Corpse, id: u32, from_host: bool) -> bool {
+    c.settled
+        && (c.measured || from_host)
+        && c.settle.is_none()
+        && c.capped <= 0.0
+        && phys.world.is_ragdoll_at_rest(id)
+        && !phys.world.ragdoll_held(id)
+        && same_place(c.place, (phys.space, phys.worldspace))
+        && phys.world.ragdoll_trunk_bone(id).is_some_and(|first| phys.ready_at(first))
+}
+
 /// Write the ragdolls' bodies to their bones, and take out of the world the ragdolls
 /// whose ground or whose actor is gone.
 pub(crate) fn pose(
@@ -1308,6 +1337,7 @@ pub(crate) fn pose(
     moving.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let full_time: HashSet<u32> = moving.iter().take(FULL_TIME).map(|m| m.1).collect();
     let mut seen = HashSet::new();
+    let untouched = rest_untouched();
     for (rig, mut c, vis) in &mut corpses {
         let rig = rig_of(rig);
         if !c.live {
@@ -1319,6 +1349,10 @@ pub(crate) fn pose(
             phys.world.remove_ragdoll(id);
             ragdolls.forget(id);
             c.live = false;
+            continue;
+        }
+        if untouched && lies_still(&phys, &c, id, ragdolls.from_host.contains(&id)) {
+            seen.insert(id);
             continue;
         }
         let Some(nodes) = phys.world.ragdoll_nodes(id) else {
@@ -2295,6 +2329,68 @@ pub(crate) mod tests {
         let mut phys = world.resource_mut::<PhysState>();
         let cell = phys.cell_at([0.0; 3]);
         phys.cells.insert(cell, nvf_play::phys::LoadedCell::default());
+    }
+
+    /// A corpse at rest is left alone by [`pose`] until something happens to it: a hit, its
+    /// ground gone, or another place round the player.
+    #[test]
+    fn a_corpse_at_rest_is_left_alone_until_something_happens_to_it() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut world, e) = killed(false, false, false);
+        world.init_resource::<Time>();
+        world.init_resource::<Time<Virtual>>();
+        run_start(&mut world);
+        let still = |world: &World| lies_still(world.resource::<PhysState>(), world.get::<Corpse>(e).unwrap(), KILLED, false);
+        let settle = |world: &mut World| {
+            assert!(world.resource_mut::<PhysState>().world.set_ragdoll_at_rest(KILLED));
+            world.run_system_once(pose).expect("pose runs");
+        };
+        assert!(!still(&world), "falling");
+        settle(&mut world);
+        assert!(world.get::<Corpse>(e).unwrap().settled && still(&world));
+        // Whole, its trunk's bone is the first of all its bones, to the bit.
+        {
+            let phys = world.resource::<PhysState>();
+            let nodes = phys.world.ragdoll_nodes(KILLED).unwrap();
+            assert_eq!(phys.world.ragdoll_trunk_bone(KILLED), nodes.iter().flatten().next().map(|b| b.translation));
+        }
+        let rest = world.resource::<Ragdolls>().rest.get(&KILLED).cloned();
+        world.clear_trackers();
+        for _ in 0..100 {
+            world.run_system_once(pose).expect("pose runs");
+        }
+        // Even with zero elapsed time the old loop writes the calm timers. Check
+        // the actual system took the shortcut, not just its eligibility predicate.
+        assert_eq!(world.entity(e).get_ref::<Corpse>().unwrap().is_changed(), !rest_untouched());
+        let c = world.get::<Corpse>(e).unwrap();
+        assert!(c.live && c.settled && world.resource::<PhysState>().world.is_ragdoll_at_rest(KILLED), "still there, still at rest");
+        assert!(world.resource::<Ragdolls>().rest.get(&KILLED).cloned() == rest && world.resource::<Ragdolls>().rested == 1);
+        // A hit: it moves, and is looked at again.
+        assert!(world.resource_mut::<PhysState>().world.push_ragdoll(KILLED, [0.0; 3], [100.0, 0.0, 0.0]));
+        assert!(!still(&world));
+        world.run_system_once(pose).expect("pose runs");
+        assert!(!world.get::<Corpse>(e).unwrap().settled);
+        // One lifted before is slowed until its time is over, at rest or not.
+        settle(&mut world);
+        world.get_mut::<Corpse>(e).unwrap().capped = 0.5;
+        assert!(!still(&world));
+        world.get_mut::<Corpse>(e).unwrap().capped = 0.0;
+        assert!(still(&world));
+        // Not measured against all of its ground yet: looked at until it is.
+        world.get_mut::<Corpse>(e).unwrap().measured = false;
+        assert!(!still(&world));
+        world.run_system_once(pose).expect("pose runs");
+        assert!(world.get::<Corpse>(e).unwrap().measured && still(&world));
+        // Another place round the player.
+        let place = world.get::<Corpse>(e).unwrap().place;
+        world.get_mut::<Corpse>(e).unwrap().place = place.map(|(s, w)| (s, w ^ 1));
+        assert!(!still(&world));
+        world.get_mut::<Corpse>(e).unwrap().place = place;
+        // Its ground gone: set aside, its pose kept.
+        unload(&mut world);
+        assert!(!still(&world));
+        world.run_system_once(pose).expect("pose runs");
+        assert!(!world.get::<Corpse>(e).unwrap().live && world.resource::<Ragdolls>().rest.contains_key(&KILLED));
     }
 
     #[test]
