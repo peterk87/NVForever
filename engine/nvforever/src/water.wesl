@@ -107,7 +107,7 @@ struct WaterVisibility {
 // Whether opaque surfaces (depth prepass) lie in front of this fragment in every sample
 // of its pixel: the depth test would throw the whole pixel away. Reverse z: nearer is
 // larger. False without a prepass.
-@if(NVF_WATER_SEEN_BUFFER)
+@if(NVF_WATER_SEEN_BUFFER && !NVF_WATER_EARLY_DEPTH)
 fn hidden_by_scene(fc: vec4<f32>) -> bool {
     @if(DEPTH_PREPASS && MULTISAMPLED) if true {
         let n = textureNumSamples(depth_prepass_texture);
@@ -660,8 +660,19 @@ fn seen_from_below(behind: vec3<f32>, dist: f32) -> vec4<f32> {
     return vec4(0.0);
 }
 
-@fragment
+// The counter's writes turn off the GPU's own early depth test. Where the device can be told
+// to test early all the same (NVF_WATER_EARLY_DEPTH, water.rs), water behind the scene never
+// comes to the shader, and only seen water counts.
+@if(NVF_WATER_EARLY_DEPTH) @early_depth_test() @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    return water_fragment(in);
+}
+@if(!NVF_WATER_EARLY_DEPTH) @fragment
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    return water_fragment(in);
+}
+
+fn water_fragment(in: VertexOutput) -> vec4<f32> {
     let pos = in.world_position.xyz;
     var hidden = false;
     @if(NVF_WATER_SEEN_BUFFER) if true {
@@ -671,13 +682,15 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         //
         // Keep the texture sampling below in helper functions (layer_slope and the rest):
         // naga checks uniform control flow per function, and a textureSample written
-        // directly in fragment() after this discard would fail validation, so water would
-        // stop drawing.
+        // directly in water_fragment() after this discard would fail validation, so water
+        // would stop drawing.
         // On Android, NVF_WATER_SEEN_BUFFER is omitted so hardware TBDR Early-Z discards
         // occluded fragments with zero OpKill (#7983).
-        hidden = hidden_by_scene(in.position);
-        if hidden {
-            discard;
+        @if(!NVF_WATER_EARLY_DEPTH) if true {
+            hidden = hidden_by_scene(in.position);
+            if hidden {
+                discard;
+            }
         }
         // Keep the cost at one candidate pixel in 16 per frame. Rotate the grid so a
         // thin strip of water cannot stay between the same four columns or rows forever.

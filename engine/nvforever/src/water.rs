@@ -68,6 +68,9 @@ use bevy::ecs::system::SystemParam;
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
+use bevy::render::renderer::RenderDevice;
+use bevy::render::settings::WgpuFeatures;
+use std::sync::atomic::{AtomicBool, Ordering};
 use bevy::render::render_resource::{AsBindGroup, BufferUsages, RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::{Shader, ShaderRef};
@@ -98,7 +101,22 @@ impl Plugin for WaterPlugin {
             .add_systems(PostUpdate, script_drawn_water.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate).before(bevy::asset::AssetEventSystems));
         add_update_systems(app);
     }
+
+    fn finish(&self, app: &mut App) {
+        // Vulkan has it; Metal and DirectX 12 do not in wgpu, and keep the shader's own test.
+        let can = app.world().get_resource::<RenderDevice>().is_some_and(|d| d.features().contains(WgpuFeatures::SHADER_EARLY_DEPTH_TEST));
+        let on = can && !std::env::var("NVF_WATER_EARLY_DEPTH").is_ok_and(|v| v.trim() == "0");
+        WATER_EARLY_DEPTH.store(on, Ordering::Relaxed);
+    }
 }
+
+/// Whether the water's hidden pixels are left out by a depth test before the shader
+/// ([`WATER_EARLY_DEPTH_DEF`]); `NVF_WATER_EARLY_DEPTH=0` leaves the test to the shader.
+static WATER_EARLY_DEPTH: AtomicBool = AtomicBool::new(false);
+
+/// The water fragment's def for a depth test before the shader although it counts seen
+/// pixels [design].
+pub const WATER_EARLY_DEPTH_DEF: &str = "NVF_WATER_EARLY_DEPTH";
 
 pub(crate) fn add_update_systems(app: &mut App) {
     app.add_systems(
@@ -181,6 +199,9 @@ impl Material for WaterMaterial {
         if water_seen_buffer_enabled() {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push(WATER_SEEN_BUFFER_DEF.into());
+                if WATER_EARLY_DEPTH.load(Ordering::Relaxed) {
+                    fragment.shader_defs.push(WATER_EARLY_DEPTH_DEF.into());
+                }
             }
         }
         // The Physical lighting row's sum is not the display-value one the lamps' share of
@@ -1371,8 +1392,8 @@ mod lamp_tests {
         let on = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(on.contains("lamps_through_water"), "the lamps' loss is drawn");
         assert!(on.contains("water_seen"), "Desktop water keeps visibility counter SSBO");
-        let frag_idx = on.find("fn fragment(").expect("Desktop WGSL defines fn fragment");
-        let open_brace = on[frag_idx..].find('{').expect("fn fragment opening brace") + frag_idx;
+        let frag_idx = on.find("fn water_fragment(").expect("Desktop WGSL defines fn water_fragment");
+        let open_brace = on[frag_idx..].find('{').expect("fn water_fragment opening brace") + frag_idx;
         let mut depth = 0usize;
         let mut frag_end = on.len();
         for (offset, ch) in on[open_brace..].char_indices() {
@@ -1392,6 +1413,13 @@ mod lamp_tests {
         let discard_idx = frag_body.find("discard;").expect("Desktop variant emits discard");
         let lighting_idx = frag_body.find("apply_pbr_lighting(").expect("Desktop variant calls apply_pbr_lighting");
         assert!(discard_idx < lighting_idx, "Desktop water must keep early discard before apply_pbr_lighting");
+        // With the depth test before the shader: told to the driver, and no discard left.
+        let mut early_defs = desktop_defs.clone();
+        early_defs.push(WATER_EARLY_DEPTH_DEF.into());
+        let early = compose(&modules, "embedded://nvforever/water.wesl", &early_defs);
+        assert!(early.contains("early_depth_test") && early.contains("water_seen"));
+        assert!(!early.contains("discard;"), "hidden water never comes to the shader");
+        assert!(!on.contains("early_depth_test"), "only where the device has it");
         desktop_defs.push(WATER_PHYSICAL_DEF.into());
         let off = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(!off.contains("lamps_through_water"), "the Physical row keeps the bed's lamps");

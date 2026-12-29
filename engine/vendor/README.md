@@ -2585,6 +2585,10 @@ checks the declaration. The copy is the crates.io package as published; its own
 `.gitignore` lists `Cargo.lock`, which is kept here all the same, as for the other copies.
 Drop it when a naga release declares `SampleMask` as an array (gfx-rs/wgpu#7311 fixed).
 
+**`@early_depth_test` without an argument** (`src/front/wgsl/parse/mod.rs`) means `force`: the
+WESL parser knows no `force` and passes the bare attribute on. For the water (nvforever
+`water.wesl`), whose counter of seen pixels turns the GPU's early depth test off.
+
 **On Metal, for FSR 3.1's port (#4936).** The port's SPIR-V goes through naga's SPIR-V front
 end and MSL back end there (docs/design/fsr-upscaling.md, "On Metal (macOS) and MetalFX"):
 
