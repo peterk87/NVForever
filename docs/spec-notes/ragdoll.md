@@ -346,6 +346,15 @@ whole slow motion and settles once the clock is back [design: the owner, 2026-11
 | A hit's shove on a corpse at rest (`MAX_AWAKE_SHOVED`) | 1 s | 0.5 s |
 | In water (`MAX_AWAKE_IN_WATER`) | 30 s | 2 s |
 | Calm for 1.5 s (above) | then | 0.5 s; none when its bones all stayed under a quarter of the calm limits, 3 units/s and 0.15 rad/s, over the last window (`CALM_QUIET`) |
+| Calm for 0.75 s under the 3 s limit (`CALM_TIME_CROWDED`) | then | the same |
+
+A corpse under the 3 s limit of a crowd settles after 0.75 s of calm, three windows, not
+1.5 s [design, 2026-12-26; `NVF_RAGDOLL_CROWDED_CALM=0` is the old way]. Its fall takes
+about a second, and 1.5 s of calm after it did not fit before the settle that ends the
+3 s begins at 2.25 s. What differs: such a corpse, its bones
+all under 12 units/s and 0.6 rad/s for 0.75 s, begins the same 0.5 s settle up to 0.75 s
+sooner (or is held at once when under 3 units/s and 0.15 rad/s). The 4 youngest moving
+corpses, a corpse in water, one roused by a shove and slow motion are as before.
 
 While it **settles** (`PhysWorld::settle_ragdoll`) its bodies' damping rises from their
 own to 15 a second more (`SETTLE_DAMPING`), on linear and angular velocity, along the

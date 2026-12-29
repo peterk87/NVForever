@@ -100,6 +100,32 @@ pub const MAX_AWAKE_CROWDED: f32 = 3.0;
 /// (or roused) first; the others get [`MAX_AWAKE_CROWDED`] [engineering choice].
 pub const FULL_TIME: usize = 4;
 
+/// [`CALM_TIME`] for a ragdoll under [`MAX_AWAKE_CROWDED`]: calm for this long it settles
+/// (or is held at once when all but still, [`CALM_QUIET`]), not only after 1.5 s. A cost
+/// guard for battles like that limit [design]: a fall can leave less than 1.5 s before the settle
+/// that ends those 3 s begins at 2.25 s. What the eye gets is the same settle, sooner: a
+/// corpse whose bones all stayed under [`CALM_SPEED`] and [`CALM_SPIN`] for three windows
+/// slows to a stop over [`MIN_SETTLE`]. The [`FULL_TIME`] youngest, a corpse in water and
+/// slow motion keep [`CALM_TIME`]. `NVF_RAGDOLL_CROWDED_CALM=0` is the old way.
+pub const CALM_TIME_CROWDED: f32 = 0.75;
+
+/// How long a ragdoll has to have been calm before it settles or is held: [`CALM_TIME`], or
+/// [`CALM_TIME_CROWDED`] for one of a crowd (`crowded`: under [`MAX_AWAKE_CROWDED`] and not
+/// in water) while that rule is on (`sooner`, [`crowded_calm_sooner`]).
+pub(crate) fn calm_time(crowded: bool, sooner: bool) -> f32 {
+    if crowded && sooner {
+        CALM_TIME_CROWDED
+    } else {
+        CALM_TIME
+    }
+}
+
+/// `NVF_RAGDOLL_CROWDED_CALM` (on unless `=0`): [`CALM_TIME_CROWDED`].
+fn crowded_calm_sooner() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_RAGDOLL_CROWDED_CALM").map_or(true, |v| v.trim() != "0"))
+}
+
 /// [`MAX_AWAKE`] for a ragdoll in water (`fnv_phys::buoyancy`): long enough for a corpse
 /// on a deep bed to rise to the surface and settle there [design: from 400 units down it
 /// takes about 10 s].
@@ -1544,6 +1570,8 @@ pub(crate) fn pose(
         let limit = if (!asleep || probe_on) && phys.world.ragdoll_in_water(id) { limit.max(MAX_AWAKE_IN_WATER) } else { limit };
         let (last_window, moving, quiet) = ragdolls.calm.get(&id).map_or(((0.0, 0.0), false, true), |m| ((m.speed, m.spin), m.moving, m.quiet));
         let (awake, calm_for) = (c.awake, c.calm);
+        // How long calm sets it at rest: sooner for one of a crowd, as its time limit is.
+        let calm_needed = calm_time(crowded && limit < MAX_AWAKE_IN_WATER, crowded_calm_sooner());
         // How it is set at rest this frame, if it is (#2083's probe logs it first).
         let mut rest_how: Option<&'static str> = None;
         if asleep {
@@ -1602,12 +1630,12 @@ pub(crate) fn pose(
                     );
                 }
             }
-        } else if calm_for >= CALM_TIME && quiet {
+        } else if calm_for >= calm_needed && quiet {
             // Calm and all but still: held at once, nothing left to see stop.
             rest_how = Some("held still");
-        } else if calm_for >= CALM_TIME || awake >= limit - settle_time(limit) {
+        } else if calm_for >= calm_needed || awake >= limit - settle_time(limit) {
             // Calm long enough, or near its time limit: it settles, then is held at rest.
-            let calm = calm_for >= CALM_TIME;
+            let calm = calm_for >= calm_needed;
             let length = if calm { MIN_SETTLE } else { settle_time(limit) };
             c.settle = Some(Settle { elapsed: 0.0, length, calm, crowded: !calm && crowded && limit < MAX_AWAKE_IN_WATER, from: last_window });
             // #2083's probe: what it touches as its settle begins.
@@ -1886,6 +1914,19 @@ pub(crate) mod tests {
         assert!(!super::same_place(Some((Space::Exterior, FREESIDE)), (Space::Exterior, 0x000D_A726)));
         // No place recorded: counts as here.
         assert!(super::same_place(None, (Space::Exterior, FREESIDE)));
+    }
+
+    /// A corpse of a crowd settles after half the calm of another, while that rule is on;
+    /// the youngest few, and every corpse with the rule off, wait the full time.
+    #[test]
+    fn a_calm_corpse_of_a_crowd_settles_sooner() {
+        assert_eq!(calm_time(true, true), CALM_TIME_CROWDED);
+        assert_eq!([calm_time(false, true), calm_time(true, false), calm_time(false, false)], [CALM_TIME; 3]);
+        // Whole calm windows, and fewer of them; before the settle that ends the crowded
+        // limit begins, or the rule would never be the one to set a corpse at rest.
+        assert_eq!(calm_time(true, true), 3.0 * CALM_WINDOW);
+        assert!(calm_time(true, true) < calm_time(false, true));
+        assert!(calm_time(true, true) < MAX_AWAKE_CROWDED - settle_time(MAX_AWAKE_CROWDED));
     }
 
     /// #2083: a ragdoll held at its time limit counts as still moving only when its last
