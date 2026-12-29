@@ -275,9 +275,43 @@ pub fn play_params() -> PhysParams {
 /// physics.md §5.1). For comparing; not a test aid: it does not make the run unattended.
 pub const HITVOL_ATTACHED_VAR: &str = "NVF_PHYS_HITVOL_ATTACHED";
 
+/// The threads with time help the stepping one with a step's contacts, about half of the
+/// work with some dead bodies in motion (`fnv_phys::set_share`: the same results to the bit).
+/// `NVF_SHARED_CONTACTS=0`: the stepping thread alone.
+fn share_contacts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let alone = std::env::var("NVF_SHARED_CONTACTS").is_ok_and(|v| v.trim() == "0");
+        fnv_phys::set_share((!alone).then_some(contacts_among_threads as fnv_phys::Share));
+    });
+}
+
+/// The stepping thread cannot wait for the compute pool: any of its workers may
+/// itself be waiting for this step. Lend up to three dedicated helpers [design].
+fn contacts_among_threads(count: usize, piece: &(dyn Fn(usize) + Sync)) {
+    use bevy::tasks::{TaskPool, TaskPoolBuilder};
+    static HELPERS: std::sync::OnceLock<Option<TaskPool>> = std::sync::OnceLock::new();
+    let pool = HELPERS.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(1, usize::from).min(4);
+        (n > 1).then(|| TaskPoolBuilder::new().num_threads(n - 1).thread_name("Physics helper".into()).build())
+    });
+    if let Some(pool) = pool {
+        let workers = (pool.thread_num() + 1).min(count);
+        pool.scope(|scope| {
+            for i in 1..workers {
+                scope.spawn(async move { (i..count).step_by(workers).for_each(piece) });
+            }
+            (0..count).step_by(workers).for_each(piece);
+        });
+    } else {
+        (0..count).for_each(piece);
+    }
+}
+
 /// The physics world of play: [`play_params`], hit volumes beside it unless
 /// [`HITVOL_ATTACHED_VAR`] is set.
 fn play_world() -> PhysWorld {
+    share_contacts();
     let mut w = PhysWorld::new(play_params());
     let attached = std::env::var(HITVOL_ATTACHED_VAR).is_ok_and(|v| !v.is_empty() && v != "0");
     if attached {

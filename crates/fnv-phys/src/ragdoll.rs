@@ -37,6 +37,7 @@ use rapier3d::math::{Matrix, Pose, Rotation};
 use rapier3d::parry::query;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 pub mod calm;
@@ -265,10 +266,35 @@ fn steps_from_trunk(data: &Ragdoll) -> Vec<usize> {
     steps
 }
 
+/// The ragdoll body each rigid body of a ragdoll is: the actor's reference FormID and the
+/// body's number. Asked twice for every pair near a ragdoll, every step, hence a hash of its
+/// own.
+pub(crate) type OfBody = HashMap<RigidBodyHandle, (u32, u16), BuildHasherDefault<HandleHasher>>;
+
+/// Hashes a body's handle, two small numbers the world gives out itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HandleHasher(u64);
+
+impl Hasher for HandleHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    fn finish(&self) -> u64 {
+        // The map takes its place from the low bits and its tag from the high ones; the
+        // product is best mixed in its upper half.
+        self.0.rotate_left(26)
+    }
+}
+
 /// Contact filtering for ragdoll colliders (see the module notes).
 pub(crate) struct RagdollHooks<'a> {
     pub ragdolls: &'a BTreeMap<u32, RagdollBodies>,
-    pub of_body: &'a HashMap<RigidBodyHandle, (u32, u16)>,
+    pub of_body: &'a OfBody,
     /// References that pass through one actor's ragdoll ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub passes: &'a HashMap<u32, u32>,
 }

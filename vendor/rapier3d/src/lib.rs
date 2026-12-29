@@ -1,3 +1,4 @@
+// Modified by NVForever: the `nvf_share` module; see README.nvforever.md.
 //! # Rapier
 //!
 //! Rapier is a set of two Rust crates `rapier2d` and `rapier3d` for efficient cross-platform
@@ -150,6 +151,8 @@ pub mod counters;
 pub mod data;
 pub mod dynamics;
 pub mod geometry;
+#[cfg(all(feature = "std", not(feature = "parallel")))]
+pub mod nvf_share;
 pub mod pipeline;
 pub mod utils;
 

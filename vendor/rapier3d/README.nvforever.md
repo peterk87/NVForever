@@ -4,8 +4,8 @@
 `033e2edc815d61ab97bd74ed5d1cbea5ebe575218774a7cfedbd3551f0033317`.
 Its published VCS metadata names `475caa3ff4646fd9a796b67d14116256f4962bc7`
 and records `dirty: true`; the package checksum identifies the exact published
-source. All 326 published files are retained. Only the five Rust files listed
-below differ from that package, each with a modification notice. The standard
+source. All 326 published files are retained. Only the Rust files listed
+below differ from that package, each with a modification notice; one file is added. The standard
 Apache-2.0 LICENSE text is retained unchanged from the earlier vendored baseline.
 No global Cargo registry source is modified.
 
@@ -47,6 +47,19 @@ repair the lifecycle of this supported step:
   may sleep, and its bodies fall for a step meanwhile [observed: fnv-phys test
   `what_lies_on_a_disabled_loose_support_does_not_move_at_all`]. NVForever uses it for a
   reference that is disabled (docs/spec-notes/physics.md §4.3.1).
+
+[design] Contacts shared among threads, speed alone too, with the results the same to the bit:
+
+- `src/nvf_share.rs` (new, named in `src/lib.rs`) and
+  `src/geometry/narrow_phase/contacts.rs`: the contacts of the pairs that may touch are worked
+  out by the stepping thread and whoever the program names with `set_share`. The `parallel`
+  feature does the same with rayon, but starts threads of its own and changes how the
+  constraints are solved; it stays off. Each pair writes to its own edge; what follows for the
+  solver graph and the islands is noted by blocks of 16 pairs and taken up afterwards in the
+  order of the pairs, as without helpers. Under 64 pairs, and with nobody named, the published
+  loop runs. `src/utils/mod.rs` gives `SyncPtr` to builds without `parallel` as well.
+  `crates/fnv-phys/tests/shared_contacts.rs` runs ten ragdolls and thirty boxes for 400 steps
+  both ways and compares every body, to the bit.
 
 [implementation evidence] Compared with the exact official 0.36.0 package,
 0.36.1 changes only published VCS/package-version metadata, its internal lock's
