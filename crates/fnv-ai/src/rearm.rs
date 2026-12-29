@@ -232,7 +232,17 @@ impl Ai {
         let mut ammo: Vec<Leg> = Vec::new();
         let forms = game.world.forms;
         for r in crate::errand::cells_around(game, feet, reach) {
-            if r == actor || given_up.contains(&r) || !game.present(r) {
+            if r == actor || given_up.contains(&r) {
+                continue;
+            }
+            // What it is first: nearly all that stands about is nothing an actor could arm
+            // itself from, and where it is and whether it is there need not be asked.
+            let Some(base) = fnv_game::functions::base_of(game, r) else { continue };
+            let kind = forms.item(base).map(|i| i.kind);
+            let sig = game.data.sig(base);
+            let is_actor = game.world.placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE")) || matches!(sig.as_ref(), Some(b"NPC_" | b"CREA"));
+            let body = is_actor && game.extra.get(&r).is_some_and(|e| e.dead);
+            if !(matches!(kind, Some(ItemKind::Weapon | ItemKind::Ammo)) || body || sig.as_ref() == Some(b"CONT")) || !game.present(r) {
                 continue;
             }
             // No AI Acquire: nothing is taken from it, a weapon, ammunition, a body or a
@@ -244,10 +254,6 @@ impl Ai {
             if flat(p.pos, feet.pos) > reach || (p.pos[2] - feet.pos[2]).abs() > REACH_HEIGHT {
                 continue;
             }
-            let Some(base) = fnv_game::functions::base_of(game, r) else { continue };
-            let kind = forms.item(base).map(|i| i.kind);
-            let sig = game.data.sig(base);
-            let is_actor = game.world.placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE")) || matches!(sig.as_ref(), Some(b"NPC_" | b"CREA"));
             match kind {
                 Some(ItemKind::Weapon) => {
                     let Some(s) = game.world.peek(r) else { continue };
@@ -260,7 +266,7 @@ impl Ai {
                     }
                 }
                 Some(ItemKind::Ammo) => ammo.push(Leg { from: r, item: base, take: Take::CopyAmmo, at: p.pos }),
-                _ if is_actor && game.extra.get(&r).is_some_and(|e| e.dead) => {
+                _ if body => {
                     let Ok(s) = game.world.get(r) else { continue };
                     let Some(inv) = s.inventory.as_ref() else { continue };
                     let mut best: std::collections::BTreeMap<FormId, f32> = std::collections::BTreeMap::new();
