@@ -271,16 +271,22 @@ impl Game<'_> {
     /// `answer` about it when its line is over.
     fn queue_answer(&mut self, speaker: FormId, answer: &'static str) {
         let Some(at) = crate::awareness::position(self, speaker) else { return };
-        let ids: Vec<FormId> = self.awareness.actors.keys().copied().filter(|&o| o != speaker && o != FormId::PLAYER_REF).collect();
-        let near = ids
-            .into_iter()
-            .filter(|&o| !self.is_dead(o) && self.bark_mates(speaker, o))
+        // Who is near enough is asked first: of everybody on the map that leaves a few, and
+        // whether two are of one group takes both their factions.
+        let mut near: Vec<(f32, FormId)> = self
+            .awareness
+            .actors
+            .keys()
+            .copied()
+            .filter(|&o| o != speaker && o != FormId::PLAYER_REF)
             .filter_map(|o| {
                 let p = crate::awareness::position(self, o)?;
                 let d = (p[0] - at[0]).hypot(p[1] - at[1]).hypot(p[2] - at[2]);
                 (d <= RESPONSE_RADIUS).then_some((d, o))
             })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let near = near.into_iter().find(|&(_, o)| !self.is_dead(o) && self.bark_mates(speaker, o));
         if let Some((_, o)) = near {
             let seconds = self.speech.iter().find(|s| s.speaker == speaker).map_or(0.0, |s| s.remaining);
             self.combat_lines.responses.push(Due { at: self.time + seconds, who: o, about: speaker, topic: answer });
