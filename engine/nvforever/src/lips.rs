@@ -46,7 +46,8 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
-use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
+use bevy::tasks::{futures::check_ready, AsyncComputeTaskPool, IoTaskPool, Task, TaskPool};
+use fnv_actor::facegen::Egm;
 use fnv_actor::records::FaceGen;
 use fnv_actor::tri::{label_aliases, Tri};
 use fnv_actor::Appearance;
@@ -118,9 +119,52 @@ pub const EMOTION_SCALE: f32 = 0.6 / 100.0;
 /// Seconds an emotion takes to come in at the start of a response [engine choice].
 pub const EMOTION_IN_SECONDS: f64 = 0.3;
 
+/// The number of the channel of this very name, worked out while compiling: the faces near
+/// the camera ask for their eyes' every frame.
+const fn channel_number(name: &str) -> usize {
+    let mut c = 0;
+    while c < CHANNELS {
+        let (a, b) = (CHANNEL_NAMES[c].as_bytes(), name.as_bytes());
+        let mut same = a.len() == b.len();
+        let mut i = 0;
+        while same && i < a.len() {
+            same = a[i] == b[i];
+            i += 1;
+        }
+        if same {
+            return c;
+        }
+        c += 1;
+    }
+    panic!("no channel of this name")
+}
+
+/// The eyes' channels: a look to the left, right, up and down, and the two lids.
+const LOOK_LEFT: usize = channel_number("LookLeft");
+const LOOK_RIGHT: usize = channel_number("LookRight");
+const LOOK_UP: usize = channel_number("LookUp");
+const LOOK_DOWN: usize = channel_number("LookDown");
+const BLINKS: [usize; 2] = [channel_number("BlinkLeft"), channel_number("BlinkRight")];
+
+/// The channels applied to the morphs: the mouth shapes and [`DRIVEN_MODIFIERS`].
+const DRIVEN: [bool; CHANNELS] = {
+    let mut out = [false; CHANNELS];
+    let mut c = 0;
+    while c < PHONEMES {
+        out[c] = true;
+        c += 1;
+    }
+    let mut m = 0;
+    while m < DRIVEN_MODIFIERS.len() {
+        out[channel_number(DRIVEN_MODIFIERS[m])] = true;
+        m += 1;
+    }
+    out
+};
+
 /// Whether channel `c` of a `.lip` is applied to the morphs.
 pub fn driven(c: usize) -> bool {
-    c < PHONEMES || CHANNEL_NAMES.get(c).is_some_and(|n| DRIVEN_MODIFIERS.contains(n))
+    DRIVEN.get(c).is_some_and(|&d| d)
 }
 
 /// Whether slot `s` moves morphs (a driven channel or an expression).
@@ -232,11 +276,8 @@ pub fn blink_weight(t: f64) -> f32 {
 /// Where the eyes look, as Look weights: `h` positive to the actor's right, `v` positive
 /// up. Written into the four Look slots.
 pub fn set_look(w: &mut Weights, h: f32, v: f32) {
-    let (l, r, u, d) = (channel("LookLeft"), channel("LookRight"), channel("LookUp"), channel("LookDown"));
-    for (c, x) in [(l, (-h).max(0.0)), (r, h.max(0.0)), (u, v.max(0.0)), (d, (-v).max(0.0))] {
-        if let Some(c) = c {
-            w[c] += x;
-        }
+    for (c, x) in [(LOOK_LEFT, (-h).max(0.0)), (LOOK_RIGHT, h.max(0.0)), (LOOK_UP, v.max(0.0)), (LOOK_DOWN, (-v).max(0.0))] {
+        w[c] += x;
     }
 }
 
@@ -394,18 +435,17 @@ impl IdleFace {
 /// were the only ones while it was said, and its Look channels reach 0.18 at most
 /// (lipsync.md §3.1), about 4°.]
 pub fn layered_eyes(w: &mut Weights, eyes: (f32, f32), lids: f32, lid_share: f32) {
-    let get = |w: &Weights, n: &str| channel(n).map_or(0.0, |c| w[c]);
-    let line = (get(w, "LookRight") - get(w, "LookLeft"), get(w, "LookUp") - get(w, "LookDown"));
+    let line = (w[LOOK_RIGHT] - w[LOOK_LEFT], w[LOOK_UP] - w[LOOK_DOWN]);
     let within = |x: f32, own: f32| {
         let lim = EYE_LIMIT.max(own.abs());
         x.clamp(-lim, lim)
     };
     let (h, v) = (within(line.0 + eyes.0, line.0), within(line.1 + eyes.1, line.1));
-    for c in ["LookLeft", "LookRight", "LookUp", "LookDown"].into_iter().filter_map(channel) {
+    for c in [LOOK_LEFT, LOOK_RIGHT, LOOK_UP, LOOK_DOWN] {
         w[c] = 0.0;
     }
     set_look(w, h, v);
-    for c in ["BlinkLeft", "BlinkRight"].into_iter().filter_map(channel) {
+    for c in BLINKS {
         w[c] = (w[c] + lids * lid_share).min(w[c].max(1.0));
     }
 }
@@ -718,7 +758,7 @@ struct PendingLip {
 }
 
 /// Outcome of [`ensure_face`]: ready with `(shapes, morphs)`, waiting on a worker to
-/// finish reading `.tri` files, or finished with no morphable shapes.
+/// finish reading `.tri` files or making the shapes, or finished with no morphable shapes.
 enum FaceReady {
     Ready(usize, usize),
     Pending,
@@ -765,6 +805,8 @@ pub struct LipState {
     tri_tasks: HashMap<String, Task<TriLoad>>,
     faces: HashMap<u32, Face>,
     speaking: HashMap<FormId, Speaking>,
+    /// Faces being made on a worker thread, by actor.
+    making: HashMap<u32, Making>,
     /// Speaking responses waiting for their `.lip` file (on `IoTaskPool`), their speaker's
     /// rig, or their `.tri` files before starting.
     pending_lips: HashMap<FormId, PendingLip>,
@@ -821,10 +863,11 @@ impl LipState {
             tris: HashMap::new(),
             tri_tasks: HashMap::new(),
             faces: HashMap::new(),
-            speaking: HashMap::new(),
-            pending_lips: HashMap::new(),
-            seen: HashMap::new(),
-            unrigged: HashMap::new(),
+            making: HashMap::new(),
+            speaking: Default::default(),
+            pending_lips: Default::default(),
+            seen: Default::default(),
+            unrigged: Default::default(),
             written_heads: Vec::new(),
             hold,
             animated: 0,
@@ -910,6 +953,29 @@ impl LipState {
         }
         all_ready
     }
+
+    /// The shapes of actor `reference`'s face, once a worker thread has made them: started
+    /// the first time they are asked for, and again when the actor was drawn or dressed
+    /// again meanwhile. `files` gives what they are made from ([`shape_files`]).
+    fn face_made(&mut self, reference: u32, root: Entity, rig: &LipRig, files: impl FnOnce(&mut Self) -> Vec<ShapeFiles>) -> Option<Vec<MadeShape>> {
+        if let Some(m) = self.making.get_mut(&reference).filter(|m| m.root == root && rig.is_of(&m.rigged)) {
+            m.asked = true;
+            let made = check_ready(&mut m.task)?;
+            self.making.remove(&reference);
+            return Some(made);
+        }
+        let files = files(self);
+        if files.is_empty() {
+            self.making.remove(&reference);
+            return Some(Vec::new());
+        }
+        let facegen = rig.facegen.clone();
+        // Not the read pool: nothing is read, and a cell's reads would keep a speaker's
+        // mouth waiting there.
+        let task = AsyncComputeTaskPool::get_or_init(TaskPool::default).spawn(async move { make_shapes(&files, facegen.as_ref()) });
+        self.making.insert(reference, Making { root, rigged: rig.shapes.iter().map(|s| s.entity).collect(), task, asked: true });
+        None
+    }
 }
 
 /// The positions of a mesh.
@@ -920,39 +986,89 @@ fn positions(mesh: &Mesh) -> Option<Vec<[f32; 3]>> {
     }
 }
 
-/// Set up the moving shapes of an actor: per shape with a `.tri` of its vertex count, the
-/// rest positions (the model's, shaped by the actor's `.egm` as facegen.rs shapes them)
-/// and the morphs. Returns the shapes and the number of morphs found.
-fn prepare(st: &mut LipState, rig: &LipRig, world: &ActorWorld, data: &GameData, meshes: &mut Assets<Mesh>) -> (Vec<Moving>, usize) {
+/// What a moving shape is made from: the shape's place in its [`LipRig`], the model's mesh
+/// and the files beside the model.
+struct ShapeFiles {
+    index: usize,
+    cpu: Arc<Mesh>,
+    tri: Arc<Tri>,
+    egm: Option<Arc<Egm>>,
+}
+
+/// A moving shape made from its [`ShapeFiles`]: its own mesh at rest, the rest positions
+/// and the morphs.
+struct MadeShape {
+    index: usize,
+    mesh: Mesh,
+    base: Vec<[f32; 3]>,
+    morphs: Vec<(usize, Displacement)>,
+}
+
+/// A face being made on a worker thread ([`make_shapes`]).
+struct Making {
+    root: Entity,
+    /// The shapes of the [`LipRig`] it is made from ([`Face::rigged`]).
+    rigged: Vec<Entity>,
+    task: Task<Vec<MadeShape>>,
+    /// Asked for since the last frame: one nobody asks for any more is let go.
+    asked: bool,
+}
+
+/// The shapes of `rig` with a `.tri` of their vertex count, and what they are made from.
+fn shape_files(st: &mut LipState, rig: &LipRig, world: &ActorWorld, data: &GameData) -> Vec<ShapeFiles> {
     let mut out = Vec::new();
-    let mut count = 0;
-    for s in &rig.shapes {
-        let Some(tri) = st.tri(data, &sibling(&s.model, "tri")) else { continue };
+    for (index, s) in rig.shapes.iter().enumerate() {
+        let Some(tri) = st.tri(data, &sibling(&s.model, "tri")).filter(|t| t.vertices == s.cpu.count_vertices()) else { continue };
+        let egm = rig.facegen.as_ref().and_then(|_| world.facegen.lock().expect("facegen cache").egm(data, &sibling(&s.model, "egm")));
+        out.push(ShapeFiles { index, cpu: s.cpu.clone(), tri, egm });
+    }
+    out
+}
+
+/// Make the moving shapes of a face: the rest positions (the model's, shaped by the
+/// actor's `.egm` as facegen.rs shapes them) and the morphs, those without any left out. On
+/// a worker thread ([`LipState::face_made`]): a head's morphs are worked out vertex by
+/// vertex for some forty slots.
+fn make_shapes(files: &[ShapeFiles], facegen: Option<&FaceGen>) -> Vec<MadeShape> {
+    let mut out = Vec::new();
+    for s in files {
         let Some(mut base) = positions(&s.cpu) else { continue };
-        if base.len() != tri.vertices {
-            continue;
-        }
         // The file's own positions (mesh vertices, then the statistical morphs'
         // targets), shaped like the mesh, so a blink's targets follow the face.
-        let mut shaped = tri.positions.clone();
-        if let Some(fg) = &rig.facegen {
-            let egm = world.facegen.lock().expect("facegen cache").egm(data, &sibling(&s.model, "egm"));
-            if let Some(egm) = egm.filter(|e| base.len() <= e.vertices) {
-                egm.apply(&mut base, &fg.fggs, &fg.fgga);
-                egm.apply(&mut shaped, &fg.fggs, &fg.fgga);
-            }
+        let mut shaped = s.tri.positions.clone();
+        if let (Some(fg), Some(egm)) = (facegen, s.egm.as_ref().filter(|e| base.len() <= e.vertices)) {
+            egm.apply(&mut base, &fg.fggs, &fg.fgga);
+            egm.apply(&mut shaped, &fg.fggs, &fg.fgga);
         }
-        let morphs = shape_morphs(&tri, Some(&shaped));
+        let morphs = shape_morphs(&s.tri, Some(&shaped));
         if morphs.is_empty() {
             continue;
         }
         let mut mesh = (*s.cpu).clone();
         mesh.asset_usage = RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD;
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, base.clone());
+        out.push(MadeShape { index: s.index, mesh, base, morphs });
+    }
+    out
+}
+
+/// The moving shapes of an actor from the shapes made for its `rig`, and the number of
+/// morphs they have.
+fn moving(rig: &LipRig, made: Vec<MadeShape>, meshes: &mut Assets<Mesh>) -> (Vec<Moving>, usize) {
+    let mut out = Vec::new();
+    let mut count = 0;
+    for MadeShape { index, mesh, base, morphs } in made {
+        let Some(s) = rig.shapes.get(index) else { continue };
         count += morphs.len();
         out.push(Moving { entity: s.entity, rest: s.rest.clone(), mesh: meshes.add(mesh), base, morphs, shown: [0.0; SLOTS] });
     }
     (out, count)
+}
+
+/// Set up the moving shapes of an actor in this frame.
+fn prepare(st: &mut LipState, rig: &LipRig, world: &ActorWorld, data: &GameData, meshes: &mut Assets<Mesh>) -> (Vec<Moving>, usize) {
+    let made = make_shapes(&shape_files(st, rig, world, data), rig.facegen.as_ref());
+    moving(rig, made, meshes)
 }
 
 /// The head bone of a skeleton (`Bip01 Head`) and its bind rotation.
@@ -965,8 +1081,9 @@ fn head_bone(rig: &ActorRig) -> Option<HeadBone> {
 
 /// Give an actor a moving face if it has none: its shapes on meshes of their own.
 /// When `NVF_LIPS_WORKER` is on, returns [`FaceReady::Pending`] while any uncached `.tri`
-/// file of `rig` is still being read and parsed on `nvf_assets::read_pool`; mesh
-/// preparation itself runs on the main thread once the `.tri` files are ready.
+/// file of `rig` is still being read and parsed on `nvf_assets::read_pool`, and while its
+/// shapes are made on another worker after that ([`make_shapes`]); the actor keeps the face it is drawn
+/// with until then.
 #[allow(clippy::too_many_arguments)]
 fn ensure_face(st: &mut LipState, commands: &mut Commands, root: Entity, actor: &ActorRig, rig: &LipRig, world: &ActorWorld, data: &GameData, meshes: &mut Assets<Mesh>, now: f64) -> FaceReady {
     if let Some(f) = st.faces.get(&actor.reference) {
@@ -974,16 +1091,22 @@ fn ensure_face(st: &mut LipState, commands: &mut Commands, root: Entity, actor: 
             return FaceReady::Ready(f.shapes.len(), f.shapes.iter().map(|m| m.morphs.len()).sum());
         }
     }
-    if lips_worker_enabled() && !st.request_rig_tris(data, rig) {
+    let made = if !lips_worker_enabled() {
+        make_shapes(&shape_files(st, rig, world, data), rig.facegen.as_ref())
+    } else if !st.request_rig_tris(data, rig) {
         return FaceReady::Pending;
-    }
+    } else if let Some(made) = st.face_made(actor.reference, root, rig, |st| shape_files(st, rig, world, data)) {
+        made
+    } else {
+        return FaceReady::Pending;
+    };
     if st.faces.get(&actor.reference).is_some_and(|f| f.root != root) {
         // The actor was drawn again: let the old face go.
         if let Some(old) = st.faces.remove(&actor.reference) {
             restore(commands, meshes, &old.shapes);
         }
     }
-    let (shapes, morphs) = prepare(st, rig, world, data, meshes);
+    let (shapes, morphs) = moving(rig, made, meshes);
     if shapes.is_empty() {
         return FaceReady::Empty;
     }
@@ -1128,6 +1251,7 @@ fn drive(
     // Linux's larger output buffer: the voice is heard this much later, so the mouth
     // follows by as much (0 elsewhere; #8618).
     let behind = out.map_or(0.0, |o| o.added_delay().as_secs_f64());
+    st.making.retain(|_, m| std::mem::take(&mut m.asked));
     let now = real.elapsed_secs_f64();
     // The moment of the voice being heard now: a line's start, its emotion and its end.
     let heard = now - behind;
@@ -1149,6 +1273,7 @@ fn drive(
         // Switched on again, a response still being said is taken up where it is.
         st.seen.clear();
         st.pending_lips.clear();
+        st.making.clear();
         if st.speaking.is_empty() && st.faces.is_empty() {
             return;
         }
@@ -1328,7 +1453,7 @@ fn drive(
                 released_at: None,
                 emotion: shown,
                 emotion_from,
-                blinks: ["BlinkLeft", "BlinkRight"].into_iter().filter_map(channel).any(|c| tracks.contains(&c)),
+                blinks: BLINKS.iter().any(|c| tracks.contains(c)),
                 lip,
             },
         );
@@ -1721,7 +1846,10 @@ pub(crate) mod test_faces {
         app.world_mut().run_system_once(drive).unwrap();
         // Hold the simulated clock while the file workers finish.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !app.world().resource::<LipState>().tri_tasks.is_empty() {
+        while {
+            let st = app.world().resource::<LipState>();
+            !st.tri_tasks.is_empty() || !st.making.is_empty()
+        } {
             assert!(std::time::Instant::now() < deadline, "face files still pending");
             std::thread::sleep(std::time::Duration::from_millis(1));
             app.world_mut().run_system_once(drive).unwrap();
@@ -2417,6 +2545,50 @@ mod tests {
         assert_eq!(st.tris.get("ok.tri").and_then(|t| t.as_ref()).map(|t| t.vertices), Some(3));
         assert!(matches!(st.tris.get("missing.tri"), Some(None)));
         assert!(matches!(st.tris.get("bad.tri"), Some(None)));
+    }
+
+    /// A face made on a worker thread is the one made in the frame; the actor drawn or
+    /// dressed again meanwhile has it made anew, and a rig nothing moves is known at once.
+    #[test]
+    fn a_face_made_on_a_worker_is_the_face_made_here() {
+        let tri = Arc::new(Tri::parse(&minimal_tri_bytes()).unwrap());
+        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let cpu = Arc::new(mesh);
+        let egm = Arc::new(Egm { vertices: 3, symmetric: 1, asymmetric: 0, basis_version: 0, modes: vec![(0.5, vec![[0, 0, 2]; 3])] });
+        let mut world = World::new();
+        let (root, again, a, b) = (world.spawn_empty().id(), world.spawn_empty().id(), world.spawn_empty().id(), world.spawn_empty().id());
+        let shape = |entity| LipShape { entity, model: "head.nif".into(), cpu: cpu.clone(), rest: Handle::default() };
+        let rig = |entity| LipRig { shapes: vec![shape(entity)], facegen: Some(FaceGen { fggs: vec![2.0], fgga: vec![], fgts: vec![] }) };
+        let files = || vec![ShapeFiles { index: 0, cpu: cpu.clone(), tri: tri.clone(), egm: Some(egm.clone()) }];
+        let mut st = LipState::new(true, true, None);
+        let wait = |st: &mut LipState, root: Entity, rig: &LipRig| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(made) = st.face_made(7, root, rig, |_| unreachable!("asked for once")) {
+                    return made;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out making a face");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        assert!(st.face_made(7, root, &rig(a), |_| files()).is_none(), "not in the frame it is asked for");
+        // Drawn again, then dressed again: made for what is drawn now.
+        assert!(st.face_made(7, again, &rig(a), |_| files()).is_none());
+        assert_eq!(st.making[&7].root, again);
+        assert!(st.face_made(7, again, &rig(b), |_| files()).is_none());
+        assert_eq!((st.making.len(), &st.making[&7].rigged), (1, &vec![b]));
+        let made = wait(&mut st, again, &rig(b));
+        assert!(st.making.is_empty());
+        let here = make_shapes(&files(), rig(b).facegen.as_ref());
+        assert_eq!((made.len(), here.len()), (1, 1));
+        assert_eq!((made[0].index, &made[0].base, &made[0].morphs), (0, &here[0].base, &here[0].morphs));
+        assert_eq!(made[0].base, vec![[0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]], "shaped by the actor's own face");
+        assert_eq!(positions(&made[0].mesh).as_ref(), Some(&made[0].base));
+        assert_eq!(made[0].mesh.asset_usage, RenderAssetUsages::all());
+        // Nothing to make: known at once.
+        assert!(st.face_made(7, root, &rig(a), |_| Vec::new()).is_some_and(|m| m.is_empty()));
+        assert!(st.making.is_empty());
     }
 
     #[test]
