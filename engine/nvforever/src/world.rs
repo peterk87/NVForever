@@ -1787,6 +1787,15 @@ fn upload_bytes_per_frame() -> usize {
     })
 }
 
+/// [design] Time for asset preparation while playing. Zero leaves the byte limit alone.
+fn upload_time() -> std::time::Duration {
+    static TIME: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *TIME.get_or_init(|| {
+        let ms = std::env::var("NVF_UPLOAD_MS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| (0.0..=1000.0).contains(v));
+        std::time::Duration::from_secs_f32(ms.unwrap_or(1.5) / 1000.0)
+    })
+}
+
 /// Take in what worker threads prepared for the cells read ahead
 /// (`ModelCtx::take_fetched`), and set the GPU upload limit: both without limit behind a
 /// loading screen and before the start square is in.
@@ -1816,6 +1825,7 @@ pub fn take_cell_work(
     if !free {
         pace.spent(started.elapsed());
     }
+    bevy::render::render_asset::nvf_set_upload_time(if free { std::time::Duration::ZERO } else { upload_time() });
     let limit = upload_bytes_limit(free, cfg!(target_os = "android"), upload_bytes_per_frame());
     if let Some(mut b) = bytes.filter(|b| b.max_bytes != limit) {
         b.max_bytes = limit;
