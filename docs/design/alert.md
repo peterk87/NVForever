@@ -581,3 +581,12 @@ The log says which: `out of sight (blocked)` or `out of sight (out of view)`.
 - Crimes and assault making actors hostile; NormalToAlertResponse; explosions as events.
 - Tuning the timers and the search against the game (captures of GetDetected and
   IsInCombat over time, actor-behaviour.md §8).
+
+## 10. Hostility for many pairs
+
+[design] Before measuring pairs or calling allies, a large batch of hostility
+questions shares each actor's enable chain, ability to attack, teammate status
+and defensive package flag. The batch holds a read-only borrow of the game and
+ends before any answer is acted on. StartCombat orders, grudges, player crimes,
+guest disguises and faction reactions still follow the same rules in the same
+order. NVF_DETECTION_FIGHTERS=0 reads these facts separately for every pair.

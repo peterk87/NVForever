@@ -626,7 +626,18 @@ const HOSTILITY_CHUNK: usize = 256;
 
 /// `Game::round_hostility` of every pair of `asks` it can say it for.
 fn hostilities(g: &fnv_game::game::Game, asks: &[(FormId, FormId)]) -> Vec<((FormId, FormId), bool)> {
-    let answer = |chunk: &[(FormId, FormId)]| chunk.iter().filter_map(|&(a, b)| g.round_hostility(a, b).map(|h| ((a, b), h))).collect::<Vec<_>>();
+    static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let batch = (asks.len() >= PARALLEL_HOSTILITY && *BATCH.get_or_init(|| std::env::var("NVF_DETECTION_FIGHTERS").map_or(true, |v| v.trim() != "0")))
+        .then(|| fnv_game::awareness::HostilityBatch::new(g));
+    let answer = |chunk: &[(FormId, FormId)]| {
+        chunk.iter().filter_map(|&(a, b)| {
+            let h = match &batch {
+                Some(batch) => batch.answer(a, b),
+                None => g.round_hostility(a, b),
+            };
+            h.map(|h| ((a, b), h))
+        }).collect::<Vec<_>>()
+    };
     if asks.len() < PARALLEL_HOSTILITY {
         return answer(asks);
     }

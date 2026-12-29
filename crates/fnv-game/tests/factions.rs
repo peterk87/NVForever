@@ -870,6 +870,29 @@ fn allies_by_the_plain_rule(g: &mut Game) -> usize {
 /// joins whom, in what order, and who is noted as staying out must be what the rule asked
 /// in full says; run after that, the step finds nobody more by this rule.
 #[test]
+fn a_hostility_batch_agrees_with_individual_questions_and_ends_before_a_write() {
+    use fnv_game::awareness::HostilityBatch;
+    let f = fixture();
+    let mut g = game(&f);
+    let (a, b) = (FormId(OWN_REF), FormId(HELPER_REF));
+    let actors = [a, b, FormId(LEADER_REF), FormId(MEMBER_REF), FormId::PLAYER_REF];
+    g.begin_detection_round();
+    g.prepare_round_hostility(&actors);
+    g.provocations.grudges.insert((a, b), Grudge { why: Why::Assault, since: g.time });
+    for restrained in [false, true] {
+        g.extra.entry(a).or_default().restrained = restrained;
+        let batch = HostilityBatch::new(&g);
+        assert_eq!(batch.answer(a, b), Some(!restrained));
+        for actor in actors {
+            for other in actors.into_iter().chain([FormId(HOUND_REF)]) {
+                assert_eq!(batch.answer(actor, other), g.round_hostility(actor, other));
+            }
+        }
+    }
+    g.end_detection_round();
+}
+
+#[test]
 fn allies_join_as_the_rule_asked_of_every_foe_says() {
     // People alone: the relay rule for creatures (#3459) is not in the plain rule above.
     let f = fixture();

@@ -1140,6 +1140,58 @@ impl Hostile {
     }
 }
 
+/// The part of a hostility check that the other actor cannot affect.
+/// A batch borrows the game until its last reader has finished. Even a
+/// change between two batches in the same round therefore takes effect.
+struct Fighter {
+    enabled: bool,
+    can_attack: bool,
+    teammate: bool,
+    defensive: bool,
+}
+
+/// Read-only answers for a group of pairs after [`Game::prepare_round_hostility`].
+pub struct HostilityBatch<'g, 'w> {
+    game: &'g Game<'w>,
+    fighters: HashMap<FormId, Fighter>,
+}
+
+impl<'g, 'w> HostilityBatch<'g, 'w> {
+    pub fn new(game: &'g Game<'w>) -> Self {
+        let mut fighters = HashMap::new();
+        if let Some(round) = game.detection_round.as_ref().filter(|r| r.hostile.is_some()) {
+            fighters.reserve(round.kin.len());
+            for &actor in round.kin.keys() {
+                let enabled = game.world.is_enabled(actor).unwrap_or(false);
+                fighters.insert(actor, Fighter {
+                    enabled,
+                    can_attack: game.can_start_attack(actor, enabled),
+                    teammate: game.is_teammate(actor),
+                    defensive: game.package_has(actor, flags::DEFENSIVE_COMBAT),
+                });
+            }
+        }
+        Self { game, fighters }
+    }
+
+    /// The same question as [`Game::round_hostility`], including a missing
+    /// answer for the caller to work out later.
+    pub fn answer(&self, actor: FormId, other: FormId) -> Option<bool> {
+        let Some(pair) = self.fighters.get(&actor).zip(self.fighters.get(&other)) else {
+            return self.game.round_hostility(actor, other);
+        };
+        let round = self.game.detection_round.as_ref()?;
+        if let Some(&h) = round.hostile.as_ref()?.get(&(actor, other)) {
+            return Some(h);
+        }
+        if self.game.is_dead(other) {
+            return Some(false);
+        }
+        let aggression = |r| round.aggression.get(&r).copied();
+        self.game.hostility_wearing(actor, other, &aggression, true, None, Some(pair)).map(Hostile::is)
+    }
+}
+
 /// What [`Game::kin`] reads of one actor (kept by `detection::Round::kin`).
 #[derive(Debug, Clone)]
 pub(crate) struct KinFacts {
@@ -1529,7 +1581,7 @@ impl Game<'_> {
         if self.is_dead(other) {
             return Some(Hostile::No);
         }
-        self.hostility_wearing(actor, other, aggression, forced, None)
+        self.hostility_wearing(actor, other, aggression, forced, None, None)
     }
 
     /// Whether `actor` is hostile to the side `companion` defends. [design] While the host
@@ -1547,22 +1599,25 @@ impl Game<'_> {
         Some(false)
     }
 
+    // A fixture or combat-disabled actor never fights (#2431, SetCombatDisabled).
+    fn can_start_attack(&self, actor: FormId, enabled: bool) -> bool {
+        enabled && actor != FormId::PLAYER_REF && !self.is_coop_actor(actor)
+            && !self.is_fixture(actor) && !self.combat_disabled(actor) && !self.is_dead(actor)
+            && !self.extra.get(&actor).is_some_and(|e| e.out_cold() || e.restrained)
+    }
+
     /// [`Game::hostility_as`]; with `worn`, `other` is the player as another player wearing
     /// those disguises stands (`crate::coop_standing`, shared faction standing): its crimes
     /// and faction reactions read through them.
-    fn hostility_wearing(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>, forced: bool, worn: Option<crate::coop_standing::Worn>) -> Option<Hostile> {
-        if actor == other || actor == FormId::PLAYER_REF || self.is_coop_actor(actor) || !self.world.is_enabled(actor).unwrap_or(false) {
-            return Some(Hostile::No);
-        }
-        // A fixture or combat-disabled actor never fights (issue #2431; SetCombatDisabled).
-        if self.is_fixture(actor) || self.combat_disabled(actor) {
+    fn hostility_wearing(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>, forced: bool, worn: Option<crate::coop_standing::Worn>, pair: Option<(&Fighter, &Fighter)>) -> Option<Hostile> {
+        if actor == other || !pair.map_or_else(|| self.can_start_attack(actor, self.world.is_enabled(actor).unwrap_or(false)), |(a, _)| a.can_attack) {
             return Some(Hostile::No);
         }
         let out = |r| self.extra.get(&r).is_some_and(|e| e.out_cold());
         let restrained = |r| self.extra.get(&r).is_some_and(|e| e.restrained);
         // A knocked-down player stays a target (unconscious.md §5.4) [design].
         let player_down = other == FormId::PLAYER_REF && self.extra.get(&other).is_some_and(|e| e.knocked_out.is_some() && !e.set_unconscious() && !e.restrained);
-        if self.is_dead(actor) || out(actor) || restrained(actor) || (out(other) && !player_down) {
+        if out(other) && !player_down {
             return Some(Hostile::No);
         }
         if forced && self.awareness.forced.contains(&(actor, other)) {
@@ -1578,7 +1633,7 @@ impl Game<'_> {
         // (`crate::coop`) [design]; with shared faction standing, through its own
         // disguises (`crate::coop_standing`).
         if self.is_coop_actor(other) {
-            return self.hostility_wearing(actor, FormId::PLAYER_REF, aggression, forced, self.standing_lens(other));
+            return self.hostility_wearing(actor, FormId::PLAYER_REF, aggression, forced, self.standing_lens(other), None);
         }
         // The player's teammates "act and react as if in the player faction for the
         // purposes of combat. Other actors will treat the actor as if he were in the
@@ -1587,7 +1642,10 @@ impl Game<'_> {
         // attack the player; a teammate attacks whoever would attack the player, and
         // whoever its own records say [design: the companion keeps its own enmities, as
         // Boone's for the Legion] (`crate::followers`).
-        let (mate, other_mate) = (self.is_teammate(actor), self.is_teammate(other));
+        let (mate, other_mate) = match pair {
+            Some((a, b)) => (a.teammate, b.teammate),
+            None => (self.is_teammate(actor), self.is_teammate(other)),
+        };
         if mate && (other_mate || other == FormId::PLAYER_REF) {
             return Some(Hostile::No);
         }
@@ -1624,7 +1682,7 @@ impl Game<'_> {
                 return Some(if self.player.crime_enemies.contains(&actor) { Hostile::CrimeEnemy } else { Hostile::FactionFlag });
             }
         } else {
-            if !self.world.is_enabled(other).unwrap_or(false) {
+            if !pair.map_or_else(|| self.world.is_enabled(other).unwrap_or(false), |(_, b)| b.enabled) {
                 return Some(Hostile::No);
             }
             // A Frenzied actor (Aggression >= 3) attacks members of its own faction too
@@ -1635,7 +1693,7 @@ impl Game<'_> {
             // "Defensive Combat": "The actor will not attack an NPC or creature, unless he
             // is attacked first" [documented: GECK wiki Packages, Flags tab]; being
             // attacked is a grudge, which counts above.
-            if self.package_has(actor, flags::DEFENSIVE_COMBAT) {
+            if pair.map_or_else(|| self.package_has(actor, flags::DEFENSIVE_COMBAT), |(a, _)| a.defensive) {
                 return Some(Hostile::No);
             }
         }
