@@ -390,6 +390,10 @@ pub(super) fn arrival(work: Vec<super::loader::Work>) -> impl Iterator<Item = Pr
 
 /// Prepare a cell: terrain, then every reference's collision (in the world or not).
 pub fn cell(src: &Source, job: &Job) -> Prepared {
+    cell_with_ground(src, job, None)
+}
+
+pub(super) fn cell_with_ground(src: &Source, job: &Job, at: Option<super::ground::Wanted>) -> Prepared {
     let mut times = LoadTimes::default();
     let d = &src.d;
     let mut out =
@@ -403,7 +407,16 @@ pub fn cell(src: &Source, job: &Job) -> Prepared {
         let t = Instant::now();
         if let Some(s) = Surface::new(&block_of(&heights), job.surface) {
             (out.surface, out.terrain) =
-                terrain_guarded(job.cell, s, heights[1][1].as_deref(), |s| PreparedTerrain::from_surface(&src.params, (x, y), s));
+                terrain_guarded(job.cell, s, heights[1][1].as_deref(), |s| {
+                    if let Some(t) = at.and_then(|a| super::ground::find(a, &src.params, (x, y), s)) {
+                        return t;
+                    }
+                    let t = PreparedTerrain::from_surface(&src.params, (x, y), s);
+                    if let Some(a) = at {
+                        super::ground::remember(a, &src.params, s, &t);
+                    }
+                    t
+                });
         }
         times.shapes += ms_since(t);
     }
