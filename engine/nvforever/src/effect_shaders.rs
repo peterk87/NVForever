@@ -64,7 +64,7 @@ use fnv_sim::FormId;
 use fnv_world::effect_shader::{blend, Addons, EffectShader, Holes, EDGE_INVERSE};
 use nvf_assets::material_anim::RigMaterials;
 use nvf_assets::model::ModelCtx;
-use nvf_assets::nif_material::nif_material;
+use nvf_assets::nif_material::{mark_unlit_for_good, nif_material};
 use nvf_assets::NifMaterial;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
@@ -415,6 +415,9 @@ fn overlay_material(s: &EffectShader, color: [u8; 3], texture: Option<Handle<Ima
     if let Some(f) = falloff {
         m.extension.falloff = f;
     }
+    // Unlit from its making to its end, like every copy of it (cut by the covered mesh's
+    // holes or alpha test), so its shader leaves the lighting out.
+    mark_unlit_for_good(&mut m);
     m
 }
 
@@ -1504,6 +1507,18 @@ mod tests {
         assert_eq!(edge_material(&blended).base.alpha_mode, AlphaMode::Blend);
         // The fill is never touched by the flag.
         assert_eq!(overlay_material(&red, red.fill_color, None, None).base.alpha_mode, AlphaMode::Add);
+    }
+
+    /// Fill and edge, added or multiplied, and a copy cut by the covered mesh's texture are
+    /// drawn by the shader without the lighting.
+    #[test]
+    fn overlays_are_marked_as_never_lit() {
+        let s = hologram_membrane([168, 130, 131]);
+        let (fill, edge) = (overlay_material(&s, s.fill_color, None, None), edge_material(&s));
+        let cut = cut_by(fill.clone(), Handle::default(), 0.5);
+        for m in [&fill, &edge, &cut] {
+            assert!(m.base.unlit && m.extension.unlit_for_good, "{:?}", m.base.alpha_mode);
+        }
     }
 
     #[test]

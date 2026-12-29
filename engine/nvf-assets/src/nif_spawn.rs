@@ -2100,6 +2100,11 @@ fn shape_material_inner(props: &Props, mesh: &mut Mesh, textures: &mut impl Text
             _ => 0.0,
         };
         material.extension.soft = Vec4::new(crate::nif_material::soft_distance(extent), side, 0.0, 0.0);
+        // Dust, smoke, glows, beams, particles: `soft_intersections` lets unlit shapes alone
+        // through, and nothing lights one later, so its shader leaves the lighting out. Only
+        // here, not for every unlit shape: a shape that fades has a pipeline no lit shape
+        // shares, so this makes no pipeline more.
+        crate::nif_material::mark_unlit_for_good(&mut material);
     }
     if let Some(strength) = props.refraction {
         refraction_material(&mut material, strength, props.fire_period);
@@ -3044,6 +3049,31 @@ mod tests {
                 let before = if b > 1.0 { Vec4::ZERO } else { Vec4::new(16.0, 0.0, 0.0, 0.0) };
                 assert_eq!(m.extension.soft, before, "{props:?}");
             }
+        }
+    }
+
+    /// The shapes whose shader leaves the lighting out (nif_material.rs "Unlit for good"):
+    /// unlit, blended or added, fading where they meet a surface. Not one that is lit, is a
+    /// shadow patch, bends what lies behind it, is solid, multiplies or burns: those could
+    /// share their pipeline with a lit shape, and keep the full shader.
+    #[test]
+    fn only_a_fading_unlit_shape_is_marked_as_never_lit() {
+        let material = |props: &Props| shape_material_with(props, &mut card(64.0), &mut NoTextures, Tangents::Generate).0;
+        let smoke = Props { unlit: true, alpha: Some((0x10ED, 0)), textures: vec!["smoke.dds".into()], ..Default::default() };
+        for props in [smoke.clone(), Props { skinned: true, ..smoke.clone() }, white_glow(1.0), billboard(white_glow(1.2))] {
+            let m = material(&props);
+            assert!(m.extension.soft.x > 0.0, "{props:?}");
+            assert!(m.base.unlit && m.extension.unlit_for_good, "{props:?}");
+        }
+        for props in [
+            Props { unlit: false, ..smoke.clone() },
+            Props { shadow_patch: true, ..smoke.clone() },
+            Props { refraction: Some(0.1), ..smoke.clone() },
+            Props { alpha: None, ..smoke.clone() },
+            Props { alpha: Some((0x1043, 0)), ..smoke.clone() },
+            white_glow(15.0),
+        ] {
+            assert!(!material(&props).extension.unlit_for_good, "{props:?}");
         }
     }
 

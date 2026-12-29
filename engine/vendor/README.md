@@ -332,6 +332,18 @@ uniform-buffer lookups without panicking.
 
 ## bevy_pbr 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
+Unlit for good ([design], 2026-12-25): with the shader def `NVF_UNLIT`, which nvf-assets
+nif_material.rs (`UNLIT_DEF`) gives the main pass of a material that is never lit (dust,
+smoke, glows, beams, particles), `src/render/pbr_fragment.wesl` leaves out the block that
+runs only without the unlit flag, and `src/render/shadows.wesl` has a
+`fetch_directional_shadow` that returns 1. An unlit shape calls that function in one place,
+`apply_fog` in `pbr_functions.wesl` (itself untouched), for the glow round the sun, and only
+where the fog's directional light colour has an alpha above 0; the game's has none
+(nvforever haze.rs). Whoever gives the fog such a colour must take this second part out, or
+the glow round the sun shows through hills on these shapes. Without the def the composed
+text is what it was. Test: `nvf-shader-tests/tests/unlit_pipeline.rs`. Drop the first part if
+upstream keys the unlit flag into the pipeline.
+
 Mirrored-camera depth prepass culling fix: `src/prepass/mod.rs`
 `check_prepass_views_need_specialization` now sets
 `MeshPipelineKey::INVERT_CULLING` when `view.invert_culling` is true, matching

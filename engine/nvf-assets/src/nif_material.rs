@@ -182,6 +182,24 @@
 //! also marks the hairline, keeps its fragments), so the picture is the same; the added
 //! shapes' display sum loses only its round-off (`pow` there and back, about 10⁻⁷ of the
 //! frame's value).
+//!
+//! Unlit for good [design]: whether a shape is lit is a flag of its material that the shader
+//! reads as it runs, so the shader of a dust sheet, a smoke puff, a glow or a light beam also
+//! held all of the lighting (lamps, shadow maps, wetness, reflections) and the registers for
+//! it, and never ran any of it. A shape marked as never lit ([`mark_unlit_for_good`]) has a
+//! pipeline of its own ([`UNLIT_DEF`]), whose shader leaves that code out when it is
+//! compiled: the lit half of nif_material.wesl, the lit half of the vendored `bevy_pbr`
+//! pbr_fragment.wesl, and the sun's shadow in the distance fog's glow round the sun, which
+//! the game's fog never switches on. What is left is the same steps in the same order, so
+//! the picture is the same. Marked are the shapes that fade where they meet a surface ("Soft
+//! intersections": dust, smoke, glows, beams, particles) and the effect shaders' overlays
+//! (nvforever): no lit shape has their pipelines, so there are no more pipelines than
+//! before. Marked too are the effect shaders' particles; a lit blended shape could have
+//! shared theirs, so they can add one for each blend, made in the background as any that is
+//! first seen in play. A material that is lit at any time must not be
+//! marked; one drawn unlit for a while (a copy with a picture on it) is right either way,
+//! its shader being the full one. A debug build looks after every changed material
+//! (`unlit_for_good_stays_unlit`). `NVF_UNLIT_PIPELINE=0` goes back to the full shader.
 
 use bevy::asset::{load_internal_asset, uuid_handle};
 use bevy::mesh::MeshVertexBufferLayoutRef;
@@ -938,13 +956,15 @@ pub const LIT_BLEND_DISPLAY_DEF: &str = "NVF_LIT_BLEND_DISPLAY";
 /// shapes), not under Physical lighting (`physical`), and not hair (its edges keep their
 /// look, nif.md §6 "Hair"), a landscape layer (its alpha is the painted opacity of one
 /// texture over another, not glass) or the Pip-Boy screen. Whether the shape is lit is
-/// read in the shader (an unlit one is scaled there already).
+/// read in the shader (an unlit one is scaled there already); one that is never lit
+/// ([`UNLIT_DEF`]) has no use for it.
 fn lit_blend_display_applies(descriptor: &RenderPipelineDescriptor, mesh_key: MeshPipelineKey, key: &NifSurfaceKey, physical: bool) -> bool {
     mesh_key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS) == MeshPipelineKey::BLEND_ALPHA
         && !physical
         && !key.hair
         && !key.terrain_layer
         && !key.pipboy_screen
+        && !key.unlit
         && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE"))
 }
 
@@ -956,6 +976,52 @@ fn blended_discard(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipe
     }
     if let Some(fragment) = descriptor.fragment.as_mut() {
         push_shader_def_once(&mut fragment.shader_defs, &ShaderDefVal::from(BLENDED_DEF));
+    }
+}
+
+/// The main-pass shader def of a shape that is never lit (module notes, "Unlit for good"):
+/// nif_material.wesl and the vendored `bevy_pbr` leave the lit code out where it is set.
+pub const UNLIT_DEF: &str = "NVF_UNLIT";
+
+/// Whether shapes that are never lit get a pipeline without the lighting code
+/// ([`UNLIT_DEF`]). Read once from `NVF_UNLIT_PIPELINE` (on; `=0` gives them the full
+/// shader again, to time one build both ways).
+pub fn unlit_pipeline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_UNLIT_PIPELINE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether `surface` can be drawn by the shader without the lighting: marked as never lit
+/// ([`NifSurface::unlit_for_good`]), and none of the kinds with a shader part of their own
+/// (refraction, the Pip-Boy screen, skin, eyes, hair, outfits, foliage, the landscape, the
+/// arms' shade light), which keep the shader they had: they are lit shapes or draw no
+/// surface at all, and each would be one more mix of defs that has to compile.
+fn unlit_shader_fits(surface: &NifSurface) -> bool {
+    surface.unlit_for_good
+        && !surface.refract
+        && !surface.pipboy_screen
+        && !surface.shade_light
+        && !surface.skin
+        && !surface.eye
+        && !surface.hair
+        && !surface.foliage
+        && !surface.lod_terrain
+        && !surface.anti_tiling
+        && surface.outfit_kind <= 0.5
+        && surface.facegen_offset.is_none()
+        && !crate::terrain_sampling::repeat_valid(surface.terrain_repeat)
+}
+
+/// Give the main pass of a shape that is never lit [`UNLIT_DEF`]. The depth-only passes have
+/// no lighting to leave out and keep the pipelines they share with the other shapes.
+fn unlit_def(descriptor: &mut RenderPipelineDescriptor, key: &NifSurfaceKey) {
+    if !key.unlit || descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        return;
+    }
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        push_shader_def_once(&mut fragment.shader_defs, &ShaderDefVal::from(UNLIT_DEF));
+        static NOTED: std::sync::Once = std::sync::Once::new();
+        NOTED.call_once(|| info!("nif material: shapes that are never lit are drawn without the lighting code ({UNLIT_DEF}; NVF_UNLIT_PIPELINE=0 gives them the full shader)"));
     }
 }
 
@@ -1195,6 +1261,10 @@ pub struct NifSurface {
     /// after the water ([`refracts_after_water`]); nor does it, alone before them, make
     /// them a copy of their own (`transmission_reader_draws_nothing`).
     pub transmission_anchor: bool,
+    /// The shape is unlit now and stays so (module notes, "Unlit for good"): its main pass
+    /// may leave the lighting code out ([`UNLIT_DEF`]). Set by [`mark_unlit_for_good`] alone,
+    /// when the material is made. CPU only.
+    pub unlit_for_good: bool,
 }
 
 /// The glow a shape has only under an emittance source ([`NifSurface::outside_glow`]).
@@ -1456,6 +1526,7 @@ impl Default for NifSurface {
             outfit_kind: 0.0,
             skin_body: false,
             transmission_anchor: false,
+            unlit_for_good: false,
         }
     }
 }
@@ -1508,6 +1579,9 @@ pub struct NifSurfaceKey {
     /// [`NIF_MAY_DISCARD_DEF`] to the main pass. Other opaque shapes keep a
     /// discard-free fragment shader so hidden fragments retain hardware Early-Z.
     pub may_discard: bool,
+    /// The shape is never lit ([`NifSurface::unlit_for_good`], [`UNLIT_DEF`]). Always false
+    /// with `NVF_UNLIT_PIPELINE=0`.
+    pub unlit: bool,
 }
 
 impl From<&NifSurface> for NifSurfaceKey {
@@ -1546,6 +1620,7 @@ impl NifSurfaceKey {
             shadow_both_sides: surface.shadow_both_sides,
             may_discard: may_discard(surface.alpha_cut, surface.holes)
                 || first_person_depth_cut_eligible(surface.first_person, surface.depth_write, surface.refract),
+            unlit: unlit_pipeline() && unlit_shader_fits(surface),
         }
     }
 }
@@ -1599,6 +1674,7 @@ impl MaterialExtension for NifSurface {
                 fragment.shader_defs.push("NVF_SOFT_FADE".into());
             }
         }
+        unlit_def(descriptor, &key.bind_group_data);
         if key.bind_group_data.first_person {
             first_person_depth(descriptor, key.mesh_key);
         }
@@ -1946,6 +2022,28 @@ pub fn nif_material(base: StandardMaterial) -> NifMaterial {
     NifMaterial { base, extension: NifSurface::default() }
 }
 
+/// Say that `m`, just made, is unlit and stays so for as long as it is drawn, so that its
+/// main pass may leave the lighting code out (module notes, "Unlit for good"). Not for a
+/// material whose `unlit` is switched in play, nor for a copy that is unlit for a while: the
+/// shader without the lighting would go on drawing it as if it were unlit. A lit material is
+/// a mistake of the caller: a debug build stops, a release build leaves the full shader on it.
+pub fn mark_unlit_for_good(m: &mut NifMaterial) {
+    debug_assert!(m.base.unlit, "a lit material marked as never lit");
+    m.extension.unlit_for_good = m.base.unlit;
+}
+
+/// Debug builds only: no material that was marked as never lit ([`mark_unlit_for_good`]) has
+/// been made a lit one, which would go on being drawn without its light.
+#[cfg(debug_assertions)]
+fn unlit_for_good_stays_unlit(mut changed: MessageReader<AssetEvent<NifMaterial>>, materials: Res<Assets<NifMaterial>>) {
+    for event in changed.read() {
+        let (AssetEvent::Added { id } | AssetEvent::Modified { id }) = event else { continue };
+        if let Some(m) = materials.get(*id) {
+            assert!(m.base.unlit || !m.extension.unlit_for_good, "{id:?}: lit now, though it was marked as never lit");
+        }
+    }
+}
+
 /// View-angle falloff as stored in BSShaderNoLightingProperty: start angle and stop
 /// angle (cosines), start opacity and stop opacity [documented: nif.xml].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2244,6 +2342,8 @@ impl Plugin for NifMaterialPlugin {
             .add_systems(Startup, spawn_transmission_anchor)
             .add_systems(Update, respecialize_on_hdr_switch)
             .add_systems(PostUpdate, (apply_blended_cutouts.in_set(BlendedCutoutSystems), see_through_casts_no_shadow.in_set(SeeThroughShadowSystems)));
+        #[cfg(debug_assertions)]
+        app.add_systems(Last, unlit_for_good_stays_unlit);
         // The authored materials' debug switches are read once, at the start, and the run's
         // reflections state is fixed with them (nvforever main.rs sets it before this; off
         // where nothing did, as in the viewer).
@@ -2782,10 +2882,136 @@ mod tests {
         }
     }
 
+    fn never_lit() -> NifMaterial {
+        let mut m = nif_material(StandardMaterial { unlit: true, ..default() });
+        mark_unlit_for_good(&mut m);
+        m
+    }
+
+    /// "Unlit for good": the shapes that take the shader without the lighting are those
+    /// marked as never lit, less the kinds with a shader part of their own.
+    #[test]
+    fn only_a_shape_marked_as_never_lit_takes_the_unlit_shader() {
+        // Unlit alone is not enough: it may be a copy that is unlit for a while.
+        assert!(!unlit_shader_fits(&nif_material(StandardMaterial { unlit: true, ..default() }).extension));
+        assert!(!unlit_shader_fits(&NifSurface::default()));
+        let dust = never_lit().extension;
+        assert!(unlit_shader_fits(&dust));
+        assert_eq!(NifSurfaceKey::from(&dust).unlit, unlit_pipeline());
+        assert!(!NifSurfaceKey::from(&NifSurface::default()).unlit);
+        let fits = |change: fn(&mut NifSurface)| {
+            let mut s = dust.clone();
+            change(&mut s);
+            unlit_shader_fits(&s)
+        };
+        type Change = (&'static str, fn(&mut NifSurface));
+        // What dust, beams, muzzle flashes, overlays and particles carry.
+        let taken: [Change; 8] = [
+            ("a soft distance", |s| s.soft.x = 16.0),
+            ("a view-angle falloff", |s| s.falloff.y = 0.2),
+            ("first person", |s| s.first_person = true),
+            ("a decal", |s| s.decal = true),
+            ("hard edges", |s| s.hard_edges = true),
+            ("a cut", |s| s.alpha_cut = 0.5),
+            ("holes", |s| s.holes = Vec4::new(128.0, 4.0, 0.0, 0.0)),
+            ("added in linear light", |s| s.add_linear = true),
+        ];
+        for (what, change) in taken {
+            assert!(fits(change), "{what}");
+        }
+        let left: [Change; 12] = [
+            ("refraction", |s| s.refract = true),
+            ("the Pip-Boy screen", |s| s.pipboy_screen = true),
+            ("the arms' shade light", |s| s.shade_light = true),
+            ("skin", |s| s.skin = true),
+            ("a face", |s| s.facegen_offset = Some(Handle::default())),
+            ("an eye", |s| s.eye = true),
+            ("hair", |s| s.hair = true),
+            ("foliage", |s| s.foliage = true),
+            ("an outfit", |s| s.outfit_kind = 2.0),
+            ("the landscape", |s| s.terrain_repeat = 256.0),
+            ("the landscape's anti-tiling", |s| s.anti_tiling = true),
+            ("distant landscape", |s| s.lod_terrain = true),
+        ];
+        for (what, change) in left {
+            assert!(!fits(change), "{what}");
+        }
+    }
+
+    /// The def goes to the fragment of the main pass, once; the depth-only passes keep the
+    /// pipelines they share, and the def for lit glass has no place beside it.
+    #[test]
+    fn the_unlit_def_is_the_main_pass_fragments_alone() {
+        use bevy::render::render_resource::BlendState;
+        let lit = NifSurfaceKey::with_hdr(&NifSurface::default(), false);
+        let key = NifSurfaceKey { unlit: true, ..lit };
+        let given = |d: &RenderPipelineDescriptor, key: &NifSurfaceKey| {
+            let mut d = d.clone();
+            unlit_def(&mut d, key);
+            unlit_def(&mut d, key);
+            d
+        };
+        let main = main_pipeline(1, Some(BlendState::ALPHA_BLENDING));
+        let with = given(&main, &key);
+        assert_eq!(with.fragment.as_ref().unwrap().shader_defs, vec![ShaderDefVal::from(UNLIT_DEF)]);
+        assert!(with.vertex.shader_defs.is_empty(), "the fragment's def alone");
+        assert_eq!(given(&main, &lit), main, "a shape that can be lit");
+        let mut prepass = prepass_pipeline(1);
+        assert_eq!(given(&prepass, &key), prepass);
+        prepass.fragment = main.fragment.clone();
+        assert_eq!(given(&prepass, &key), prepass, "a prepass or a shadow pass");
+        assert!(lit_blend_display_applies(&main, MeshPipelineKey::BLEND_ALPHA, &lit, false));
+        assert!(!lit_blend_display_applies(&main, MeshPipelineKey::BLEND_ALPHA, &key, false));
+    }
+
+    /// The unlit colour stands twice in the shader: in the branch every shape's shader has,
+    /// and alone where the lit code is left out. Both are the same statements.
+    #[test]
+    fn the_shader_colours_an_unlit_shape_alike_with_and_without_the_lit_code() {
+        let wesl = include_str!("nif_material.wesl").replace("\r\n", "\n");
+        let after = |text: &str, open: &str| -> String { text.split_once(open).unwrap_or_else(|| panic!("nif_material.wesl lacks `{open}`")).1.to_string() };
+        let statements = |text: &str| -> Vec<String> {
+            let body = text.split("\n    }\n").next().unwrap();
+            body.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).map(String::from).collect()
+        };
+        let branch = after(&after(&wesl, "\n    @if(!PREPASS_PIPELINE && !NVF_UNLIT) if "), "\n    } else {\n");
+        let alone = after(&wesl, "\n    @if(!PREPASS_PIPELINE && NVF_UNLIT) {\n");
+        let (branch, alone) = (statements(&branch), statements(&alone));
+        assert!(branch.iter().any(|l| l.contains("unlit_e")), "{branch:?}");
+        assert_eq!(branch, alone);
+    }
+
+    /// A caller that marks a lit material is stopped in a debug build.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a lit material marked as never lit")]
+    fn a_lit_material_is_not_marked_as_never_lit() {
+        mark_unlit_for_good(&mut nif_material(StandardMaterial::default()));
+    }
+
+    /// So is a system that lights a marked one later.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "though it was marked as never lit")]
+    fn a_shape_marked_as_never_lit_is_not_lit_later() {
+        use bevy::ecs::{message::Messages, system::RunSystemOnce};
+        let mut world = World::new();
+        world.init_resource::<Messages<AssetEvent<NifMaterial>>>();
+        world.init_resource::<Assets<NifMaterial>>();
+        let dust = world.resource_mut::<Assets<NifMaterial>>().add(never_lit());
+        world.resource_mut::<Messages<AssetEvent<NifMaterial>>>().write(AssetEvent::Added { id: dust.id() });
+        world.run_system_once(unlit_for_good_stays_unlit).expect("the check runs");
+        if let Some(mut m) = world.resource_mut::<Assets<NifMaterial>>().get_mut(&dust) {
+            m.base.unlit = false;
+        }
+        world.resource_mut::<Messages<AssetEvent<NifMaterial>>>().write(AssetEvent::Modified { id: dust.id() });
+        let _ = world.run_system_once(unlit_for_good_stays_unlit);
+    }
+
     #[test]
     fn only_opaque_single_sampled_world_skin_takes_the_skin_split() {
         use bevy::render::render_resource::BlendState;
-        let skin = NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: false, refract: false, hard_edges: false, shade_light: false, facegen: true, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false };
+        let skin = NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: false, refract: false, hard_edges: false, shade_light: false, facegen: true, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false, unlit: false };
         let view = MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::NVF_SKIN_ALBEDO | MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE;
         let main = main_pipeline(1, None);
         assert!(skin_split_applies(true, &main, view, &skin, true), "a face in the world view");
@@ -3139,7 +3365,7 @@ mod tests {
         // Only the switches in `NifSurfaceKey` select the pipeline; the falloff and the
         // emissive rule are uniforms. A nonzero alpha cut selects the discard variant.
         let mut surface = NifSurface::default();
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: false, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: false, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false, unlit: false });
         assert_eq!(surface.alpha_cut, 0.0);
         assert_eq!(surface.emissive_rule, Vec4::ZERO);
         assert_eq!(NifSurfaceUniform::from(&surface).emissive_rule, Vec4::ZERO);
@@ -3152,19 +3378,19 @@ mod tests {
         assert_eq!(NifSurfaceKey { may_discard: false, ..cut_key }, NifSurfaceKey::from(&NifSurface::default()));
         surface.alpha_cut = 0.0;
         surface.decal = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false, unlit: false });
         surface.hard_edges = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: false, hard_edges: true, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: false, hard_edges: true, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false, unlit: false });
         surface.shade_light = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false, unlit: false });
         // The refraction strength is a uniform; whether the shape refracts is the pipeline's.
         surface.refraction = 0.1;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false, unlit: false });
         surface.refract = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: true, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: true, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false, unlit: false });
         // A FaceGen offset selects the tinting shader and also enables the skin key bit.
         surface.facegen_offset = Some(Handle::default());
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: true, hard_edges: true, shade_light: true, facegen: true, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { first_person_cloak: false, field_layer: false, decal: true, refract: true, hard_edges: true, shade_light: true, facegen: true, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, may_discard: false, unlit: false });
         assert!(NifSurfaceKey::from(&NifSurface { lod_terrain: true, ..default() }).lod_terrain);
         assert!(!NifSurfaceKey::from(&NifSurface::default()).lod_terrain);
         assert!(NifSurfaceKey::from(&NifSurface { skin: true, ..default() }).skin);

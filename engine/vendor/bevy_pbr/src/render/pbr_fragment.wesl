@@ -299,7 +299,10 @@ pbr_input.material.uv_transform = uv_transform;
     pbr_input.material.flags = flags;
     pbr_input.material.alpha_cutoff = alpha_cutoff;
 
+    // NVForever unlit for good: in the pipeline of a material that is never lit the block is
+    // not compiled in (nvf-assets nif_material.rs `UNLIT_DEF`).
     // NOTE: Unlit bit not set means == 0 is true, so the true case is if lit
+@if(!NVF_UNLIT)
     if ((flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u) {
 @if(BINDLESS) {
         pbr_input.material.ior = pbr_bindings::material_array[material_indices[slot].material].ior;

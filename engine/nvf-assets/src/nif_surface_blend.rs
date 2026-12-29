@@ -574,6 +574,8 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
             shadow_both_sides: false,
             may_discard: crate::nif_material::may_discard(s.alpha_cut, s.holes)
                 || crate::nif_material::first_person_depth_cut_eligible(s.first_person, s.depth_write, s.refract),
+            // An unlit shape is never blended into the landscape.
+            unlit: false,
         }, s.mesh_terrain_layout)
     }
 }
