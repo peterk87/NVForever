@@ -6268,6 +6268,8 @@ mod tests {
             let (any, here) = (ai.path_params(game, ACTOR), ai.path_params_here(game, ACTOR));
             assert_eq!((any.doors, &any.owned_doors[..]), (true, &[0x810, 0x811][..]));
             assert_eq!((here.doors, &here.owned_doors[..]), (false, &[0x811][..]));
+            let post = ai.post_params(game, ACTOR);
+            assert!(!post.doors && !post.fallback.as_deref().expect("combat fallback").doors);
             let fallback = here.fallback.as_deref().expect("a fallback");
             assert_eq!((fallback.doors, &fallback.owned_doors[..]), (false, &[0x811][..]));
             let as_any = |p: &PathParams| PathParams { doors: true, owned_doors: any.owned_doors.clone(), fallback: None, ..p.clone() };

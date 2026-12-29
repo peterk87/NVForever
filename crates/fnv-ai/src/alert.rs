@@ -1262,13 +1262,7 @@ impl Ai {
     /// [design, #3224]. Public so that the combat AI can ask for a post it can reach
     /// (a run from a grenade, docs/design/combat-ai.md §17.7).
     pub fn post_params(&self, game: &mut Game, actor: FormId) -> fnv_nav::PathParams {
-        // A fallback built for a particular body still considers load doors.
-        let params = if self.nav_bodies.contains_key(&actor) {
-            fnv_nav::PathParams { doors: false, ..self.path_params(game, actor) }
-        } else {
-            self.path_params_here(game, actor)
-        };
-        within(params, POST_SEARCH_LIMIT)
+        within(self.path_params_here(game, actor), POST_SEARCH_LIMIT)
     }
 
     /// Go to the combat AI's `post`, or stand there facing `target` (at `at`). Returns
