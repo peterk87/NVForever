@@ -250,6 +250,33 @@ only when no constraint joins them and their shapes are more than 1 unit apart i
 bind pose (an arm lies on the chest, not in it; neighbours that overlap by construction
 do not fight their joints). Explosions push ragdoll bodies like other loose bodies.
 
+**Contacts kept between steps** [design, 2026-12-26]. A pair of a ragdoll collider and
+anything else that has barely moved since its contacts were last worked out keeps those
+contacts for the step, as rapier lets every pair of other loose bodies (contact recycling,
+`vendor/rapier3d/README.nvforever.md`). Before, no such pair ever did: rapier works out a
+pair with a hook anew in every step, and every ragdoll collider has the contact filter
+above. So each limb of each moving corpse was tested against the terrain, the meshes and
+the corpses it lay on 60 times a second, also in the second or two it lies nearly still
+before it is held at rest.
+
+- What stays: the filter is asked for every pair in every step, and a pair it refuses
+  loses its contacts in that step (a reference set to pass through its corpse, a limb let
+  through furniture). A limb beyond a wall or a floor (below) is worked out in full in
+  every step, and so is every pair while the world holds a living actor's rig for a code
+  mod (its contacts are read as they are). A limb in free fall or thrown moves farther in
+  one step than a pair may be kept for, and is worked out as before.
+- What differs: a slow limb's contacts are worked out anew once any point of it has moved
+  3.5 units against the other shape outdoors (1.4 units indoors: the smaller of rapier's
+  0.05 m and the contact prediction distance) or the limb has turned 11.5°, not in every
+  step. In between, the contact points ride with the bodies and the solver corrects their
+  distances from the bodies' poses, as for a crate or a can lying on a mesh. Against the
+  terrain and other fixed things the way the limb may go in the coming step is counted
+  in, so it reaches nothing its last full test did not see. What reads a pair's contact
+  points between two full tests (the ragdoll probe's depths, `free_parted_limbs`) reads
+  them as old as that.
+- `NVF_PHYS_RAGDOLL_PAIR_REUSE=0` is the old way (`fnv_phys::ragdoll::reuses_pairs`;
+  tests `crates/fnv-phys/tests/filtered_pairs.rs`).
+
 **Corpse against corpse** (#910). Two *small* ragdolls of different actors pass
 through each other [design; hypothesis: whether the original lets corpses pass through
 each other is not known]. Small means the bind-pose shapes, actor scale included, fit

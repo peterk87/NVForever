@@ -1,4 +1,4 @@
-// Modified by NVForever: whether a pair had contacts when it was last looked at, and with which skins; see README.nvforever.md.
+// Modified by NVForever: whether a pair had contacts when it was last looked at, with which skins, and round which of its shapes it is measured; see README.nvforever.md.
 use super::CollisionEvent;
 use crate::alloc_prelude::*;
 use crate::dynamics::{RigidBodyHandle, RigidBodySet};
@@ -360,6 +360,14 @@ pub(crate) struct ContactRecycleState {
     pub rot2: crate::math::Rotation,
     /// Conservative bound on the distance of any point of either shape from its
     /// collider origin, used to convert a relative rotation into a point-drift bound.
+    ///
+    /// NVForever: a pair taken over though it has a pair filter
+    /// (`PhysicsHooks::recycles_filtered_pairs`) keeps the bound of its smaller shape alone
+    /// here. Not negative: the second collider's, and the drift is measured as for any pair,
+    /// the second collider's pose as the first sees it. Negative (`-0.0` too): the first
+    /// collider's, and the drift is the first collider's pose as the second sees it. Either
+    /// bounds how far a point on that one shape moved against the other shape, and every
+    /// contact point lies on both.
     pub max_extent: Real,
     /// The maximum relative-pose drift below which this pair can be recycled,
     /// precomputed at the last full update (it depends on whether the pair had

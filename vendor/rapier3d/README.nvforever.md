@@ -61,6 +61,36 @@ the coming step is counted too now (`may_meet`), so it is looked at before it ca
 moving bodies are left as published. `crates/fnv-phys/tests/keep_sides.rs`,
 `a_falling_card_meets_the_floor_before_it_is_through`.
 
+[design] A pair with a pair filter, which changes results for the hooks that ask for it and for
+no others (`src/pipeline/physics_hooks.rs`, `src/geometry/narrow_phase/pair_update.rs`,
+`src/geometry/contact_pair.rs`; `src/dynamics/integration_parameters.rs` in its notes only):
+
+- The published step takes over a pair's last contact result while the pair has barely moved,
+  but never for a pair with a hook, whose answer may change from step to step. fnv-phys's
+  ragdoll colliders all have the pair filter, so every limb of every moving corpse was tested
+  against the ground, the meshes and the corpses under it in every step. With
+  `PhysicsHooks::recycles_filtered_pairs` (new; `false` by default, which is the published
+  behaviour) the hooks let a pair with the pair filter alone be taken over. The filter is
+  still asked in every step. When it answers `None`, or with other solver flags than the
+  pair's manifolds were made with, the pair gets its full update in that step, as published.
+  A pair with a hook that rewrites the solver contacts is never taken over.
+- Such a pair is measured round the smaller of its two shapes. The published measure counts
+  a turn with the larger shape's size, so the least turn of a body lying on a terrain cell (its
+  size 100 m and more) counts as metres, and such a pair is taken over only while the body
+  does not turn at all. Every contact point lies on both shapes, so how far the points of the
+  smaller one moved against the other holds for all of them. Which shape that is, is kept in
+  the sign of `ContactRecycleState::max_extent`, so that the stored state is laid out as
+  published. Such a pair is taken over no farther than the prediction distance from where it
+  was last worked out, with contacts or without, and against a fixed collider the way it may
+  go in the coming step is counted as well (`may_meet`): it reaches nothing that the last full
+  update did not see. Pairs without hooks are measured as published.
+- A full update whose solver contacts a hook rewrote leaves no state to take over. The
+  published step kept one; had the hook then been taken off the collider, what the hook left
+  (no contact at all, say) would have been solved on in place of the pair's own contacts. A
+  fix: it shows only with hooks that let pairs be taken over.
+- `crates/fnv-phys/tests/filtered_pairs.rs` holds a ball over a wide ground both ways, changes
+  the filter's answer under a pair that is being taken over, and takes a rewriting hook off.
+
 [design] Contact skins, which changes results for colliders that have one
 (`src/geometry/narrow_phase/pair_update.rs`, `src/geometry/contact_pair.rs`,
 `src/geometry/collider.rs`, `src/pipeline/physics_pipeline/substep.rs`):

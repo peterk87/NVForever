@@ -19,7 +19,8 @@
 //!   with characters (they walk through corpses as they do through hit volumes); between
 //!   two bodies of one ragdoll only when they are not joined and do not touch in the bind
 //!   pose (so an arm rests on the chest instead of inside it, and overlapping neighbours
-//!   do not fight their joints).
+//!   do not fight their joints). A pair that has barely moved keeps the contacts it had
+//!   ([`reuses_pairs`]); the filter above is asked in every step all the same.
 //!
 //! - **Rest** [design]: a ragdoll that has come to rest is held with fixed bodies until a
 //!   hit or a blast ([`PhysWorld::set_ragdoll_at_rest`]). Before that the game settles it
@@ -274,12 +275,28 @@ fn steps_from_trunk(data: &Ragdoll) -> Vec<usize> {
     steps
 }
 
+/// Whether a ragdoll collider's pair that has barely moved keeps the contacts of the step
+/// that last worked them out, as rapier lets every pair without hooks
+/// (`IntegrationParameters::contact_recycling`; rapier's README.nvforever.md). Without it
+/// every limb of every moving corpse was tested against the ground, the meshes and the other
+/// corpses under it in every step, though most of a corpse's moving time it lies nearly
+/// still. `NVF_PHYS_RAGDOLL_PAIR_REUSE=0` is the old way.
+pub fn reuses_pairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PHYS_RAGDOLL_PAIR_REUSE").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Contact filtering for ragdoll colliders (see the module notes).
 pub(crate) struct RagdollHooks<'a> {
     pub ragdolls: &'a BTreeMap<u32, RagdollBodies>,
     pub of_body: &'a HashMap<RigidBodyHandle, (u32, u16)>,
     /// References that pass through one actor's ragdoll ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub passes: &'a HashMap<u32, u32>,
+    /// Whether a pair the filter lets through may keep its contacts while it has barely
+    /// moved ([`reuses_pairs`]). Not while the world holds a living actor's rig for a code
+    /// mod: its bodies' contacts are read as they are in every step
+    /// ([`PhysWorld::ragdoll_touches`]), and a living actor's are left as they were.
+    pub reuse: bool,
 }
 
 impl PhysicsHooks for RagdollHooks<'_> {
@@ -306,6 +323,14 @@ impl PhysicsHooks for RagdollHooks<'_> {
             (None, Some(b)) => self.meets(b, owner(c.collider1)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES),
             (None, None) => Some(SolverFlags::COMPUTE_RIGID_IMPULSES),
         }
+    }
+
+    /// The filter above reads the world as it is and nothing else, so a pair it lets
+    /// through may keep its contacts while it lies nearly still ([`reuses_pairs`]). It is
+    /// asked in every step all the same: a reference set to pass through the corpse, a limb
+    /// let through furniture or a gore piece's owner changes its answer at once.
+    fn recycles_filtered_pairs(&self) -> bool {
+        self.reuse
     }
 
     /// Asked only for a ragdoll with a limb beyond a wall or a floor: nothing fixed pushes
@@ -1394,7 +1419,8 @@ impl PhysWorld {
         if self.ragdolls.is_empty() && self.gore.is_empty() {
             self.w.step();
         } else {
-            let hooks = RagdollHooks { ragdolls: &self.ragdolls, of_body: &self.ragdoll_of, passes: &self.passes_ragdoll };
+            let reuse = reuses_pairs() && !self.ragdolls.values().any(|r| r.living);
+            let hooks = RagdollHooks { ragdolls: &self.ragdolls, of_body: &self.ragdoll_of, passes: &self.passes_ragdoll, reuse };
             self.w.step_with_events(&hooks, &());
         }
     }
