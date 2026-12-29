@@ -926,6 +926,19 @@ struct KeptSights {
     sights: HashMap<(u32, u32, bool), KeptSight>,
 }
 
+fn phase_budget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_DETECTION_PHASE_BUDGET").map_or(true, |v| v.trim() != "0"))
+}
+
+// Only the prefix is cast. Break ties by the original pair index so even
+// opposite rays sharing an answer have the same first asker as a stable sort.
+// The rest just copy their own old answer, independently of each other.
+fn order_casts<T, K: Ord>(cast: &mut [T], limit: usize, key: impl Fn(&T) -> K) {
+    let (chosen, _, _) = cast.select_nth_unstable_by_key(limit, &key);
+    chosen.sort_unstable_by_key(key);
+}
+
 /// A band change: detector and target (indices into the people), distance, the band
 /// before, the detection, and how the target was in sight.
 type BandChange = (usize, usize, f64, Option<Band>, fnv_game::detection::Detection, &'static str);
@@ -1296,8 +1309,6 @@ fn measure(
     // after a slow frame every pair would read as never measured and be out of sight.
     let fresh = now - kept_all.at <= INTERVAL * 1.5;
     let last_answers = kept_all.sights;
-    let empty = HashMap::new();
-    let kept_before = if fresh { &last_answers } else { &empty };
     let mut kept_now: HashMap<(u32, u32, bool), KeptSight> = HashMap::new();
     let check = sight_check();
     let world = world.as_deref();
@@ -1386,7 +1397,8 @@ fn measure(
                 let (d, t) = (&people[ordered[k].0], &people[ordered[k].1]);
                 let key = (d.id, t.id, camera);
                 let (chest, eyes) = (t.chest(), t.eyes);
-                match kept_before.get(&key).filter(|s| s.still(from, chest, eyes)) {
+                let previous = last_answers.get(&key);
+                match previous.filter(|_| fresh).filter(|s| s.still(from, chest, eyes)) {
                     Some(s) if !check => {
                         answers[k] = s.clear;
                         counts.kept += 1;
@@ -1396,7 +1408,7 @@ fn measure(
                         if let Some(s) = kept {
                             would.push((k, s.clear));
                         }
-                        cast.push((k, from, key, chest, eyes));
+                        cast.push((k, from, key, chest, eyes, previous));
                     }
                 }
             }
@@ -1406,10 +1418,17 @@ fn measure(
             let firsts = cast.iter().filter(|c| first[c.0]).count();
             if cast.len() > budget.max(firsts) {
                 counts.over_budget += 1;
-                let age = |key: &(u32, u32, bool)| last_answers.get(key).map_or(u32::MAX, |s| s.age);
-                cast.sort_by_cached_key(|&(k, _, key, ..)| (!first[k], std::cmp::Reverse(age(&key))));
-                for (k, _, key, ..) in cast.split_off(budget.max(firsts)) {
-                    match last_answers.get(&key) {
+                let limit = budget.max(firsts);
+                if phase_budget() {
+                    order_casts(&mut cast, limit, |&(k, _, _, _, _, old)| {
+                        (!first[k], std::cmp::Reverse(old.map_or(u32::MAX, |s| s.age)), k)
+                    });
+                } else {
+                    let age = |key: &(u32, u32, bool)| last_answers.get(key).map_or(u32::MAX, |s| s.age);
+                    cast.sort_by_cached_key(|&(k, _, key, ..)| (!first[k], std::cmp::Reverse(age(&key))));
+                }
+                for (k, _, key, _, _, old) in cast.drain(limit..) {
+                    match old {
                         Some(s) => {
                             answers[k] = s.clear;
                             kept_now.insert(key, KeptSight { cast: false, age: s.age.saturating_add(1), ..*s });
@@ -1423,8 +1442,8 @@ fn measure(
                 }
             }
             budget = budget.saturating_sub(cast.len());
-            let asks: Vec<_> = cast.iter().map(|&(_, from, _, chest, eyes)| (from, [chest, eyes])).collect();
-            for (&(k, from, key, chest, eyes), clear) in cast.iter().zip(sights(phys.as_deref_mut(), land, world, exterior, &asks, &mut counts)) {
+            let asks: Vec<_> = cast.iter().map(|&(_, from, _, chest, eyes, _)| (from, [chest, eyes])).collect();
+            for (&(k, from, key, chest, eyes, _), clear) in cast.iter().zip(sights(phys.as_deref_mut(), land, world, exterior, &asks, &mut counts)) {
                 answers[k] = clear;
                 kept_now.insert(key, KeptSight { from, chest, eyes, clear, cast: true, age: 0 });
             }
@@ -1899,7 +1918,18 @@ mod tests {
     use fnv_game::sight::HALF_FIELD_OF_VIEW;
 
     #[test]
+    fn the_budget_casts_the_same_prefix_even_with_ties_and_no_room() {
+        use std::cmp::Reverse;
+        let mut all: Vec<_> = (0u32..3072).map(|k| (!k.is_multiple_of(17), Reverse(if k.is_multiple_of(3) { u32::MAX } else { k % 5 }), k)).collect();
+        let mut expected = all.clone();
+        expected.sort_by_key(|&(later, age, _)| (later, age));
+        for limit in [0, 1, 128, 181, 512, 3071] {
+            order_casts(&mut all, limit, |&key| key);
+            assert_eq!(all[..limit], expected[..limit]);
+        }
+    }
 
+    #[test]
     fn shared_rows_keep_the_pair_order_space_rules_and_distant_player_sights() {
         bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let feet: Vec<_> = (0..132).map(|i| [(i * 10) as f32, 0.0, 0.0]).collect();
