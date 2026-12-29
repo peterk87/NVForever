@@ -164,6 +164,11 @@ after tonemapping (a developer aid since #5170, §3.23).
 
 #### 3.1.1 Ground-truth estimate (#2897 stage a)
 
+[design] The two-channel display estimate and denoise omit the Physical
+lighting branches. Both view strengths stay zero in that mode
+(`ssao.rs`, `physical_occlusion_vectors`). `NVF_AO_DISPLAY=0` restores
+the uniform tests, including the ones inside the horizon loop.
+
 An engineering choice for the enhanced look, like the rest of this page: the original draws
 no ambient occlusion, and this is never a parity item nor an explanation of a difference
 from the original's frames.

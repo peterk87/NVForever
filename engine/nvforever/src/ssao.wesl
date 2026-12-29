@@ -404,10 +404,10 @@ fn occlusion(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var sky_vis = 1.0;
     var contact = 1.0;
     // A first-person pixel never gets here: `depth_at` reads it as the sky.
-    if ao.up_view.w > 0.001 {
+    @if(!NVF_AO_DISPLAY) if ao.up_view.w > 0.001 {
         sky_vis = macro_sky_visibility(half, c, centre, n, dist);
     }
-    if ao.sun_view.w > 0.001 {
+    @if(!NVF_AO_DISPLAY) if ao.sun_view.w > 0.001 {
         contact = sun_contact_shadow(half, centre, n, dist);
     }
     let sky_safe = select(1.0, clamp(sky_vis, 0.0, 1.0), sky_vis >= 0.0);
@@ -585,7 +585,7 @@ fn gtao_visibility_and_bent(half: vec2<i32>, c: vec2<f32>, p: vec3<f32>, n: vec3
 // where the others decay at THIN_DECAY, the same `sample.y` scaled, so the samples that may
 // not decay `h` still do not [design: #4287's values, tuned by eye on #3828's branch].
 fn thin_horizon(h: f32, sample: vec2<f32>, lowest: f32) -> f32 {
-    if ao.up_view.w > 0.001 || ao.sun_view.w > 0.001 {
+    @if(!NVF_AO_DISPLAY) if ao.up_view.w > 0.001 || ao.sun_view.w > 0.001 {
         return select(mix(h, max(sample.x, lowest), sample.y * (0.45 / THIN_DECAY)), mix(h, sample.x, 0.36), sample.x > h);
     }
     return select(mix(h, max(sample.x, lowest), sample.y), sample.x, sample.x > h);
@@ -629,7 +629,7 @@ fn horizon_sample(q: vec2<f32>, p: vec3<f32>, v: vec3<f32>, bias: f32, lowest: f
     if qd <= 0.0 {
         return vec2(lowest, 0.0);
     }
-    let physical = ao.up_view.w > 0.001 || ao.sun_view.w > 0.001;
+    @if(!NVF_AO_DISPLAY) let physical = ao.up_view.w > 0.001 || ao.sun_view.w > 0.001;
     // Under Physical lighting (#4287) the farther of the sample and two diagonal neighbours
     // two texels away, so a twig or blade a texel or two wide does not stand for a wall;
     // neighbours outside the drawn viewport are skipped, as in `normal_at`. From the depth
@@ -639,7 +639,7 @@ fn horizon_sample(q: vec2<f32>, p: vec3<f32>, v: vec3<f32>, bias: f32, lowest: f
     // dropped every surface covering at most half a block (`second_smallest`) [engineering
     // choice, #5170].
     var eff_d = qd;
-    if physical {
+    @if(!NVF_AO_DISPLAY) if physical {
         var d_p = 0.0;
         var d_n = 0.0;
         if mip == 1 {
@@ -667,7 +667,7 @@ fn horizon_sample(q: vec2<f32>, p: vec3<f32>, v: vec3<f32>, bias: f32, lowest: f
     // Under Physical lighting (#4287) a sample far in front of `p` for its sideways offset (a
     // slab of leaves in mid-air) counts less, as the falloff does [design: #4287's values].
     var slab = 1.0;
-    if physical {
+    @if(!NVF_AO_DISPLAY) if physical {
         let fwd = max(dot(raw_delta, v), 0.0);
         let lat = sqrt(max(raw_dd - fwd * fwd, 0.0));
         slab = 1.0 - smoothstep(lat * 0.9 + 6.0, lat * 1.8 + 22.0, fwd);
@@ -972,7 +972,7 @@ fn denoise(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let open = openness_at(px, d);
     // Never NaN nor outside 0..1 (comparisons with NaN are false).
     let safe = select(1.0, clamp(open, 0.0, 1.0), open >= 0.0);
-    if ao.up_view.w > 0.001 || ao.sun_view.w > 0.001 {
+    @if(!NVF_AO_DISPLAY) if ao.up_view.w > 0.001 || ao.sun_view.w > 0.001 {
         let phys = denoise_physical_channels(px, d, safe);
         return vec4(phys.x, min(dist, SKY), phys.y, phys.z);
     }

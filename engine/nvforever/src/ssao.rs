@@ -1285,6 +1285,14 @@ fn depth_pass_pipeline(base: &RenderPipelineDescriptor, layout: &BindGroupLayout
     let mut d = base.clone();
     d.layout = vec![layout.clone()];
     if let Some(f) = d.fragment.as_mut() {
+        // Only the two-channel estimate and denoise. physical_occlusion_vectors
+        // supplies zero strengths throughout a display-lighting run.
+        static DISPLAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if format == OCCLUSION_FORMAT && !nvf_assets::authored::physical_pbr()
+            && *DISPLAY.get_or_init(|| !std::env::var("NVF_AO_DISPLAY").is_ok_and(|v| v.trim() == "0"))
+        {
+            f.shader_defs.push("NVF_AO_DISPLAY".into());
+        }
         f.targets = vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })];
         if multi {
             f.shader_defs.push("MULTISAMPLED".into());
@@ -2259,6 +2267,10 @@ mod tests {
                 if !multisampled {
                     continue;
                 }
+                rest
+            } else if let Some(rest) = line.strip_prefix("    @if(!NVF_AO_DISPLAY) ") {
+                // This standalone check keeps the full shader. The composition
+                // tests also check the display-only path through Bevy.
                 rest
             } else if let Some(rest) = line.strip_prefix("@if(!MULTISAMPLED) ") {
                 if multisampled {
