@@ -128,6 +128,11 @@ impl<'a> Game<'a> {
     /// `dps` the caller rates its weapon at (#5542: the engine used raw health before).
     pub fn combat_strength(&mut self, actor: FormId, dps: f64) -> crate::combat_group::Strength {
         let (health, _) = self.health_now_and_full(actor);
+        self.combat_strength_at(actor, health, dps)
+    }
+
+    /// [`Game::combat_strength`] for a caller that has asked for its `health` already.
+    pub fn combat_strength_at(&mut self, actor: FormId, health: f64, dps: f64) -> crate::combat_group::Strength {
         crate::combat_group::Strength { health: effective_health(health, self.armour_rating(actor)), dps }
     }
 
