@@ -105,16 +105,33 @@ impl Egm {
     /// coefficients count as 0. Vertices beyond the EGM's are left alone.
     pub fn apply(&self, positions: &mut [[f32; 3]], sym: &[f64], asym: &[f64]) {
         let n = positions.len().min(self.vertices);
-        for (m, (scale, deltas)) in self.modes.iter().enumerate() {
-            let c = if m < self.symmetric { sym.get(m) } else { asym.get(m - self.symmetric) };
-            let w = c.copied().unwrap_or(0.0) as f32 * scale;
-            if w == 0.0 {
-                continue;
+        let out = positions[..n].as_flattened_mut();
+        let weighted: Vec<(f32, &[i16])> = self
+            .modes
+            .iter()
+            .enumerate()
+            .map(|(m, (scale, deltas))| {
+                let c = if m < self.symmetric { sym.get(m) } else { asym.get(m - self.symmetric) };
+                (c.copied().unwrap_or(0.0) as f32 * scale, deltas.as_flattened())
+            })
+            .filter(|(w, _)| *w != 0.0)
+            .collect();
+        // Four modes in one pass, each value's sum in the modes' order: a head has eighty
+        // modes, and a pass per mode reads and writes every position for each.
+        let (groups, rest) = weighted.as_chunks::<4>();
+        for &[(w0, d0), (w1, d1), (w2, d2), (w3, d3)] in groups {
+            for ((((p, a), b), c), d) in out.iter_mut().zip(d0).zip(d1).zip(d2).zip(d3) {
+                let mut sum = *p;
+                sum += w0 * f32::from(*a);
+                sum += w1 * f32::from(*b);
+                sum += w2 * f32::from(*c);
+                sum += w3 * f32::from(*d);
+                *p = sum;
             }
-            for (p, d) in positions[..n].iter_mut().zip(deltas) {
-                for k in 0..3 {
-                    p[k] += w * f32::from(d[k]);
-                }
+        }
+        for (w, deltas) in rest {
+            for (p, d) in out.iter_mut().zip(*deltas) {
+                *p += w * f32::from(*d);
             }
         }
     }
@@ -407,6 +424,32 @@ mod tests {
         late[49] = 7.0;
         assert_eq!(e.offset(&late, &[]), vec![[1.0, 0.0, 0.0]]);
         assert_eq!(e.offset(&[], &[1.0, 1.0]), vec![[2.0, 10.0, 6.0]]);
+    }
+
+    /// Modes taken four at a time give each position the very sum they give one by one:
+    /// nine that weigh something and one of weight 0 among them, symmetric and asymmetric.
+    #[test]
+    fn egm_modes_in_groups_give_the_sums_of_one_by_one() {
+        let vertices = 23;
+        let modes: Vec<(f32, Vec<[i16; 3]>)> = (0..10i32)
+            .map(|m| (0.013 * (m + 1) as f32, (0..vertices).map(|i| [0, 1, 2].map(|k| ((i * 977 + m * 3571 + k * 211) % 4001 - 2000) as i16)).collect()))
+            .collect();
+        let e = Egm { vertices: vertices as usize, symmetric: 6, asymmetric: 4, basis_version: 0, modes };
+        let (sym, asym) = ([0.7, -1.3, 0.0, 2.1, 0.33, -0.9], [1.7, -0.2, 0.11, 0.6]);
+        let start: Vec<[f32; 3]> = (0..vertices + 2).map(|i| [i as f32 * 0.37, -(i as f32), 100.0 / (i + 1) as f32]).collect();
+        let mut one_by_one = start.clone();
+        for ((scale, deltas), c) in e.modes.iter().zip(sym.iter().chain(&asym)) {
+            let w = *c as f32 * scale;
+            for (p, d) in one_by_one.iter_mut().zip(deltas) {
+                for k in 0..3 {
+                    p[k] += w * f32::from(d[k]);
+                }
+            }
+        }
+        let mut p = start.clone();
+        e.apply(&mut p, &sym, &asym);
+        assert_eq!(p, one_by_one);
+        assert_eq!(p[vertices as usize..], start[vertices as usize..], "vertices past the file's stay where they are");
     }
 
     #[test]
