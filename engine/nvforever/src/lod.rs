@@ -362,6 +362,35 @@ struct BlockEntities {
     drawn: bool,
 }
 
+/// The entity all distant land drawn hangs under (terrain chunks, object blocks, tree
+/// billboards), and the world root it stands under, so that the land is hidden and shown as
+/// one ([`LodState::hide`]). None while nothing was drawn since the land was last removed.
+#[derive(Default)]
+pub(crate) struct LandHolder(Option<(Entity, Entity)>);
+
+impl LandHolder {
+    /// The holder, under `root`: made the first time, and moved there when the exterior has
+    /// come to stand under the other root since (seamless doors keep two, world.rs).
+    pub(crate) fn under(&mut self, commands: &mut Commands, root: Entity) -> Entity {
+        let Some((land, parent)) = self.0 else {
+            let land = commands.spawn((Name::new("Distant land"), Transform::IDENTITY, Visibility::Inherited, ChildOf(root))).id();
+            self.0 = Some((land, root));
+            return land;
+        };
+        if parent != root {
+            commands.entity(land).insert(ChildOf(root));
+            self.0 = Some((land, root));
+        }
+        land
+    }
+
+    fn set_visible(&self, commands: &mut Commands, visible: bool) {
+        if let Some((land, _)) = self.0 {
+            commands.entity(land).insert(if visible { Visibility::Inherited } else { Visibility::Hidden });
+        }
+    }
+}
+
 fn despawn_all(commands: &mut Commands, entities: impl IntoIterator<Item = Entity>) {
     for e in entities {
         commands.entity(e).despawn();
@@ -401,6 +430,8 @@ pub struct LodState {
     pub gen: Option<GenState>,
     /// Distant tree billboards (treelod.rs).
     pub trees: crate::treelod::DistantTrees,
+    /// What everything above hangs under.
+    pub(crate) land: LandHolder,
     /// Game terrain chunks drawn (and per level, finest first), generated terrain
     /// chunks and object blocks drawn.
     pub chunks: usize,
@@ -695,6 +726,7 @@ impl LodState {
             put_off_runs: HashMap::new(),
             gen,
             trees: Default::default(),
+            land: LandHolder::default(),
             chunks: 0,
             levels: [0; 4],
             generated: 0,
@@ -732,16 +764,47 @@ impl LodState {
             despawn_all(commands, b.entities.into_iter().chain(b.pieces.into_iter().map(|(_, e)| e)));
         }
         self.trees.clear(commands);
+        if let Some((land, _)) = self.land.0.take() {
+            commands.entity(land).despawn();
+        }
         self.chunks = 0;
         self.levels = [0; 4];
         self.generated = 0;
         self.blocks = 0;
     }
 
+    /// Indoors through a seamless door (#5771): distant LOD is off, but what is drawn is kept,
+    /// hidden, for the way back out. Removing it here and building it again there both cost
+    /// the frames right after a door, which has no loading screen to cover them. Any other
+    /// way to another place, and the distant land switched off, remove it
+    /// ([`LodState::set_enabled`]); so does memory running short ([`remove_hidden`]).
+    pub fn hide(&mut self, commands: &mut Commands) {
+        self.enabled = false;
+        self.land.set_visible(commands, false);
+    }
+
+    /// Outdoors again through a seamless door: distant LOD is on and what [`LodState::hide`]
+    /// kept is drawn again. The next update moves it under the root the exterior stands under
+    /// now, chooses the chunks, blocks and tree cells again from the camera's new spot and
+    /// builds only what differs. The choice is made from the exact spot but otherwise kept
+    /// within a cell, and another door of the building can lead out elsewhere in the same one.
+    pub fn show(&mut self, commands: &mut Commands) {
+        self.enabled = true;
+        self.centre = None;
+        self.trees.choose_again();
+        self.land.set_visible(commands, true);
+    }
+
+    /// Whether distant land is kept hidden ([`LodState::hide`]).
+    pub fn hidden(&self) -> bool {
+        !self.enabled && self.land.0.is_some()
+    }
+
     /// Terrain chunks drawn per level, for the overlay and logs.
     pub fn describe(&self) -> String {
         let l = self.levels;
-        format!("LOD chunks {} (levels 4/8/16/32: {}/{}/{}/{}) generated {} (baking {}) blocks {} trees {}", self.chunks, l[0], l[1], l[2], l[3], self.generated, self.gen_pending(), self.blocks, self.trees.count)
+        let hidden = if self.hidden() { ", hidden indoors" } else { "" };
+        format!("LOD chunks {} (levels 4/8/16/32: {}/{}/{}/{}) generated {} (baking {}) blocks {} trees {}{hidden}", self.chunks, l[0], l[1], l[2], l[3], self.generated, self.gen_pending(), self.blocks, self.trees.count)
     }
 
     fn terrain_path(&self, (l, x, y): Chunk) -> String {
@@ -751,6 +814,17 @@ impl LodState {
     fn block_path(&self, x: i32, y: i32) -> String {
         block_path(&self.world_name, x, y)
     }
+}
+
+/// Remove the distant land kept hidden indoors ([`LodState::hide`]), if there is any: memory
+/// is short (memory_budget.rs). It is built again outdoors, as after a loading screen.
+pub(crate) fn remove_hidden(world: &mut World) {
+    if !world.get_resource::<LodState>().is_some_and(LodState::hidden) {
+        return;
+    }
+    world.resource_scope(|world, mut lod: Mut<LodState>| lod.set_enabled(&mut world.commands(), false));
+    world.flush();
+    info!("distant LOD: the land kept hidden indoors is removed to free memory");
 }
 
 /// Strictly inside the cells of `full` (game x/y): every cell whose closed square holds
@@ -1040,6 +1114,7 @@ pub fn update_lod(
     }
     contents.follow(&lod.world_name, lod.block_origin);
     let (Ok(root), Ok(cam)) = (root.single(), camera.single()) else { return };
+    let root = lod.land.under(&mut commands, root);
     let update_started = std::time::Instant::now();
     let g = bevy_to_game(cam.translation());
     let c = cell_of(g.x, g.y);
@@ -2340,5 +2415,104 @@ mod tests {
         assert_eq!(block.base.perceptual_roughness, LOD_TERRAIN_ROUGHNESS);
         assert_eq!(block.base.reflectance, LOD_TERRAIN_REFLECTANCE);
         assert!(!lod_surface_needs_matte(&block, true));
+    }
+
+    /// The distant land hangs under one entity, made once and moved to the root the exterior
+    /// stands under now: a place staged anew can come to stand under the other one.
+    #[test]
+    fn the_land_moves_with_the_exterior_to_the_other_root() {
+        let mut world = World::new();
+        let (first, second) = (world.spawn_empty().id(), world.spawn_empty().id());
+        let mut holder = LandHolder::default();
+        let land = holder.under(&mut world.commands(), first);
+        world.flush();
+        let chunk = world.spawn(ChildOf(land)).id();
+        for root in [first, second, second, first] {
+            assert_eq!(holder.under(&mut world.commands(), root), land);
+            world.flush();
+            assert_eq!(world.get::<ChildOf>(land).map(ChildOf::parent), Some(root));
+            assert!(world.get_entity(chunk).is_ok());
+        }
+    }
+
+    /// In through one door and out through another in the same cell: what is drawn follows the
+    /// spot the player comes out at, as when the land is built anew, and the chunks drawn from
+    /// both spots keep their entities.
+    #[test]
+    fn coming_out_elsewhere_in_the_same_cell_chooses_the_land_again() {
+        use bevy::ecs::system::RunSystemOnce;
+        const WORLD: u32 = 0x100;
+        let settings = LodSettings { far: 47_000.0, terrain_far: 100_000.0, near: 63_000.0, split: 0.5, trees: 30_000.0 };
+        let (one, other) = (Vec2::new(100.0, 100.0), Vec2::new(4000.0, 100.0));
+        assert_eq!(cell_of(one.x, one.y), cell_of(other.x, other.y));
+        let chunks = |p: Vec2| select_chunks(p, &settings, (0, 0));
+        let squares = |p: Vec2| block_squares(p, &settings, (0, 0));
+        let trees = |p: Vec2| crate::treelod::cells_within(p, settings.trees);
+        fn set<T: Eq + std::hash::Hash>(items: impl IntoIterator<Item = T>) -> HashSet<T> {
+            items.into_iter().collect()
+        }
+        assert_ne!(set(chunks(one)), set(chunks(other)), "a chunk's split distance lies between");
+        assert_ne!(set(squares(one)), set(squares(other)), "the blocks' reach lies between");
+        assert_ne!(set(trees(one)), set(trees(other)), "the trees' reach lies between");
+
+        let mut index = fnv_world::WorldIndex::default();
+        index.worldspaces.insert(WORLD, Default::default());
+        let world = WorldData { world: WORLD, index: Box::leak(Box::new(index)), ..crate::outfits::tests::empty_world_data() };
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.insert_resource(LodState::new(&world, settings, true, None))
+            .insert_resource(world)
+            .insert_resource(crate::sky::cartographer_live_tests::test_streamer(None))
+            .init_resource::<crate::stream_pace::StreamPace>()
+            .init_resource::<BlockContents>()
+            .init_resource::<Assets<crate::tree::BillboardMaterial>>();
+        let w = app.world_mut();
+        w.spawn(WorldRoot);
+        let camera = w.spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 })).id();
+        // The updates of the frames until all of the land is drawn from `p`, and what it is.
+        let draw = |w: &mut World, p: Vec2| {
+            w.entity_mut(camera).insert(GlobalTransform::from_xyz(p.x, 0.0, -p.y));
+            for _ in 0..1000 {
+                w.run_system_once(update_lod).unwrap();
+                w.run_system_once(crate::treelod::update_distant_trees).unwrap();
+                let lod = w.resource::<LodState>();
+                if lod.terrain.len() == lod.chosen.len() && lod.block_entities.len() == lod.squares.len() && lod.outgoing.is_empty() {
+                    break;
+                }
+            }
+            let lod = w.resource::<LodState>();
+            assert_eq!(lod.chosen, chunks(p));
+            assert_eq!(lod.squares, squares(p));
+            assert_eq!(lod.trees.wanted_for_test(), trees(p));
+            assert_eq!(set(lod.terrain.keys().copied()), set(chunks(p)));
+            assert_eq!(set(lod.block_entities.keys().copied()), set(squares(p)));
+        };
+        let through_the_building = |w: &mut World| {
+            w.resource_scope(|w, mut lod: Mut<LodState>| lod.hide(&mut w.commands()));
+            w.flush();
+            w.resource_scope(|w, mut lod: Mut<LodState>| lod.show(&mut w.commands()));
+            w.flush();
+        };
+        draw(w, one);
+        // There are no LOD files here: an entity of each chunk stands for its meshes.
+        let meshes: HashMap<Chunk, Entity> = w.resource_scope(|w, mut lod: Mut<LodState>| {
+            let (land, _) = lod.land.0.expect("drawn land has a holder");
+            lod.terrain
+                .iter_mut()
+                .map(|(&chunk, t)| {
+                    let e = w.spawn(ChildOf(land)).id();
+                    t.entities.push(e);
+                    (chunk, e)
+                })
+                .collect()
+        });
+        through_the_building(w);
+        draw(w, other);
+        let kept = chunks(other);
+        for (chunk, &e) in &meshes {
+            assert_eq!(w.get_entity(e).is_ok(), kept.contains(chunk), "chunk {chunk:?}");
+        }
+        assert!(meshes.keys().any(|chunk| kept.contains(chunk)));
+        through_the_building(w);
+        draw(w, one);
     }
 }

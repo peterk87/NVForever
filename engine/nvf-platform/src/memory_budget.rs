@@ -39,9 +39,10 @@
 //! programs' use counts): when the process uses over 85 % of the GPU budget, or the machine
 //! has under 10 % of its RAM free, the sweep keeps [`PRESSED`] (unused entries go after
 //! 30 s, at most 128 per cache, the longest unused first) until the GPU use is under 75 % and
-//! over 20 % of the RAM is free. Each change is logged. Each check's figures stay on
-//! [`MemoryBudget`] (`vram_use_mb`, `ram_share`) for the performance overlay's VRAM and
-//! RAM rows (`perf_overlay`, issue #1868), which do not read them again.
+//! over 20 % of the RAM is free. Pressing the caches also removes the distant land kept
+//! hidden indoors behind a seamless door (nvforever `lod::remove_hidden`). Each change is logged. Each
+//! check's figures stay on [`MemoryBudget`] (`vram_use_mb`, `ram_share`) for the performance
+//! overlay's VRAM and RAM rows (`perf_overlay`, issue #1868), which do not read them again.
 //!
 //! **The GPU allocator's blocks** (#2754: a 2 GB GeForce GT 1030 ran out of GPU memory at
 //! the default settings). wgpu takes GPU memory from the driver in blocks and hands parts
@@ -1065,7 +1066,10 @@ fn watch_use(
         limits.max
     );
     if now_pressed {
-        commands.queue(|world: &mut World| say_held(world, "caches pressed"));
+        commands.queue(|world: &mut World| {
+            say_held(world, "caches pressed");
+            (crate::seams::host().caches_pressed)(world);
+        });
     }
 }
 

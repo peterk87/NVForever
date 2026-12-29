@@ -45,6 +45,8 @@ pub struct Host {
     pub finish_for_handoff: fn(&mut World),
     pub shed_one: fn(&mut World) -> Option<crate::memory_budget::Shed>,
     pub held: fn(&World) -> (String, String),
+    /// The caches are pressed (`memory_budget`): what is kept only for later goes.
+    pub caches_pressed: fn(&mut World),
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();

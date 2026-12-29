@@ -57,6 +57,13 @@ NVForever's own design and is tagged `[design, #5771]`; counts from the masters'
 - The staged place lives in `nvf_play::seamless::Staged`, `nvf_play::phys::StagedPhys` (a
   second rapier world), `nvforever::world::StagedStreamer`, and its render entities under a
   second world root. [design, #5771]
+- The distant land (terrain chunks, object blocks, tree billboards) belongs to neither
+  place's cells. A crossing indoors hides it as one and the crossing back outdoors shows it
+  again (`LodState::hide`, `show`), whichever door that is and also after the exterior was
+  released and staged anew. The chunks, blocks and tree cells are then chosen again from the
+  new spot, and only what differs or what the loaded cells change is built.
+  It takes its GPU memory while indoors. So it is removed at the door, or later indoors, when
+  the caches are pressed (nvforever memory_budget.rs), and by any travel. [design]
 - After a crossing the place left becomes the staged place, ready: the arrival door's
   partner is the door just used, so E on the door arrived at cuts straight back. [design,
   #5771]
