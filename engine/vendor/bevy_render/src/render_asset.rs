@@ -13,7 +13,8 @@ use bevy_ecs::{
 use bevy_log::{debug, error};
 use bevy_platform::collections::{HashMap, HashSet};
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -402,6 +403,22 @@ impl<A: RenderAsset> Default for PrepareNextFrameAssets<A> {
     }
 }
 
+/// NVForever: the render thread's time a frame for the assets counted by their bytes, in
+/// microseconds, while the byte limit is on; 0: only the bytes count.
+static NVF_UPLOAD_US: AtomicU32 = AtomicU32::new(0);
+
+/// NVForever: set the render thread's time a frame for uploads ([`nvf_charge`]).
+pub fn nvf_set_upload_time(time: Duration) {
+    NVF_UPLOAD_US.store(time.as_micros().min(u32::MAX as u128) as u32, Ordering::Relaxed);
+}
+
+/// NVForever: what an upload of `bytes` that took `took` counts against a limit of `max`
+/// bytes a frame: its bytes, or its share of `time` if that is more.
+fn nvf_charge(bytes: usize, took: Duration, max: Option<usize>, time: Duration) -> usize {
+    let (Some(max), false) = (max, time.is_zero()) else { return bytes };
+    bytes.max((max as f64 * (took.as_secs_f64() / time.as_secs_f64())) as usize)
+}
+
 impl<A: RenderAsset> PrepareNextFrameAssets<A> {
     /// NVForever loading drain (#8433): number of extracted assets deferred to future render frames.
     pub fn len(&self) -> usize {
@@ -424,6 +441,11 @@ pub fn prepare_assets<A: RenderAsset>(
     bpf: Res<RenderAssetBytesPerFrameLimiter>,
 ) {
     let mut wrote_asset_count = 0;
+
+    let time = Duration::from_micros(NVF_UPLOAD_US.load(Ordering::Relaxed).into());
+    let timed = |bytes| {
+        (bytes > 0 && !time.is_zero() && bpf.max_bytes.is_some()).then(Instant::now)
+    };
 
     let mut param = param.into_inner();
     let queued_assets = core::mem::take(&mut prepare_next_frame.assets);
@@ -448,10 +470,13 @@ pub fn prepare_assets<A: RenderAsset>(
         };
 
         let previous_asset = render_assets.get(id);
+        let started = timed(write_bytes);
         match A::prepare_asset(extracted_asset, id, &mut param, previous_asset) {
             Ok(prepared_asset) => {
                 render_assets.insert(id, prepared_asset);
-                bpf.write_bytes(write_bytes);
+                bpf.write_bytes(started.map_or(write_bytes, |at| {
+                    nvf_charge(write_bytes, at.elapsed(), bpf.max_bytes, time)
+                }));
                 wrote_asset_count += 1;
             }
             Err(PrepareAssetError::RetryNextUpdate(extracted_asset)) => {
@@ -500,10 +525,13 @@ pub fn prepare_assets<A: RenderAsset>(
         } else {
             removed_previous.as_ref()
         };
+        let started = timed(write_bytes);
         match A::prepare_asset(extracted_asset, id, &mut param, previous_asset) {
             Ok(prepared_asset) => {
                 render_assets.insert(id, prepared_asset);
-                bpf.write_bytes(write_bytes);
+                bpf.write_bytes(started.map_or(write_bytes, |at| {
+                    nvf_charge(write_bytes, at.elapsed(), bpf.max_bytes, time)
+                }));
                 wrote_asset_count += 1;
             }
             Err(PrepareAssetError::RetryNextUpdate(extracted_asset)) => {
@@ -617,5 +645,25 @@ impl RenderAssetBytesPerFrameLimiter {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod nvf_upload_time_tests {
+    use super::nvf_charge;
+    use core::time::Duration;
+
+    #[test]
+    fn an_upload_counts_by_its_bytes_or_its_time_whichever_is_more() {
+        let ms = Duration::from_millis;
+        let (max, time) = (Some(4000), ms(2));
+        // Quick for its size: the bytes.
+        assert_eq!(nvf_charge(3000, ms(1), max, time), 3000);
+        // Slow for its size: a millisecond of two is half the frame's limit.
+        assert_eq!(nvf_charge(100, ms(1), max, time), 2000);
+        assert_eq!(nvf_charge(100, ms(5), max, time), 10_000);
+        // No limit of time, or none at all (behind a loading screen).
+        assert_eq!(nvf_charge(100, ms(5), max, Duration::ZERO), 100);
+        assert_eq!(nvf_charge(100, ms(5), None, time), 100);
     }
 }
