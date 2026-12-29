@@ -1222,6 +1222,9 @@ every mark's `x` and `visible` under `compass_window/*:k/*:m`.]
   verb on top of it, and a name that fits one line was wrapped in two. The stock templates
   have no texts inside a text, so nothing changes for them. [hypothesis] That the original
   writes these heights is read from the file, which could not place its texts otherwise.
+- [design] When CJK wrapping switches or a system font becomes available, measure
+  HUD texts, notices and Globals samples again even if their words are unchanged.
+  Script-owned dimensions of injected texts and samples stay with the script.
 - [design] `engine/nvf-play/src/tiles.rs` supplies the latest `HudView` shares and
   `CompassView` marks, current weapon/ammo, accumulated radiation actor value and
   existing activation prompt. Drawing systems are unchanged; snapshots gathered

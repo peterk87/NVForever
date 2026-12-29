@@ -472,7 +472,12 @@ pub(crate) fn menus_hidden(shown: fnv_game::ui_hud::Shown) -> fnv_game::ui_hud::
 }
 
 impl HudTiles<'_> {
-    fn shown(&self, game: &fnv_game::Game<'_>, files: &MenuFiles<'_, '_>) -> fnv_game::ui_hud::Shown {
+    /// The equipped weapon, read once for all a frame's writes.
+    fn weapon(&self) -> crate::combat::HudWeapon {
+        self.combat.as_ref().map(|c| c.hud_weapon(&self.sim)).unwrap_or_default()
+    }
+
+    fn shown(&self, game: &fnv_game::Game<'_>, files: &MenuFiles<'_, '_>, weapon: &crate::combat::HudWeapon) -> fnv_game::ui_hud::Shown {
         let playing = *self.state.get() == PlayState::Playing;
         let root = playing
             && !game.in_menu()
@@ -488,7 +493,6 @@ impl HudTiles<'_> {
         // hud::gather and hud::{draw,texts}: the opening's movement lock, portrait,
         // held camera and weapon wheel hide the corner HUD and its meters [design].
         let corners = playing && !locks.movement && !self.control.as_ref().is_some_and(|c| c.portrait.is_some()) && !driven && !wheel;
-        let weapon = self.combat.as_ref().map(|c| c.hud_weapon(&self.sim)).unwrap_or_default();
         // [design, #2659] Classic targets show even at full health, through playback.
         let classic = self.vats.as_ref().is_some_and(|v| v.style() == crate::vats_classic::VatsStyle::Classic && v.active());
         let enemy = self.enemy.as_ref().and_then(|e| e.0.as_ref()).filter(|e| classic || e.health < 1.0);
@@ -553,11 +557,10 @@ impl HudTiles<'_> {
     /// from its `MARGIN_X` in to the tile piece's place on the view's edge [observed: hud.md
     /// §14, `ActionPoints` at W - 386; design: `hud::label_places`], and how far the
     /// condition row moves for the ammo abbreviation (its width in font 7).
-    fn corner(&self, shown: fnv_game::ui_hud::Shown, fonts: &mut draw::FontKit) -> vanilla::Corner {
+    fn corner(shown: fnv_game::ui_hud::Shown, weapon: &crate::combat::HudWeapon, fonts: &mut draw::FontKit) -> vanilla::Corner {
         let (labels, line) = fonts.hud_labels();
         let shift = crate::hud::MARGIN_X;
         let top = |(x, base): (f32, f32), shift: f32| (f64::from(x - shift), f64::from(base - line));
-        let weapon = self.combat.as_ref().map(|c| c.hud_weapon(&self.sim)).unwrap_or_default();
         // The row's place follows the weapon even while the corners are hidden (a menu,
         // the console), as the pieces' places hold [design: hud.md §14.1].
         let abbrev = weapon.abbrev.clone().filter(|_| weapon.ammo.is_some()).unwrap_or_default();
@@ -609,15 +612,13 @@ impl HudTiles<'_> {
         notices::Notices { message, quest, subtitles }
     }
 
-    fn texts(&self, game: &mut fnv_game::Game<'_>, shown: fnv_game::ui_hud::Shown) -> fnv_game::ui_hud::Texts {
+    fn texts(&self, game: &mut fnv_game::Game<'_>, shown: fnv_game::ui_hud::Shown, weapon: &crate::combat::HudWeapon) -> fnv_game::ui_hud::Texts {
         // Read the drawing's current values before scripts, as for Shown [design:
         // ui-tile-tree.md §4.1]; the strings' file tiles [observed: hud.md §14.2].
         let prompt = {
             let _span = info_span!("tiles::write::prompt").entered();
             self.target.as_ref().and_then(|t| t.0.as_ref()).filter(|_| shown.info && !crate::quick_loot::holds_input()).map(|t| crate::reticle::Prompt::bound(t, &self.sim, self.bindings.as_deref()))
         };
-        // Reuse the latest drawing snapshot before scripts [design: ui-tile-tree.md §4.1].
-        let weapon = self.combat.as_ref().map(|c| c.hud_weapon(&self.sim)).unwrap_or_default();
         // Hostility as `hud_target::aim` worked it out this frame, so both HUDs agree.
         let enemy = self.enemy.as_ref().and_then(|e| e.0.as_ref()).map(|e| fnv_game::ui_hud::Enemy { name: e.name.clone(), health: f64::from(e.health), hostile: e.hostile });
         use fnv_game::aid::{DEHYDRATION, HUNGER, SLEEP_DEPRIVATION, RAD_LEVEL};
@@ -636,7 +637,12 @@ impl HudTiles<'_> {
             action_points: self.bars.as_ref().map_or(1.0, |v| f64::from(v.action_points)),
             condition: weapon.condition.map(f64::from),
             ammo: crate::hud::ammo_text(self.vats.as_ref().map_or(weapon.ammo, |v| v.displayed_ammo(weapon.ammo))),
-            radiation: fnv_game::functions::actor_value(game, fnv_sim::FormId::PLAYER_REF, fnv_game::aid::RAD_LEVEL).unwrap_or(0.0),
+            // Only the meter's pointer takes it, and only while the meter shows.
+            radiation: if shown.radiation || !fnv_game::ui_hud::keeps() {
+                fnv_game::functions::actor_value(game, fnv_sim::FormId::PLAYER_REF, fnv_game::aid::RAD_LEVEL).unwrap_or(0.0)
+            } else {
+                0.0
+            },
             prompt: prompt.as_ref().map(|p| fnv_game::ui_hud::Prompt {
                 name: p.name.clone(),
                 weight: p.figures.as_ref().map_or_else(|| "--".into(), |f| f[0].clone()),
@@ -713,8 +719,9 @@ pub(crate) fn settle_hud_for_test(world: &mut World, eager: bool) -> bool {
     let mut state = bevy::ecs::system::SystemState::<(HudTiles, MenuFiles, ResMut<ScriptState>)>::new(world);
     let (hud, files, mut script) = state.get_mut(world).unwrap();
     let game = &mut script.rt.as_mut().unwrap().game;
-    let shown = hud.shown(game, &files);
-    let texts = hud.texts(game, shown);
+    let weapon = hud.weapon();
+    let shown = hud.shown(game, &files, &weapon);
+    let texts = hud.texts(game, shown, &weapon);
     let writes_prompt = shown.info && texts.frame.prompt.is_some();
     if eager {
         fnv_game::ui_hud::write_game(game, shown, &texts);
@@ -994,13 +1001,15 @@ fn write(
     }
     menu_tiles.write(&mut rt.game, *menus, &mut fonts, hud.sim.world.calendar().ok());
     drop(menus_span);
+    // The latest drawing snapshot before scripts [design: ui-tile-tree.md §4.1].
+    let weapon = hud.weapon();
     let shown = {
         let _span = info_span!("tiles::write::shown").entered();
-        hud.shown(&rt.game, &files)
+        hud.shown(&rt.game, &files, &weapon)
     };
     let mut texts = {
         let _span = info_span!("tiles::write::texts").entered();
-        hud.texts(&mut rt.game, shown)
+        hud.texts(&mut rt.game, shown, &weapon)
     };
     // The prompt name's height as its tile wraps it, in place of the explicit lines'
     // rule (`HudTiles::texts`), so a long name's second line is not under what stands
@@ -1051,7 +1060,7 @@ fn write(
         if menus.hud {
             {
                 let _span = info_span!("tiles::write::corners").entered();
-                let corner = hud.corner(shown, &mut fonts);
+                let corner = HudTiles::corner(shown, &weapon, &mut fonts);
                 vanilla::write_corners(&mut rt.game.ui_tree, &corner);
             }
             let notices_span = info_span!("tiles::write::notices").entered();

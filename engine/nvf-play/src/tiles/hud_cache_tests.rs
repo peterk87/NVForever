@@ -24,6 +24,42 @@ fn layout_visible_prunes_hidden_subtrees_without_measuring_hidden_text() {
     assert_eq!(items.len(), 2, "Shown rect + Shown/T1 text");
 }
 
+/// The measure of a kept-back frame's text widths is given again without going through the
+/// text tiles while the tree stays the same; a value that changed has their fonts looked at.
+#[test]
+fn the_widths_measure_is_kept_while_the_tree_stays_the_same() {
+    use crate::interface::font_tex_tests::{synthetic_fnt, synthetic_tex, OwnedFontFiles};
+    use bevy::ecs::system::RunSystemOnce;
+
+    let files = OwnedFontFiles::new(&[
+        ("glow_monofonto_large.fnt", synthetic_fnt("Glow_Monofonto_Large")),
+        ("Glow_Monofonto_Large.Tex", synthetic_tex(4, 2, [255, 255, 255, 255])),
+    ]);
+    let src = MemSource::default().with(
+        "hud.xml",
+        r#"<menu name="HUDMainMenu"><rect name="SneakMeter"><text name="sneak_nif"><x>0</x><string>A</string><font>1</font></text></rect></menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "hud.xml").unwrap();
+    ui.update();
+    let mut world = World::new();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<TileFonts>();
+    world.insert_resource(files.data());
+    world
+        .run_system_once(move |mut kit: FontKit| {
+            assert!(kit.widths(&ui).is_some(), "the game's own font");
+            // Every face a stand-in now, which only a look at the tiles' fonts can tell.
+            for face in kit.fonts.faces.values_mut() {
+                face.image = None;
+            }
+            assert!(kit.widths(&ui).is_some(), "the same tree: not looked at");
+            assert!(ui.set_float("HUDMainMenu/SneakMeter/sneak_nif/x", 5.0));
+            assert!(kit.widths(&ui).is_none(), "a value changed: looked at again");
+        })
+        .unwrap();
+}
+
 #[test]
 fn runtime_images_revision_advances_on_set_touch_and_remove() {
     let mut images = crate::tiles::runtime_images::RuntimeImages::default();

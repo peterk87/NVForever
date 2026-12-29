@@ -2849,6 +2849,8 @@ pub struct Game<'a> {
     /// (`crate::ui_hud::flush`).
     pub ui_hud_pending: Option<Box<crate::ui_hud::Pending>>,
     pub(crate) ui_hud_item_preview: crate::ui_hud::ItemPreview,
+    /// Where the HUD's tiles were found last (`crate::ui_hud::write_game`).
+    pub(crate) ui_hud_paths: crate::ui_hud::Paths,
     /// A script called a UI function that reads or changes the tree: the engine writes
     /// the HUD every frame from then on.
     pub ui_used: bool,
@@ -5264,6 +5266,7 @@ impl<'a> Game<'a> {
             page_time: 0.0,
             ui_hud_pending: None,
             ui_hud_item_preview: Default::default(),
+            ui_hud_paths: Default::default(),
             ui_used: false,
             dialog_menu_queried: false,
             ui_taps: Vec::new(),

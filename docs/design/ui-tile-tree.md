@@ -161,6 +161,16 @@ or holds no `<menu>` is an error for that menu only.
    `ui_hud::Measure`): they are measured from the strings the write puts in the tree, so
    the flush makes the strings and then the widths, in a frame's order (#936). The
    corners are written only with the tile-drawn HUD, when nothing is kept back.
+
+   What a frame would only find again is kept from the frame before [design]: where the
+   HUD's tiles are (`ui_hud::Paths`, over a hundred paths a frame, looked for anew when a
+   tile of the HUD menu is made or unloaded), the widths' measure while no value and no tile
+   of the tree changed (`draw::FontKit::widths`), and the player's name, race and sex words,
+   compared before their texts are made. The writes themselves are not left out when nothing
+   changed: every one, the same value too, makes the trait the engine's again
+   (`Ui::trait_write_serial`) and has the trait's expression worked out anew, and scripts and
+   mods see both. `NVF_HUD_KEPT=0` finds everything anew in every frame, to time one build
+   both ways.
 2. **Scripts run**, and their Set/Mod/Inject calls land in the tree at once (the
    functions read what they set in the same frame).
 3. **`Ui::update()`** works out every trait whose sources changed, until nothing
