@@ -111,6 +111,18 @@ teleport leads to a third door: REPCONMainDoor 0x00087A6B and 0x000CAEB5. [obser
   from the eye to its centre (the door itself, actors and moving bodies left out).
   [design, #5771; observed 2026-12-06: the Goodsprings gas station's door, "This lock
   requires a key.", staged at a cost of 17 ms of the main thread]
+- A door the player only runs past is no candidate (`stage::heads_for`): the player must be
+  slower than `SLOW` over the ground (walking and sneaking are, running is not), or on a
+  course that comes within `HEAD_MISS` of the opening's nearest point, now or further on. Staging a
+  place and releasing it again both cost frames (its cells and its residents), spent for
+  nothing on a hatch beside the road. `HEAD_MISS` is a little over the reach of E, so a door
+  passed within reach counts. Another candidate can win in its stead, or none, and what is
+  staged already then stays. [design]
+- So running past a door no longer moves who is behind it. Staged, its residents would get
+  their arrival (below) and go on in the high process until the release, and those would be
+  left where they are at a staging within the next game hour (`RECENTLY_LOADED_HOURS`). Not
+  staged, they stay out of the high process and get the arrival when the door is staged after all.
+  The same residents can thus stand elsewhere when the player comes in. [design]
 - A door's opening (`fnv_world::doorway::door_frame`) comes from its DOOR record's bounds
   (OBND) and its placement: the thin horizontal axis is the normal, turned to face the
   door's arrival marker (the partner's XTEL); no opening when its up axis leans past
@@ -338,6 +350,7 @@ and showed a rock face]
 | `STAGE_NEAR` / `STAGE_FAR` / `RELEASE_AFTER` | 800 / 1200 / 3 s | seamless::stage |
 | `NEARER` / `DWELL` | 0.75 / 0.5 s | seamless::stage |
 | `RAY_SLACK` | 64 | seamless::stage |
+| `SLOW` / `HEAD_MISS` | 200 units/s / 160 | seamless::stage |
 | `FADE_OUT` / `FADE_IN` | 0.18 s / 0.25 s | seamless::fade |
 | `FADE_QUICK` | 0.10 s | seamless::fade |
 | `AJAR_SECS` | 0.45 s | seamless::fade |
@@ -398,6 +411,10 @@ All [design, #5771]; `AJAR_SECS`, `AJAR_FADE_FROM`, `AJAR_FADE_SECS` and `LEAF_A
   the black. [design, #5771]
 - One place is staged at a time: a second door into another place right after a crossing
   holds black while it stages [observed 2026-12-06: 226-444 ms]. [design, #5771]
+- A player who runs along a wall, turns to a door in it and presses E at once can be ahead
+  of the staging, which starts at the selection after the turn (`SELECT_PERIOD`) and takes
+  43-256 ms (below): the crossing is held black until the far side is in, never a loading
+  screen (§5). Running straight at a door it is staged from `STAGE_NEAR` on. [design]
 - Staging happens in play, so what a loading screen hides is spread over frames instead.
   Walking down Goodsprings' street with the row on costs the main thread about 0.7-1.1 ms
   a frame (one pair of runs: 0.4 ms less), Primm's about 0.2-0.7 ms, and each staging is
