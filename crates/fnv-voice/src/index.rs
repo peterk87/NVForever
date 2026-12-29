@@ -1,7 +1,7 @@
 //! What the records say about each dialogue line's sound: the names its path is built
 //! from (docs/spec-notes/voice.md §2) and who speaks with which voice type.
 
-use crate::path::{voice_path, voice_stem, SOUND_EXTENSIONS};
+use crate::path::{voice_path, voice_stem, SOUND_EXTENSIONS, VOICE_ROOT};
 use fnv_esm::raw::{group_type, record_flags, visit_records, Subrecord};
 use fnv_esm::LoadOrder;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -217,5 +217,29 @@ impl VoiceIndex {
             return Vec::new();
         };
         SOUND_EXTENSIONS.iter().map(|ext| voice_path(plugin, voice, quest, topic, info, r.number, ext)).collect()
+    }
+
+    /// Whether `found` holds for one of the [`paths`](Self::paths) a response has with any
+    /// voice type. There are some hundred voice types and two paths for each: the part all of
+    /// them share is made once, and each is written over the one before it.
+    pub fn any_path(&self, info: u32, response: usize, mut found: impl FnMut(&str) -> bool) -> bool {
+        let (Some(plugin), Some(stem)) = (self.plugin_of(info), self.stem(info, response)) else {
+            return false;
+        };
+        let mut path = format!("{VOICE_ROOT}\\{plugin}\\").to_ascii_lowercase();
+        let folder = path.len();
+        self.voice_types.values().any(|voice| {
+            path.truncate(folder);
+            path.extend(voice.chars().map(|c| c.to_ascii_lowercase()));
+            path.push('\\');
+            path.push_str(&stem);
+            path.push('.');
+            let name = path.len();
+            SOUND_EXTENSIONS.iter().any(|ext| {
+                path.truncate(name);
+                path.push_str(ext);
+                found(&path)
+            })
+        })
     }
 }

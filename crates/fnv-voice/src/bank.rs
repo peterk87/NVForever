@@ -64,7 +64,7 @@ impl VoiceBank {
     /// no file the engine failed to find; the original has none to play either
     /// [hypothesis: it shows the text without a sound].
     pub fn recorded(&self, info: u32, response: usize) -> bool {
-        self.index.voice_types.keys().any(|&vt| self.file_for_voice(info, response, vt).is_some())
+        self.index.any_path(info, response, |path| self.vfs.exists(path))
     }
 
     /// The file of a recording's response (a Voice note's, a holotape): as said by its
@@ -246,6 +246,13 @@ mod tests {
         assert_eq!(bank.file_for_voice(INFO, 0, B), None, "not in the other voice's folder");
         assert!(!bank.recorded(INFO, 1), "the second response has no file anywhere");
         assert!(!bank.recorded(0x0013_EC19, 0), "an unknown line");
+        // It asks for the paths `file_for_voice` tries, in every voice.
+        let mut asked = Vec::new();
+        assert!(!bank.index.any_path(INFO, 1, |p| {
+            asked.push(p.to_string());
+            false
+        }));
+        assert_eq!(asked, [A, B].iter().flat_map(|&v| bank.index.paths(INFO, 1, v)).collect::<Vec<_>>());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
