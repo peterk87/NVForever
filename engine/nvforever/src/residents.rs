@@ -90,6 +90,43 @@ mod walk_stall;
 /// Actors drawn for the first time per frame at most (drawing one loads its parts).
 const SPAWNS_PER_FRAME: usize = 3;
 
+/// Seconds a resident that walked out of the drawn cells stays undrawn if it steps back in
+/// ([`EdgeHold`]) [design: longer than a step to and fro takes; the cells' edge is
+/// more than a cell from the player, where a second's delay is not seen].
+const EDGE_HOLD: f32 = 1.0;
+/// A step longer than this in a frame is a script's move, not a walk, game units
+/// [design: many times a sprinting creature's].
+const EDGE_STEP: f32 = 256.0;
+
+/// Keeps one that walks along the edge of the drawn cells from being made and removed every
+/// frame [observed: a pack of night stalkers on patrol, 25 bodies made and thrown away in two
+/// seconds]: once it has walked out it is drawn again [`EDGE_HOLD`] seconds later at the
+/// earliest.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct EdgeHold {
+    /// When it last walked out (elapsed seconds).
+    out: Option<f32>,
+}
+
+impl EdgeHold {
+    /// Whether it is drawn at `now`: `inside`, its place is in the drawn cells; `walked`, it is
+    /// drawn and came to its place by a step from one still in them.
+    fn frame(&mut self, now: f32, inside: bool, walked: impl FnOnce() -> bool) -> bool {
+        if !inside {
+            if walked() {
+                self.out = Some(now);
+            }
+            return false;
+        }
+        if self.out.is_some_and(|t| now - t < EDGE_HOLD) {
+            return false;
+        }
+        self.out = None;
+        true
+    }
+}
+
+
 /// Under the start's loading screen the residents in view are drawn without
 /// [`SPAWNS_PER_FRAME`], for this long each frame (at least one a frame), since no frame
 /// is seen there ([`StartPlacing`]) [engineering choice: half of the 200 ms a frame cells
@@ -1409,6 +1446,7 @@ struct Resident {
     waiting: Option<(u32, f32)>,
     doors_opened: usize,
     last_feet: [f32; 3],
+    edge: EdgeHold,
     /// Where its body was drawn last frame (`npc_drawn_feet`).
     drawn_feet: [f32; 3],
     /// Frames in a row drawn standing while on its way (the walk summary).
@@ -3165,6 +3203,7 @@ impl Core {
             waiting: None,
             doors_opened: 0,
             last_feet: pos,
+            edge: EdgeHold::default(),
             drawn_feet: pos,
             standing_frames: StopRun::default(),
             seat: self.saved_seats.remove(&id.0).map_or(Seat::None, |f| Seat::Wanted(f, true)),
@@ -6034,7 +6073,13 @@ pub fn drive(
         let Some(agent) = core.ai.agents.get(&r.actor) else { continue };
         let w = &agent.walker;
         // Drawn in the current place, or in the staged one under its own root (#5771).
-        let drawn_at = if r.present { drawn_in(&world, &streamer, staged, w.space, w.feet) } else { None };
+        // One that has just walked out of them is not drawn again at once (`EdgeHold`).
+        let mut drawn_at = if r.present { drawn_in(&world, &streamer, staged, w.space, w.feet) } else { None };
+        let (was_drawn, from) = (r.spawned && r.present && r.last_space == Some(w.space), r.last_feet);
+        let walked = || was_drawn && (0..3).map(|i| (from[i] - w.feet[i]).powi(2)).sum::<f32>() < EDGE_STEP * EDGE_STEP && drawn_in(&world, &streamer, staged, w.space, from).is_some();
+        if !r.edge.frame(now, drawn_at.is_some(), walked) {
+            drawn_at = None;
+        }
         let visible = drawn_at.is_some();
         let place_root = match (drawn_at, staged_place) {
             (Some(Root::Staged), Some((e, _))) => e,
@@ -6510,6 +6555,31 @@ mod start_clock_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::{EdgeHold, EDGE_HOLD};
+    #[test]
+    fn a_walker_on_the_edge_of_the_drawn_cells_is_not_made_anew_every_frame() {
+        let mut e = EdgeHold::default();
+        assert!(e.frame(10.0, true, || true));
+        // To and fro over the edge, a frame each: drawn once a hold, not every other frame.
+        let (mut made, mut drawn) = (0, true);
+        for i in 1..=1000 {
+            let now = 10.0 + i as f32 * 0.01;
+            let was = drawn;
+            drawn = e.frame(now, i % 2 == 0, || was);
+            made += usize::from(drawn && !was);
+        }
+        assert!((8..=10).contains(&made), "made {made} times in 10 s");
+        // Out for longer than the hold: drawn at once when it is back.
+        assert!(!e.frame(30.0, false, || true));
+        assert!(!e.frame(30.0 + 0.5 * EDGE_HOLD, true, || false));
+        assert!(e.frame(30.0 + EDGE_HOLD, true, || false));
+        assert_eq!(e, EdgeHold::default());
+        // The cells went, or a script moved it: nothing is held back.
+        assert!(!e.frame(40.0, false, || false));
+        assert!(e.frame(40.01, true, || false));
+    }
+
+
     #[test]
     fn update3d_resident_rebuilds_once_with_its_equipped_weapon() {
         use super::{Clock, Residents};
