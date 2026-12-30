@@ -2688,7 +2688,7 @@ impl PhysState {
             objects
         };
         // A static made at run time never moves either, as a placed one (#8470).
-        let objects = match created_static_fixed(ctx.sim.forms.sig(original), &objects) {
+        let objects = match created_static_fixed(ctx.sim.forms.sig(ctx.sim.world.temporary_scene_base(s.base).map_or(s.base, |b| b.original)), &objects) {
             Some(fixed) => {
                 *self.stats.counts.entry("created_static_fixed").or_default() += 1;
                 Arc::new(fixed)

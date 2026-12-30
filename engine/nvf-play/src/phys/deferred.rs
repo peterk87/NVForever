@@ -442,7 +442,7 @@ impl DeferredWorld {
         let under_way = self.gate.pending.load(Ordering::Acquire);
         let kept = if under_way { self.hit_volumes.as_slice() } else { &[] };
         // SAFETY: as in `step_len`; the borrow of `self` keeps a new step off while it is read.
-        let world = (!under_way).then(|| unsafe { self.world.as_ref() });
+        let world = if under_way { None } else { Some(unsafe { self.world.as_ref() }) };
         kept.iter().copied().chain(world.into_iter().flat_map(|w| w.actor_volumes().filter_map(|id| w.actor_volume(id))))
     }
 
