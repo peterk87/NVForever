@@ -60,7 +60,9 @@
 //!   the design doc lists them). No model or landscape is prepared on the main thread for
 //!   the ring: a reference whose model (a destruction stage's too) is not prepared waits
 //!   for the worker threads. A door's travel (`Streamer::travels`), a change of worldspace
-//!   or going indoors drops the ring and its readings at once and never waits for it.
+//!   or going indoors drops the ring and its readings at once and never waits for it; but
+//!   behind a seamless door the ring waits hidden as it is and is shown again on the way out
+//!   ([`FullDetailRing::hide`], kept_exterior.rs).
 //! - **Shadows**: ring meshes cast no sun shadow while the sun's cascades end inside the
 //!   ring's inner edge ([`ring_casts_shadows`]: the default 8,000 units against the
 //!   8,192 a ring cell is at least from the camera); with longer reach they cast.
@@ -72,6 +74,7 @@
 use crate::emittance::EmittanceState;
 use crate::fade::{self, Fading};
 use crate::graphics::Graphics;
+use crate::kept_exterior::{self, Crossing};
 use crate::terrain::TerrainMaterials;
 use crate::world::{self, classify_ref, AheadArea, DrawnAs, ReadAhead, RefKind, SpawnMode, StreamStats, Streamer, WorldData, WorldRoot};
 use bevy::camera::visibility::VisibilityRange;
@@ -356,6 +359,17 @@ pub struct FullDetailRing {
     quiet: Option<QuietKey>,
     faded_quiet: Option<QuietKey>,
     last_casts: Option<bool>,
+    /// What its cells hang under, hidden as one indoors ([`FullDetailRing::hide`]), and
+    /// whether [`fade_ring`] stilled the idle rigs for that.
+    kept: kept_exterior::Kept,
+    stilled: bool,
+}
+
+/// Whether the ring is kept hidden indoors behind a seamless door. `NVF_KEEP_RING=0` drops
+/// it at the door and builds it again on the way out, as before, to compare.
+fn keep_ring() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_KEEP_RING").map_or(true, |v| v.trim() != "0"))
 }
 
 /// What the ring's work depends on while it rests: the loaded grid's centre, the ring's
@@ -402,6 +416,55 @@ fn grid_hash<'a>(cells: impl Iterator<Item = &'a Grid>) -> u64 {
 }
 
 impl FullDetailRing {
+    /// Indoors through a seamless door: the ring is hidden, not dropped, with what it is still
+    /// reading and spawning, and waits for the way back out ([`stream`] leaves it alone). A
+    /// travel, another worldspace, the row switched off and memory running short
+    /// ([`remove_hidden`]) still drop it.
+    pub(crate) fn hide(&mut self, commands: &mut Commands, crossing: Crossing) {
+        if !keep_ring() || !crossing.follows(self.world, self.travels) {
+            return;
+        }
+        self.kept.hide(commands);
+        if self.kept.hidden() {
+            self.travels = crossing.travels;
+            // No tree is waited for meanwhile (`TREE_WAIT_SECS` counts from the way out).
+            self.tree_waits.clear();
+        }
+    }
+
+    /// Outdoors again through a seamless door, under `root`, in cell `at`: what
+    /// [`FullDetailRing::hide`] hid is drawn again. Cells out of the ring's reach there, by
+    /// another door, go without the fade: they were never seen from here.
+    pub(crate) fn show(&mut self, commands: &mut Commands, root: Entity, crossing: Crossing, at: Grid) {
+        if !self.kept.hidden() || !crossing.follows(self.world, self.travels) {
+            return;
+        }
+        self.travels = crossing.travels;
+        self.kept.show(commands, root);
+        let far: Vec<Grid> = self.cells.keys().filter(|&&c| fades_out(steps(c, at), self.radius, false)).copied().collect();
+        for c in far {
+            if let Some(s) = self.cells.remove(&c) {
+                self.retire(commands, s.entity);
+            }
+        }
+    }
+
+    fn holds_cells_or_reads(&self) -> bool {
+        !self.cells.is_empty() || !self.spawning.is_empty() || self.ahead.has_cell_reads()
+    }
+
+    /// Drop the hidden ring over the next frames ([`Self::retire`]) and what it was reading.
+    fn let_go(&mut self, commands: &mut Commands) {
+        let cells: Vec<Entity> = self.cells.drain().map(|(_, s)| s.entity).chain(self.spawning.drain().map(|(_, s)| s.entity)).collect();
+        for e in cells {
+            self.retire(commands, e);
+        }
+        self.ahead = ReadAhead::default();
+        self.pending_swaps.clear();
+        self.quiet = None;
+        self.faded_quiet = None;
+    }
+
     /// Drop every ring cell and every reading now: a door's travel, a change of
     /// worldspace, going indoors (the loaded cells go at once then too).
     fn clear(&mut self, commands: &mut Commands) {
@@ -414,6 +477,10 @@ impl FullDetailRing {
         self.retired_now.clear();
         self.quiet = None;
         self.faded_quiet = None;
+        if self.kept.hidden() {
+            self.kept.remove(commands);
+        }
+        self.stilled = false;
     }
 
     /// The kept references of the cell whose entity is `e`, drawn or still spawning;
@@ -471,11 +538,13 @@ impl FullDetailRing {
 
     /// Nothing of the ring is loading, fading or unloading: [`Self::idle`] around `centre`
     /// (none indoors), every ring cell fully drawn and staying, none being spawned or
-    /// despawned, nothing read ahead. The benchmark's settings sweep waits for it before it
+    /// despawned, nothing read ahead; or the ring waits hidden indoors ([`Self::hide`]), with
+    /// none being despawned. The benchmark's settings sweep waits for it before it
     /// measures (#5229); the distant objects take the same cells' fades as movement
     /// (distant_objects.rs `ring_moving`).
     pub fn at_rest(&self, centre: Option<Grid>, loaded: i32) -> bool {
-        self.spawning.is_empty() && self.dying.is_empty() && !self.ahead.busy() && self.cells.values().all(RingCellState::full) && centre.is_none_or(|c| self.idle(c, loaded))
+        self.dying.is_empty()
+            && (self.kept.hidden() || self.spawning.is_empty() && !self.ahead.busy() && self.cells.values().all(RingCellState::full) && centre.is_none_or(|c| self.idle(c, loaded)))
     }
 
     /// Hide a ring cell and despawn it over the next frames; its idle rigs are stilled
@@ -485,6 +554,17 @@ impl FullDetailRing {
         self.dying.push(e);
         self.retired_now.push(e);
     }
+}
+
+/// Drop the ring kept hidden indoors ([`FullDetailRing::hide`]), if there is one, over the
+/// next frames.
+pub(crate) fn remove_hidden(world: &mut World) {
+    if !world.get_resource::<FullDetailRing>().is_some_and(|r| r.kept.hidden() && r.holds_cells_or_reads()) {
+        return;
+    }
+    world.resource_scope(|world, mut ring: Mut<FullDetailRing>| ring.let_go(&mut world.commands()));
+    world.flush();
+    info!("full detail: the ring kept hidden indoors is removed to free memory");
 }
 
 /// Grid steps between two cells (the larger of the two axes).
@@ -603,6 +683,15 @@ pub fn stream(
     let started = Instant::now();
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
     world::despawn_dying(&mut commands, &mut ring.dying, &children);
+    // Indoors behind a seamless door the ring waits as it is, hidden, unless its row is
+    // switched off.
+    if ring.kept.hidden() && streamer.interior.is_some() && (ring.world, ring.travels) == (world.world, streamer.travels) {
+        if choice.radius() == 0 && ring.holds_cells_or_reads() {
+            ring.let_go(&mut commands);
+        }
+        ring.stats.ms += ms(started);
+        return;
+    }
     // Gone at once with the loaded cells: a travel, another worldspace, an interior.
     let centre = streamer.centre.filter(|_| streamer.interior.is_none());
     if ring.world != world.world || ring.travels != streamer.travels || centre.is_none() {
@@ -724,7 +813,8 @@ pub fn stream(
         let prep = ring.ahead.take_terrain(c);
         let origin = cell_origin(c);
         let entity = commands.spawn((Name::new(format!("Ring cell {},{}", c.0, c.1)), RingCell { grid: c }, nvf_play::DrawOnlyCell, Transform::from_translation(origin), Visibility::Hidden)).id();
-        commands.entity(root).add_child(entity);
+        let holder = ring.kept.under(&mut commands, root, "Full detail");
+        commands.entity(holder).add_child(entity);
         let mut refs = Vec::new();
         if let Some(cell) = world.grid_cell(c) {
             // Only from the read-ahead: a landscape is never read on this thread here.
@@ -1013,8 +1103,10 @@ pub struct RingDormant;
 
 /// Give each ring cell's meshes their range (its own fade, or the complement of the
 /// loaded cell in its square, [`hand_off`]; with cell fades off, hidden under a loaded
-/// cell), its idle rigs their dormancy, and their shadow rule. Runs after [`stream`],
-/// before `fade::fade_cells`; its time is added to the summary's milliseconds.
+/// cell), its idle rigs their dormancy, and their shadow rule. While the ring waits hidden
+/// indoors ([`FullDetailRing::hide`]) its idle rigs stand still and nothing else is done.
+/// Runs after [`stream`], before `fade::fade_cells`; its time is added to the summary's
+/// milliseconds.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn fade_ring(
     mut commands: Commands,
@@ -1024,7 +1116,8 @@ pub fn fade_ring(
     children: Query<&Children>,
     meshes: Query<(), Fading>,
     casters: Query<(Has<NotShadowCaster>, Has<RingNoShadow>), With<Mesh3d>>,
-    rigs: Query<(), (With<nvf_assets::anim_play::Playing>, With<nvf_play::DrawOnly>)>,
+    rigs: Query<Entity, (With<nvf_assets::anim_play::Playing>, With<nvf_play::DrawOnly>)>,
+    (parents, cells): (Query<&ChildOf>, Query<&RingCell>),
 ) {
     if ring.cells.is_empty() && ring.retired_now.is_empty() {
         return;
@@ -1036,6 +1129,26 @@ pub fn fade_ring(
         for r in children.iter_descendants(e).filter(|&r| rigs.contains(r)) {
             commands.entity(r).try_insert(RingDormant);
         }
+    }
+    let hidden = ring.kept.hidden();
+    if ring.stilled != hidden {
+        ring.stilled = hidden;
+        // Few rigs, many meshes: from the rigs up to their cells. Those of a cell that draws
+        // nothing stand still already, and go on doing so.
+        for rig in &rigs {
+            let Some(cell) = parents.iter_ancestors(rig).find_map(|a| cells.get(a).ok()) else { continue };
+            if ring.cells.get(&cell.grid).is_some_and(|s| s.applied.is_none_or(|w| !w.hidden())) {
+                if hidden {
+                    commands.entity(rig).try_insert(RingDormant);
+                } else {
+                    commands.entity(rig).try_remove::<RingDormant>();
+                }
+            }
+        }
+    }
+    if hidden {
+        ring.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
+        return;
     }
     let casts = ring_casts_shadows(sky.shadows, sky.shadow_distance * sky.shadow_reach, streamer.radius);
     // At rest and walked once since: nothing changes.
@@ -1161,6 +1274,29 @@ pub fn drawn_cells(loaded: impl Iterator<Item = (Grid, bool)>, ring: Option<&Has
 pub fn block_level(loaded: f32, ring: Option<&HashMap<Grid, RingCellState>>, c: Grid) -> f32 {
     let ring = ring.and_then(|r| r.get(&c)).filter(|s| !s.keep_segment()).map_or(0.0, |s| s.level);
     loaded.max(ring)
+}
+
+#[cfg(test)]
+impl FullDetailRing {
+    /// Tests: a 7 x 7 ring drawn in `world` at `travels` under `root`, with cells at rest at
+    /// `grids`; the entity they hang under, and theirs.
+    pub(crate) fn drawn_for_test(commands: &mut Commands, root: Entity, (world, travels): (u32, u64), grids: &[Grid]) -> (FullDetailRing, Entity, Vec<Entity>) {
+        let mut ring = FullDetailRing { radius: 3, world, travels, ..default() };
+        let holder = ring.kept.under(commands, root, "Full detail");
+        let mut cells = Vec::new();
+        for &grid in grids {
+            let entity = commands.spawn((RingCell { grid }, Transform::default(), Visibility::Inherited, ChildOf(holder))).id();
+            ring.cells.insert(grid, RingCellState { entity, ..RingCellState::for_test(1.0) });
+            cells.push(entity);
+        }
+        (ring, holder, cells)
+    }
+
+    /// Tests: whether the ring waits hidden indoors, with cells drawn.
+    pub(crate) fn waits_for_test(&self) -> bool {
+        self.kept.hidden() && !self.cells.is_empty()
+    }
+
 }
 
 /// The exit summary (module notes), only when the ring was on at some time.
@@ -1830,5 +1966,85 @@ mod tests {
         world.spawn((RingCell { grid: (4, 0) }, nvf_play::DrawOnlyCell));
         assert_eq!(world.query_filtered::<(), With<nvf_play::DrawOnlyCell>>().iter(&world).count(), 1, "nvf-play's moved.rs finds ring cells by this mark");
         assert_eq!(world.query::<&RingCell>().iter(&world).count(), 2);
+    }
+
+    #[test]
+    fn pressure_drops_reads_even_between_ring_cells() {
+        let mut w = World::new();
+        let root = w.spawn_empty().id();
+        let (mut ring, ..) = FullDetailRing::drawn_for_test(&mut w.commands(), root, (7, 1), &[]);
+        ring.ahead.seed_list_for_test();
+        ring.hide(&mut w.commands(), Crossing { world: 7, travels: 2 });
+        w.flush();
+        w.insert_resource(ring);
+        remove_hidden(&mut w);
+        assert!(!w.resource::<FullDetailRing>().ahead.has_cell_reads());
+    }
+
+    /// Behind a seamless door the ring waits hidden, its idle rigs still, and is drawn again
+    /// on the way out, by whichever door: only cells out of its reach there go. Anything but
+    /// a crossing in between, memory running short or a travel drops it.
+    #[test]
+    fn the_ring_waits_hidden_behind_a_seamless_door() {
+        use nvf_assets::anim_play::Playing;
+        fn with(w: &mut World, f: impl FnOnce(&mut FullDetailRing, &mut Commands)) {
+            w.resource_scope(|w, mut ring: Mut<FullDetailRing>| f(&mut ring, &mut w.commands()));
+            w.flush();
+        }
+        let drawn = |w: &mut World| {
+            let root = w.spawn_empty().id();
+            let (ring, holder, cells) = FullDetailRing::drawn_for_test(&mut w.commands(), root, (7, 1), &[(3, 0), (-3, 0)]);
+            w.flush();
+            w.insert_resource(ring);
+            (holder, cells)
+        };
+        let at = |travels: u64| Crossing { world: 7, travels };
+        let mut w = World::new();
+        w.insert_resource(crate::distant_objects::tests::test_streamer());
+        w.init_resource::<crate::sky::SkyState>();
+        let (holder, cells) = drawn(&mut w);
+        let rigs: Vec<Entity> = cells
+            .iter()
+            .map(|&cell| {
+                let playing = Playing { name: String::new(), source: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, time: 0.0, tracks: Vec::new(), unmatched: 0, root_motion: None, held: false, free: Vec::new(), shows: Vec::new(), lights: Vec::new() };
+                w.spawn((playing, nvf_play::DrawOnly, RingDormant, ChildOf(cell))).id()
+            })
+            .collect();
+        let fade = w.register_system(fade_ring);
+        let still = |w: &World| rigs.iter().map(|&r| w.get::<RingDormant>(r).is_some()).collect::<Vec<_>>();
+        w.run_system(fade).unwrap();
+        assert_eq!(still(&w), [false, false], "drawn: they play");
+        // In, on into the next room, and out by the same door.
+        with(&mut w, |r, c| r.hide(c, at(2)));
+        with(&mut w, |r, c| r.hide(c, at(3)));
+        w.run_system(fade).unwrap();
+        assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Hidden));
+        assert!(w.resource::<FullDetailRing>().waits_for_test() && w.resource::<FullDetailRing>().at_rest(None, 2));
+        assert_eq!(still(&w), [true, true]);
+        let root = w.spawn_empty().id();
+        with(&mut w, |r, c| r.show(c, root, at(4), (0, 0)));
+        w.run_system(fade).unwrap();
+        assert_eq!((w.get::<Visibility>(holder), w.get::<ChildOf>(holder).map(ChildOf::parent)), (Some(&Visibility::Inherited), Some(root)));
+        assert_eq!(w.resource::<FullDetailRing>().cells.len(), 2, "nothing dropped");
+        assert_eq!(still(&w), [false, false]);
+        // Out by a door three cells further east.
+        with(&mut w, |r, c| r.hide(c, at(5)));
+        with(&mut w, |r, c| r.show(c, root, at(6), (3, 0)));
+        let ring = w.resource::<FullDetailRing>();
+        assert!(ring.cells.contains_key(&(3, 0)) && !ring.cells.contains_key(&(-3, 0)));
+        assert_eq!((ring.dying.as_slice(), w.get::<Visibility>(cells[1])), (&cells[1..], Some(&Visibility::Hidden)), "hidden and despawned over the next frames");
+        // Memory runs short indoors.
+        with(&mut w, |r, c| r.hide(c, at(7)));
+        remove_hidden(&mut w);
+        assert!(w.resource::<FullDetailRing>().cells.is_empty() && w.resource::<FullDetailRing>().dying.len() == 2);
+        // A travel nobody told the ring of: not hidden, and the frame's clear drops it.
+        let (holder, cells) = drawn(&mut w);
+        with(&mut w, |r, c| r.hide(c, at(3)));
+        assert!(!w.resource::<FullDetailRing>().kept.hidden());
+        with(&mut w, |r, c| r.hide(c, at(2)));
+        with(&mut w, |r, c| r.show(c, root, at(4), (0, 0)));
+        assert!(w.resource::<FullDetailRing>().kept.hidden(), "a travel in between: not shown");
+        with(&mut w, |r, c| r.clear(c));
+        assert!(w.get_entity(holder).is_err() && cells.iter().all(|&e| w.get_entity(e).is_err()));
     }
 }

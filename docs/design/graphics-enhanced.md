@@ -3731,7 +3731,9 @@ behaviour; the code is `engine/nvforever/src/full_detail.rs`.
   record) is asked of the worker threads and tried again once the cell's other references
   are in. Kept one step beyond the ring, then faded out. A door's travel
   (`Streamer::travels`), a change of worldspace or going indoors drops the ring and its
-  readings at once, as the loaded cells go, and never waits for it.
+  readings at once, as the loaded cells go, and never waits for it; behind a seamless
+  door it waits hidden instead (docs/design/seamless-doors.md).
+  Pressure and switching the ring off discard its reads even between drawn cells. [design]
 - **What the 1.5 ms budget bounds, and what it does not**: within a frame's budget the
   read-ahead starts new readings and takes in finished ones only until the deadline, and
   references are spawned one at a time until it. Not bounded by it: the one reference or
@@ -3836,7 +3838,11 @@ not the original's behaviour; the code is `engine/nvforever/src/distant_objects.
   refused for the budget is counted apart from one too small (the summary's `past the
   triangle budget`), and its cell is judged again once room for its smallest refused
   model comes back (looked at before spawning and again after the frame's replacements,
-  so room freed late in a frame counts at once). A worker's fit is taken only while it is for the centre and reach
+  so room freed late in a frame counts at once). While cells wait for the one rebuilt cell
+  to rest, a cell queued behind them is built before them only where the budget has room for
+  what it and they ask for (`leaves_room`); else it waits too, so near the cap the nearer
+  cell comes first however much of a frame's time is left [design]. A worker's
+  fit is taken only while it is for the centre and reach
   judged now. Logged once per centre: `distant objects: full models past 4000000 triangles;
   size ratio raised from <n> cells out (up to <r>)`.
 - **Draw-only**: as the ring's cells. A distant cell's entity is a `DistantCell` and an
@@ -3873,10 +3879,18 @@ not the original's behaviour; the code is `engine/nvforever/src/distant_objects.
   every wanted cell at rest and judged for now, and the same centre, radii, loaded and
   ring cell counts, block revision and overrides) returns after comparing those, with no
   pass over the cells; the summary's
-  milliseconds cover both of the feature's systems from their start. A
+  milliseconds cover both of the feature's systems from their start. A cell carrying full
+  models that waits for another's crossfade (one rebuilt cell at a time is judged without
+  its predecessor, above) is planned once, then again only when something its plan reads
+  changes: its list, the centre, the ratios, its block's answer, an override, room for a
+  refused model. While that crossfade is all that is left to do (every other cell settled,
+  or planned and waiting), a frame with the inputs of the one before only moves it on. A
   door's travel or a change of worldspace drops everything at once (behind the loading
   screen); going indoors or turning the distant LOD off hides everything at once and
-  despawns it over the next frames in the loaded cells' bounded slices.
+  despawns it over the next frames in the loaded cells' bounded slices; behind a
+  seamless door the cells wait hidden instead (docs/design/seamless-doors.md).
+  On return the distant cells check which squares cover them again, even when
+  the number of covering cells has stayed the same. [design]
 - **Fades** (`distant_range`, tested pixel by pixel): a distant cell in a square drawn by
   a loaded or ring cell draws the complement of that cell's fade step and is held at rest
   under it (the ring's `hand_off`), so a reference drawn there in full and here from its

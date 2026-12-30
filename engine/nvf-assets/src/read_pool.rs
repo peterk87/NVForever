@@ -125,20 +125,25 @@ impl ReadClass {
 pub struct ReadPriority {
     pub class: ReadClass,
     pub rank: u32,
+    prediction: bool,
 }
 
 impl ReadPriority {
+    /// [design] A map prediction must yield even to distant scenery, however
+    /// long the question stays up. A real request raises it in the usual way.
+    pub const PREDICTION: ReadPriority = ReadPriority { class: ReadClass::Far, rank: u32::MAX, prediction: true };
+
     /// Needed now, before any other.
     pub const NOW: ReadPriority = ReadPriority::new(ReadClass::Now, 0);
 
     /// `rank` within `class`, lower first.
     pub const fn new(class: ReadClass, rank: u32) -> Self {
-        Self { class, rank }
+        Self { class, rank, prediction: false }
     }
 
     /// Whether it comes before `other` (asked for at the same moment).
     pub fn before(self, other: ReadPriority) -> bool {
-        (self.class, self.rank) < (other.class, other.rank)
+        (self.prediction, self.class, self.rank) < (other.prediction, other.class, other.rank)
     }
 }
 
@@ -163,12 +168,12 @@ struct Waiting {
 impl Waiting {
     /// Its place at `now`, lowest first: class (lifted by age), rank (none once lifted),
     /// then the order asked in.
-    fn order(&self, now: Instant) -> (ReadClass, u32, u64) {
+    fn order(&self, now: Instant) -> (bool, ReadClass, u32, u64) {
         let steps = (now.saturating_duration_since(self.submitted).as_secs_f32() / AGE_STEP.as_secs_f32()) as u32;
-        if steps == 0 {
-            (self.priority.class, self.priority.rank, self.id)
+        if steps == 0 || self.priority.prediction {
+            (self.priority.prediction, self.priority.class, self.priority.rank, self.id)
         } else {
-            (self.priority.class.lifted(steps), 0, self.id)
+            (false, self.priority.class.lifted(steps), 0, self.id)
         }
     }
 }
@@ -692,6 +697,13 @@ mod tests {
             q.finish();
         }
         order
+    }
+
+    #[test]
+    fn a_map_prediction_never_ages_past_scenery() {
+        let late = Duration::from_secs(10);
+        let jobs = [(ReadPriority::PREDICTION, Duration::ZERO), (ReadPriority::new(ReadClass::Far, u32::MAX), late)];
+        assert_eq!(turns(&jobs, Instant::now(), late), [1, 0]);
     }
 
     #[test]

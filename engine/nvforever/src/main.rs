@@ -269,6 +269,7 @@ mod armwrestle_free_arm;
 mod armwrestle_view;
 // The drinking contest's win shot: one camera on the dancing winner, lit (drink_stage.rs).
 mod drink_stage;
+mod kept_exterior;
 mod lod;
 mod locomotion;
 mod combat_face;
@@ -2375,6 +2376,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .add_plugins(nvf_play_photo::PlayPhotoPlugin)
             .add_plugins(nvf_coop_voice::CoopVoicePlugin)
             .init_resource::<world::ZeroEspClimateBackup>()
+            .add_plugins(world::travel_ahead::TravelAheadPlugin)
             .add_systems(Update, (worldspace::switch, world::travel, world::cell_image_space, world::cell_lighting).chain().after(nvf_play::PlaySet::Input).before(world::stream).before(sky::weather_region))
             // Seamless doors' render side: the staged place, its swap (#5771).
             .add_plugins(world::SeamlessWorldPlugin)

@@ -1,6 +1,8 @@
 //! WorldStreamingPlugin: load the cells around the camera and spawn their terrain and
 //! references; unload cells that fall out of range.
 
+pub(crate) mod travel_ahead;
+
 use fnv_extender::traits::*;
 use crate::fade::CellFade;
 use crate::place_layers::{self, Layered, PlaceRoot, PlaceSlots, Slot};
@@ -1372,6 +1374,16 @@ impl ReadAhead {
         !self.listing.is_empty()
     }
 
+    /// Finished lists may still own prepared landscapes after the last cell left.
+    pub(crate) fn has_cell_reads(&self) -> bool {
+        self.busy() || !self.listed.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_list_for_test(&mut self) {
+        self.listed.insert((0, 0), CellAhead { models: Vec::new(), terrain: None, ready: true, warm: None });
+    }
+
     /// The landscape read ahead for cell `c`, taken (the cell's reading is done with).
     pub(crate) fn take_terrain(&mut self, c: (i32, i32)) -> Option<TerrainPrep> {
         self.waiting.remove(&c);
@@ -1425,7 +1437,7 @@ fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[Str
 fn read_ahead(world: &WorldData, streamer: &mut Streamer, centre: (i32, i32), (near, ring): (i32, i32), tile: f32, models: &mut ModelCtx) {
     let Streamer { ahead, loaded, spawning, hide, model_overrides, .. } = streamer;
     let area = AheadArea { centre, inner: 0, ring, near, give_up: true, start: true, deadline: None };
-    read_ahead_cells_with(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, Some(model_overrides), loaded_models, tile, models);
+    read_ahead_cells_with(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, Some(model_overrides), loaded_models, tile, models, None);
 }
 
 /// [design, #5771] [`read_ahead`] for interior `id`, whose one cell a staged place spawns
@@ -1445,7 +1457,7 @@ pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: 
             if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                 waters.push(w);
             }
-            let warm = warm_cell_textures(warmer, lo, schema, None, waters, ReadPriority::NOW);
+            let warm = warm_cell_textures(warmer, lo, schema, None, waters, ReadPriority::NOW, None);
             POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             CellAhead { models: ahead_keys(models), terrain: None, ready: false, warm }
         });
@@ -1512,7 +1524,7 @@ fn read_ahead_order(centre: (i32, i32), inner: i32, ring: i32) -> Vec<(i32, i32)
 /// prepared; forget cells far beyond the ring.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: AheadArea, skip: impl Fn(&(i32, i32)) -> bool, hide: &[String], filter: ModelFilter, tile: f32, models: &mut ModelCtx) {
-    read_ahead_cells_with(world, ahead, area, skip, hide, None, filter, tile, models);
+    read_ahead_cells_with(world, ahead, area, skip, hide, None, filter, tile, models, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1526,6 +1538,7 @@ fn read_ahead_cells_with(
     filter: ModelFilter,
     tile: f32,
     models: &mut ModelCtx,
+    prediction: Option<&std::sync::Arc<travel_ahead::Listing>>,
 ) {
     let AheadArea { centre, inner, ring, near, give_up, start, deadline } = area;
     let late = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
@@ -1577,20 +1590,33 @@ fn read_ahead_cells_with(
             let cell_water = cell.has_water().then(|| cell.water_type.or(world.index.worldspaces.get(&world.world).and_then(|w| w.water))).flatten();
             let warmer = warmer.get_or_insert_with(|| models.texture_warmer()).clone();
             let cell_overrides = shared_overrides.get_or_insert_with(|| overrides.filter(|m| !m.is_empty()).map(|m| std::sync::Arc::new(m.clone()))).clone();
-            let priority = cell_priority(c, centre, near);
+            let priority = prediction.map_or_else(|| cell_priority(c, centre, near), |_| ReadPriority::PREDICTION);
+            let report = prediction.cloned();
             // Its ticket kept with it: a cell the streamer comes to wait on moves its listing up
             // (`cell_ready`).
             let listing = nvf_assets::read_pool::spawn_at(priority, async move {
-                let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), filter);
+                let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), |lo, p, base| {
+                    if let Some(report) = &report {
+                        if matches!(&base.sig, b"NPC_" | b"CREA") {
+                            report.actor(base.form_id);
+                        }
+                    }
+                    filter(lo, p, base)
+                });
                 if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                     waters.push(w);
                 }
                 let terrain = land.and_then(|l| prepare_terrain(lo, schema, l, c, tile, around, spec, draw));
-                let warm = warm_cell_textures(warmer, lo, schema, terrain.as_ref(), waters, priority);
+                let warm = warm_cell_textures(warmer, lo, schema, terrain.as_ref(), waters, priority, report);
                 POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 CellAhead { models: ahead_keys(models), terrain, ready: false, warm }
             });
             ahead.listing.insert(c, listing);
+            // [design] One new listing per menu frame. Model requests are
+            // sliced separately, as a single busy cell can have hundreds.
+            if prediction.is_some() {
+                break;
+            }
         }
     }
     let mut done = Vec::new();
@@ -1604,7 +1630,7 @@ fn read_ahead_cells_with(
     done.sort_by_key(|(c, _)| steps(c) * 1000 + (c.0 - centre.0).abs() + (c.1 - centre.1).abs());
     for (c, mut a) in done {
         // Past the deadline its models are asked for when the cell is (`cell_ready`).
-        if !late() {
+        if prediction.is_none() && !late() {
             a.ready = models.models_ready_keyed_at(&a.models, cell_priority(c, centre, near));
         }
         ahead.listed.insert(c, a);
@@ -1664,26 +1690,42 @@ fn warm_cell_textures(
     terrain: Option<&TerrainPrep>,
     waters: Vec<u32>,
     priority: ReadPriority,
+    report: Option<std::sync::Arc<travel_ahead::Listing>>,
 ) -> Option<(Task<()>, ReadTicket)> {
     let land = terrain.map(|t| t.textures(lo, schema)).unwrap_or_default();
     if land.is_empty() && waters.is_empty() {
         return None;
     }
-    Some(nvf_assets::read_pool::spawn_at(priority, async move {
+    if let Some(r) = &report {
+        r.textures(land.iter().map(|(_, n)| 1 + usize::from(n.is_some())).sum::<usize>() + waters.len());
+    }
+    let tickets = report.clone();
+    let job = nvf_assets::read_pool::spawn_at(priority, async move {
+        let decoded = |ready: bool| {
+            if let Some(r) = &report {
+                r.decoded(ready);
+            }
+        };
         for (diffuse, normal) in &land {
-            warmer.colour(diffuse);
+            decoded(warmer.colour(diffuse));
             if let Some(n) = normal.as_deref() {
-                warmer.normal(n);
+                decoded(warmer.normal(n));
             }
             warmer.terrain_heights(diffuse);
         }
         for wid in waters {
             if let Some(noise) = fnv_world::sky::water(lo, schema, wid).and_then(|w| w.noise_texture) {
-                warmer.linear(&noise);
+                decoded(warmer.linear(&noise));
+            } else if let Some(r) = &report {
+                r.no_noise();
             }
         }
         POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }))
+    });
+    if let Some(r) = tickets {
+        r.warm(job.1);
+    }
+    Some(job)
 }
 
 /// The distinct models (path, alternate textures) and placed-water (`PWAT`) water types the
@@ -1697,7 +1739,7 @@ fn cell_plan(
     refs: &[u32],
     hide: &[String],
     overrides: Option<&HashMap<u32, String>>,
-    filter: ModelFilter,
+    filter: impl Fn(&LoadOrder, &Placement, &BaseObject) -> bool,
 ) -> (Vec<(String, Vec<AltTexture>)>, Vec<u32>) {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -2824,11 +2866,12 @@ fn init_staged_streamer(mut commands: Commands, streamer: Res<Streamer>) {
 
 /// [design, #5771] A seamless crossing (`nvf_play::seamless::PlaceSwap`) on the render
 /// side, the frame nvf-play applies it: the streamers trade places
-/// ([`Streamer::swap_place`]), the travel count moves on (what drew the place left goes:
-/// the full-detail ring, the distant objects), the two roots trade [`WorldRoot`] and
+/// ([`Streamer::swap_place`]), the travel count moves on, the two roots trade [`WorldRoot`] and
 /// [`StagedRoot`] (each keeping its place's entities and slot) and [`PlaceSlots`] follows
-/// them, and the sky's interior lighting and grade and the distant LOD follow the new
-/// current place as [`travel`] sets them. Nothing is despawned, nothing loads.
+/// them, and the sky's interior lighting and grade follow the new current place as
+/// [`travel`] sets them. The distant land, the full-detail ring and the distant objects are
+/// hidden indoors and shown again outdoors (kept_exterior.rs), but removed indoors, as by
+/// [`travel`], while memory is short. Else nothing is despawned, and nothing loads.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_place_swap(
     mut commands: Commands,
@@ -2839,6 +2882,7 @@ pub fn apply_place_swap(
     mut lod: ResMut<crate::lod::LodState>,
     args: Res<crate::Args>,
     script: Option<Res<nvf_play::script::ScriptState>>,
+    (budget, mut parts): (Option<Res<crate::memory_budget::MemoryBudget>>, crate::kept_exterior::KeptParts),
     mut slots: ResMut<PlaceSlots>,
     current: Query<(Entity, &PlaceRoot), With<WorldRoot>>,
     staged_root: Query<(Entity, &PlaceRoot), With<StagedRoot>>,
@@ -2860,7 +2904,21 @@ pub fn apply_place_swap(
     let interior = streamer.interior;
     sky.set_interior(interior.and_then(|id| effective_cell_lighting(&world, game, id)));
     sky.interior_grade = interior.and_then(|id| crate::sky::SkyState::cell_grade(world.lo, world.schema, id));
-    lod.set_enabled(&mut commands, interior.is_none() && !args.no_lod);
+    if interior.is_none() && !args.no_lod {
+        lod.show(&mut commands, entered);
+    } else {
+        lod.hide(&mut commands);
+    }
+    let crossing = crate::kept_exterior::Crossing { world: world.world, travels: streamer.travels };
+    if interior.is_none() {
+        parts.show(&mut commands, entered, crossing, cell_of(swap.feet[0], swap.feet[1]));
+    } else {
+        parts.hide(&mut commands, crossing);
+        if budget.is_some_and(|b| b.pressed) {
+            // The next check does not say it again (memory_budget.rs `watch_use`).
+            commands.queue(crate::kept_exterior::remove_hidden);
+        }
+    }
     info!("seamless: {:?} drawn as the current place (slot {:?}), {:?} kept as the staged place (slot {:?})", swap.to, slots.current, swap.from, slots.staged);
 }
 
@@ -4897,7 +4955,7 @@ pub(crate) mod tests {
     }
 
     /// `WORLD` drawn, with a worldspace record of its own (the distant LOD looks it up).
-    fn world_data() -> WorldData {
+    pub(crate) fn world_data() -> WorldData {
         static INDEX: std::sync::LazyLock<WorldIndex> = std::sync::LazyLock::new(|| {
             let mut index = WorldIndex::default();
             index.worldspaces.insert(WORLD, Default::default());
@@ -5089,6 +5147,121 @@ pub(crate) mod tests {
         assert_eq!((w.resource::<Streamer>().interior, w.resource::<StagedStreamer>().0.loaded.get(&(1, 2))), (Some(SHACK), Some(&street)));
         assert_eq!(w.resource::<Streamer>().travels, 4);
         assert!(!w.resource::<crate::lod::LodState>().enabled, "indoors: the distant LOD off");
+    }
+
+    /// The crossing back from the street into the shack.
+    fn into_the_shack() -> PlaceSwap {
+        PlaceSwap { from: OUTSIDE, to: Location { world: WORLD, interior: Some(SHACK) }, door: 0x11, partner: 0x10, cell: SHACK, feet: [0.0; 3], heading_deg: 0.0, mode: SwapMode::Cut }
+    }
+
+    /// Cross by `swap`, the frame it is sent.
+    fn cross(app: &mut App, swap: PlaceSwap) {
+        app.world_mut().write_message(swap);
+        app.update();
+    }
+
+    /// [`swapping`], out on the street with some distant land drawn. Returns the app, the
+    /// street's root, the entity the land hangs under and a chunk under that.
+    pub(crate) fn out_with_land() -> (App, Entity, Entity, Entity) {
+        let (mut app, [_, street_root, ..]) = swapping();
+        cross(&mut app, out_of_the_shack(SwapMode::Cut));
+        let w = app.world_mut();
+        let land = w.resource_scope(|w, mut lod: Mut<crate::lod::LodState>| lod.land.under(&mut w.commands(), street_root, crate::lod::LAND));
+        w.flush();
+        let chunk = w.spawn(ChildOf(land)).id();
+        (app, street_root, land, chunk)
+    }
+
+    /// The distant land stays through a seamless door: hidden indoors with everything under
+    /// it, not despawned, and drawn again outdoors with the chunks chosen before; a travel or
+    /// the LOD switched off removes it.
+    #[test]
+    fn the_distant_land_is_hidden_indoors_and_kept() {
+        use crate::lod::LodState;
+        let (mut app, street_root, land, chunk) = out_with_land();
+        app.world_mut().resource_mut::<LodState>().choose_for_test(vec![(4, 0, 0)]);
+        let choice = app.world().resource::<LodState>().choice();
+        for _ in 0..2 {
+            cross(&mut app, into_the_shack());
+            let w = app.world();
+            let lod = w.resource::<LodState>();
+            assert!(lod.hidden() && !lod.enabled);
+            assert!(w.get_entity(chunk).is_ok(), "nothing despawned");
+            assert_eq!(w.get::<Visibility>(land), Some(&Visibility::Hidden));
+            cross(&mut app, out_of_the_shack(SwapMode::Cut));
+            let w = app.world();
+            let lod = w.resource::<LodState>();
+            assert!(lod.enabled && !lod.hidden());
+            assert_eq!((lod.chosen_chunks(), lod.choice()), (&[(4, 0, 0)][..], choice), "still as chosen");
+            assert_eq!(w.get::<Visibility>(land), Some(&Visibility::Inherited));
+            assert_eq!(w.get::<ChildOf>(land).map(ChildOf::parent), Some(street_root), "under the street's root, not the shack's");
+        }
+        cross(&mut app, into_the_shack());
+        let w = app.world_mut();
+        w.resource_scope(|w, mut lod: Mut<LodState>| lod.set_enabled(&mut w.commands(), false));
+        w.flush();
+        assert!(w.get_entity(chunk).is_err() && w.get_entity(land).is_err(), "switched off: gone");
+        assert!(!w.resource::<LodState>().hidden());
+    }
+
+    /// The crossing hides and shows the full-detail ring and the distant objects as it does
+    /// the distant land, and memory running short at the door drops them over the next frames.
+    #[test]
+    fn the_full_detail_ring_and_the_distant_objects_wait_indoors() {
+        use crate::distant_objects::{tests::{drawn_at, waits}, DistantState};
+        use crate::full_detail::FullDetailRing;
+        let (mut app, street_root, ..) = out_with_land();
+        let travels = app.world().resource::<Streamer>().travels;
+        let w = app.world_mut();
+        let (ring, holder, cells) = FullDetailRing::drawn_for_test(&mut w.commands(), street_root, (WORLD, travels), &[(4, 2)]);
+        let (objects, far_holder, far_cells) = drawn_at(&mut w.commands(), street_root, (WORLD, travels), &[(6, 2)]);
+        w.flush();
+        w.insert_resource(ring);
+        w.insert_resource(objects);
+        for _ in 0..2 {
+            cross(&mut app, into_the_shack());
+            let w = app.world();
+            assert!(w.resource::<FullDetailRing>().waits_for_test() && w.get_entity(cells[0]).is_ok());
+            assert!(waits(w.resource::<DistantState>()) && w.get_entity(far_cells[0]).is_ok());
+            assert_eq!([holder, far_holder].map(|h| w.get::<Visibility>(h)), [Some(&Visibility::Hidden); 2]);
+            cross(&mut app, out_of_the_shack(SwapMode::Cut));
+            let w = app.world();
+            assert!(!w.resource::<FullDetailRing>().waits_for_test() && w.get_entity(cells[0]).is_ok());
+            assert!(!waits(w.resource::<DistantState>()) && w.get_entity(far_cells[0]).is_ok());
+            assert_eq!([holder, far_holder].map(|h| w.get::<Visibility>(h)), [Some(&Visibility::Inherited); 2]);
+        }
+        app.init_resource::<crate::memory_budget::MemoryBudget>();
+        app.world_mut().resource_mut::<crate::memory_budget::MemoryBudget>().pressed = true;
+        cross(&mut app, into_the_shack());
+        assert!(!app.world().resource::<FullDetailRing>().waits_for_test(), "dropped at the door");
+        assert!(!waits(app.world().resource::<DistantState>()), "dropped at the door");
+    }
+
+    /// While memory is short, at the door or later indoors, the distant land is removed
+    /// instead of kept, and the way out turns the distant LOD on as after a loading screen.
+    /// What is drawn outdoors is left alone.
+    #[test]
+    fn the_distant_land_is_removed_indoors_when_memory_is_short() {
+        use crate::kept_exterior::remove_hidden;
+        use crate::lod::LodState;
+        for at_the_door in [false, true] {
+            let (mut app, _, land, chunk) = out_with_land();
+            remove_hidden(app.world_mut());
+            assert!(app.world().get_entity(chunk).is_ok(), "outdoors: drawn, not kept");
+            app.init_resource::<crate::memory_budget::MemoryBudget>();
+            app.world_mut().resource_mut::<crate::memory_budget::MemoryBudget>().pressed = at_the_door;
+            cross(&mut app, into_the_shack());
+            if !at_the_door {
+                assert!(app.world().get_entity(chunk).is_ok(), "room for it");
+                remove_hidden(app.world_mut());
+            }
+            let w = app.world();
+            assert!(w.get_entity(land).is_err() && w.get_entity(chunk).is_err());
+            let lod = w.resource::<LodState>();
+            assert!(!lod.hidden() && !lod.enabled && lod.chosen_chunks().is_empty());
+            cross(&mut app, out_of_the_shack(SwapMode::Cut));
+            assert!(app.world().resource::<LodState>().enabled);
+        }
     }
 
     /// #5771: behind a held crossing's black, the exterior entered is waited for around the

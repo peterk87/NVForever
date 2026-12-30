@@ -5,6 +5,25 @@ what has been moved off the main thread. Owner request 2026-10-22: heavy stutter
 new cells load around the player (`--radius 2`, the 5 × 5 grid of the game's
 uGridsToLoad=5).
 
+## Reading ahead from the World Map
+
+[design] On desktop with the full cache budget, a travel question or 300 ms
+over a destination starts a private copy of the exterior ring (at most two
+steps, current worldspace only). The menu gives it one new listing, one actor
+part and up to 16 model requests per frame, with a 400 µs target. These Far
+jobs stay behind ordinary reads even if the player leaves the question up.
+Only fixed actor parts are read. Leveled choices, scripts, simulation, collision
+and spawning wait for the usual systems.
+
+[design] No, a veto, leaving the map, changing markers or memory pressure
+cancels outstanding predictions. Completed assets follow normal cache limits.
+Approval raises the matching jobs. The actual travel checks the world and cell
+again before taking the listings. The `travel ahead:` line on departure gives
+milliseconds up to approval and ready/requested counts for cell listings, static
+models per cell and landscape colour, normal and water noise textures. Shared
+requests count each time. Textures inside models count with their model.
+Set `NVF_TRAVEL_AHEAD=0` to disable it.
+
 ## 1. Measurements (2026-10-22, b03ad71a)
 
 - **Tour stress run** (`python tools/stress run tour`, the towns route): frames mean
@@ -347,6 +366,16 @@ uGridsToLoad=5).
   too. Blocks now have a quarter of the budget for themselves when terrain has spent it
   (`BLOCK_SHARE`, 1 ms at 60 fps) [design]: 4-5 frames in a row, with the same frame times
   within their spread, fourteen flights each in turns [observed, 2026-12-29].
+- Done: an object block with a loaded cell in it was split by cell on the main thread, in the
+  frame the cell came, and all its parts were despawned and spawned anew each time one of its
+  cells came, was fully drawn or went: up to 6.4 ms of a frame in play [observed: the
+  per-frame logs of seven play sessions]. The split runs on the read pool now
+  (`lod::BlockSplits`), ahead for the squares beside the drawn cells, whose meshes are then on
+  the GPU before a cell needs them; a block that is not split yet stays drawn whole while the
+  cell is still hidden, and is split on the main thread as before if the cell begins to show.
+  A block already drawn by cell changes only the parts of the cells that changed
+  (`lod::change_cells`), with the same fades. Up to a few squares' blocks more are held
+  split than before [design]. `NVF_LOD_SPLIT_AHEAD=0`: as before.
 
 Where a player's long frame went is in the `hitch` event of their report (#3043,
 [player-reports.md](player-reports.md) §4.4: the threads' stages, streaming, path searches,

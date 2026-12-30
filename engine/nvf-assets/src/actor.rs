@@ -390,6 +390,7 @@ pub struct ActorParts {
     /// Parts being prepared whole on a worker thread ([`ActorCtx::parts_ready`], #3072),
     /// taken in by [`ActorParts::take_fetched`].
     preparing: HashMap<String, Task<PartPrepared>>,
+    predicted: HashMap<String, crate::read_pool::ReadTicket>,
     /// KF clips being read on a worker thread ([`ActorCtx::clip_ready`]).
     clip_reads: HashMap<String, Task<Result<Arc<Clip>, String>>>,
     /// Textures an actor's materials name beyond its parts' own (a part's or the race's
@@ -512,6 +513,22 @@ fn fetch(data: &GameData, path: &str) -> Fetched {
 }
 
 impl ActorParts {
+    /// Keep the menu frame that gives the parts up short too.
+    pub fn prediction_room(&self) -> bool {
+        self.predicted.len() < 8
+    }
+
+    /// A visible actor may already have claimed the part in parts_ready.
+    pub fn finish_prediction(&mut self, approved: bool) {
+        for (path, ticket) in self.predicted.drain() {
+            if approved {
+                ticket.raise(crate::read_pool::ReadPriority::NOW);
+            } else if ticket.cancel() {
+                self.preparing.remove(&path);
+            }
+        }
+    }
+
     /// Take in what worker threads finished: parts prepared (their assets into `models`'
     /// stores, the part into the cache) and skeletons read; drop skeletons nobody took in
     /// time. The number taken in.
@@ -526,6 +543,7 @@ impl ActorParts {
         });
         let mut n = prepared.len();
         for (path, (part, assets, failures)) in prepared {
+            self.predicted.remove(&path);
             // Prepared on the main thread meanwhile (its actor was drawn first): the
             // worker's copy is dropped, its reserved handles with it.
             if self.parts.contains_key(&path) {
@@ -956,26 +974,7 @@ impl ActorCtx<'_, '_> {
     /// are (`ModelCtx::models_ready`); only putting its assets in stays on this thread.
     /// The skeleton, which makes no assets, is read and parsed there and prepared here.
     pub fn parts_ready<'p>(&mut self, parts: impl IntoIterator<Item = &'p str>, skeleton: &str) -> bool {
-        let mut ready = true;
-        for path in parts {
-            let key = fnv_vfs::normalize(path);
-            if self.cache.parts.contains_key(&key) {
-                continue;
-            }
-            ready = false;
-            if self.cache.preparing.contains_key(&key) {
-                continue;
-            }
-            let mut sink = self.models.deferred();
-            let job = key.clone();
-            let task = crate::read_pool::read_pool().spawn(async move {
-                let mut failures = Vec::new();
-                let nif = decode(sink.data(), &job);
-                let part = crate::guard::guarded(|| prepare_part_into(&mut sink, &job, nif, &mut failures));
-                (part, sink.into_assets(), failures)
-            });
-            self.cache.preparing.insert(key, task);
-        }
+        let mut ready = self.request_parts(parts, false);
         let key = fnv_vfs::normalize(skeleton);
         if !(self.cache.skeletons.contains_key(&key) || self.cache.fetched.contains_key(&key)) {
             ready = false;
@@ -984,6 +983,48 @@ impl ActorCtx<'_, '_> {
                 let task = crate::read_pool::read_pool().spawn(async move { fetch(&data, &job) });
                 self.cache.fetching.insert(key, task);
             }
+        }
+        ready
+    }
+
+    /// [design] Only the parts named by records. Leave the skeleton and its
+    /// animation callbacks to the real actor request.
+    pub fn predict_part(&mut self, path: &str) {
+        self.request_parts([path], true);
+    }
+
+    fn request_parts<'p>(&mut self, parts: impl IntoIterator<Item = &'p str>, prediction: bool) -> bool {
+        let mut ready = true;
+        for path in parts {
+            let key = fnv_vfs::normalize(path);
+            if self.cache.parts.contains_key(&key) {
+                continue;
+            }
+            ready = false;
+            if self.cache.preparing.contains_key(&key) {
+                if !prediction {
+                    if let Some(ticket) = self.cache.predicted.remove(&key) {
+                        ticket.raise(crate::read_pool::ReadPriority::NOW);
+                    }
+                }
+                continue;
+            }
+            let mut sink = self.models.deferred();
+            let job = key.clone();
+            let prepare = async move {
+                let mut failures = Vec::new();
+                let nif = decode(sink.data(), &job);
+                let part = crate::guard::guarded(|| prepare_part_into(&mut sink, &job, nif, &mut failures));
+                (part, sink.into_assets(), failures)
+            };
+            let task = if prediction {
+                let (task, ticket) = crate::read_pool::spawn_at(crate::read_pool::ReadPriority::PREDICTION, prepare);
+                self.cache.predicted.insert(key.clone(), ticket);
+                task
+            } else {
+                crate::read_pool::read_pool().spawn(prepare)
+            };
+            self.cache.preparing.insert(key, task);
         }
         ready
     }

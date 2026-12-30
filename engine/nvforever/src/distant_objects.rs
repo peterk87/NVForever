@@ -37,7 +37,10 @@
 //!   the cap by at most that one predecessor's share, from the replacement's first full
 //!   model until the predecessor has faded out. A model refused for the budget is
 //!   recorded apart from one too small ([`Choice::Budget`]), and its cell is judged again
-//!   once room for it comes back.
+//!   once room for it comes back. While cells wait for that one rebuilt cell to rest, a
+//!   cell queued behind them goes first only where the budget has room for what it and
+//!   they ask for; else it waits too, so near the cap the nearer cell comes first however
+//!   much of a frame's time is left [design].
 //! - **Draw-only**, as the ring's cells: a distant cell's entity carries [`DistantCell`]
 //!   and `nvf_play::DrawOnlyCell`, never `world::CellEntity` or `nvf_play::RenderCell`; its
 //!   models keep `RefVisual` (the simulation's enable state, `activate::sync_visuals` on
@@ -75,11 +78,14 @@
 //!   (nothing under way, every wanted cell at rest and judged for now, the inputs the
 //!   same: centre, radii, the loaded cells' and the ring's counts and fades, the blocks'
 //!   revision, the overrides) returns after comparing them, without a pass over the cells;
-//!   the reported time covers both systems. A worker's fit is taken only while it is for
-//!   the centre and reach judged now. Going indoors
-//!   or turning the distant LOD off hides everything at once and despawns it over the next
-//!   frames, in the bounded slices the loaded cells use (`world::despawn_dying`); a travel
-//!   or another worldspace drops everything at once (behind the loading screen).
+//!   the reported time covers both systems. A cell that waits for another's crossfade
+//!   ([`rebuild_waits_for_credit`]) is planned once and then only when something its plan
+//!   reads changes; while that crossfade is all that is left to do, a frame with the same
+//!   inputs only moves it on. A worker's fit is taken only while it is for the centre and
+//!   reach judged now. Going indoors or turning the distant LOD off hides everything at once
+//!   and despawns it over the next frames, in the bounded slices the loaded cells use
+//!   (`world::despawn_dying`); a travel or another worldspace drops everything at once
+//!   (behind the loading screen).
 //! - **Fades** ([`distant_range`], [`fade_distant`]): a distant cell in a square drawn by
 //!   a loaded or ring cell draws the complement of that cell's fade step (the same
 //!   references in full) and is held at rest as the ring's cells are (`full_detail::hand_off`),
@@ -119,6 +125,7 @@ use crate::emittance::EmittanceState;
 use crate::fade::{self, Fading};
 use crate::full_detail::{self, covered, fades_out, hand_off, steps, FullDetailRing, Grid};
 use crate::graphics::Graphics;
+use crate::kept_exterior::{Crossing, Kept};
 use crate::lod::{BlockContents, LodState};
 use crate::world::{self, SpawnMode, StreamStats, Streamer, WorldData, WorldRoot};
 use bevy::camera::visibility::VisibilityRange;
@@ -638,6 +645,48 @@ impl Old {
     }
 }
 
+/// The full models of one drawn cell with their triangles, and the sum: the budget is read
+/// from every cell alive several times a frame ([`DistantState::budget`]). A cell's models
+/// are fixed once it is built; only a model override takes one out ([`hide_overridden`]).
+#[derive(Debug)]
+struct Retained {
+    by_ref: HashMap<u32, u64>,
+    triangles: u64,
+}
+
+impl From<HashMap<u32, u64>> for Retained {
+    fn from(by_ref: HashMap<u32, u64>) -> Self {
+        Self { triangles: by_ref.values().sum(), by_ref }
+    }
+}
+
+impl Retained {
+    fn remove(&mut self, r: &u32) {
+        self.triangles -= self.by_ref.remove(r).unwrap_or(0);
+    }
+}
+
+/// What a queued cell was planned from when it had to wait for the predecessor credit
+/// ([`rebuild_waits_for_credit`]). While another cell holds the credit and all of this is
+/// the same, planning it again would only find that it still waits. The rest a plan reads
+/// changes with an override alone, which forgets the wait ([`mark_overridden`]).
+#[derive(Debug)]
+struct CreditWait {
+    list: Arc<CellList>,
+    now: Stamp,
+    segment: Option<bool>,
+    /// The game runs (references disabled at the start are drawn too).
+    simulated: bool,
+    /// Its smallest refused model fits in the budget's room ([`rebuild_unneeded`]).
+    refused_fits: bool,
+}
+
+impl PartialEq for CreditWait {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.list, &o.list) && (self.now, self.segment, self.simulated, self.refused_fits) == (o.now, o.segment, o.simulated, o.refused_fits)
+    }
+}
+
 /// One drawn distant cell.
 #[derive(Debug)]
 pub struct CellState {
@@ -650,6 +699,12 @@ pub struct CellState {
     under: bool,
     /// What it drew of each reference.
     plan: HashMap<u32, Choice>,
+    /// Valid only for this cell's unchanged plan. Model overrides invalidate
+    /// this in `mark_overridden`; replacing the cell drops it.
+    credit_wait: Option<CreditWait>,
+    /// The triangles that rebuild asks for beyond those of its full models now
+    /// ([`leaves_room`]).
+    asks_more: u64,
     /// What its plan was judged for, and its block's answer then.
     stamp: Stamp,
     segment: Option<bool>,
@@ -658,7 +713,7 @@ pub struct CellState {
     /// The model override of one of its references came or went: judged again.
     dirty: bool,
     /// The triangles of each of its full models ([`Budget`]).
-    full_of: HashMap<u32, u64>,
+    full_of: Retained,
     /// The smallest full model refused for the budget, if any ([`Choice::Budget`]).
     refused_min: Option<u64>,
     /// The cell it replaces, until this one rests.
@@ -684,7 +739,7 @@ struct Applied {
 
 impl CellState {
     fn full_tris(&self) -> u64 {
-        self.full_of.values().sum()
+        self.full_of.triangles
     }
 }
 
@@ -760,6 +815,7 @@ struct Settle {
     ring_moving: bool,
     overrides: usize,
     blocks: u64,
+    simulated: bool,
 }
 
 /// A budget fit running on a worker ([`fit_budget`]'s answer), with the centre and reach
@@ -819,6 +875,9 @@ pub struct DistantState {
     /// returns at once ([`stream`]); `fade_dirty`: the ranges may need giving again.
     quiet: bool,
     settled: Settle,
+    /// All that was left to do last frame was the crossfade of the cell holding `credit`
+    /// ([`one_fade_left`]): a frame with the same inputs only moves it on.
+    one_fade: bool,
     /// Why the last full pass was not `quiet` ([`DistantState::busy_reason`]).
     why_busy: &'static str,
     fade_dirty: bool,
@@ -833,9 +892,64 @@ pub struct DistantState {
     pub stats: DistantStats,
     /// The last reach that was on (the exit summary is logged only then).
     used: Option<i32>,
+    /// What the cells hang under, hidden as one indoors ([`DistantState::hide`]).
+    kept: Kept,
+}
+
+/// Whether the distant objects are kept hidden indoors behind a seamless door.
+/// `NVF_KEEP_DISTANT_OBJECTS=0` drops them at the door and builds them again on the way out,
+/// as before, to compare.
+fn keep_objects() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_KEEP_DISTANT_OBJECTS").map_or(true, |v| v.trim() != "0"))
 }
 
 impl DistantState {
+    /// Indoors through a seamless door: the cells are hidden, not dropped, with their lists and
+    /// what is still being spawned, and wait for the way back out ([`stream`] leaves them
+    /// alone). A travel, another worldspace, the row switched off and memory running short
+    /// ([`remove_hidden`]) still drop them.
+    pub(crate) fn hide(&mut self, commands: &mut Commands, crossing: Crossing) {
+        if !keep_objects() || !crossing.follows(self.world, self.travels) {
+            return;
+        }
+        self.kept.hide(commands);
+        if self.kept.hidden() {
+            self.travels = crossing.travels;
+        }
+    }
+
+    /// Outdoors again through a seamless door, under `root`, in cell `at`: what
+    /// [`DistantState::hide`] hid is drawn again. The next frame checks the cover once.
+    /// Cells out of reach there, by another door, go without the
+    /// fade: they were never seen from here.
+    pub(crate) fn show(&mut self, commands: &mut Commands, root: Entity, crossing: Crossing, at: Grid) {
+        if !self.kept.hidden() || !crossing.follows(self.world, self.travels) {
+            return;
+        }
+        self.travels = crossing.travels;
+        self.settled.travels = crossing.travels;
+        // Staging again can replace the squares covering us without changing their
+        // counts. No outdoor centre can match until stream checks the hand-off.
+        self.settled.centre = None;
+        self.kept.show(commands, root);
+        let load = self.reach;
+        let far: Vec<Grid> = self.cells.keys().filter(|&&c| fades_out(steps(c, at), load, false)).copied().collect();
+        for c in far {
+            if let Some(s) = self.cells.remove(&c) {
+                self.retire_cell(commands, s);
+            }
+            self.rebuild.remove(&c);
+            self.quiet = false;
+        }
+        self.release_credit();
+    }
+
+    /// Whether anything is drawn, being spawned or listed.
+    fn holds_any(&self) -> bool {
+        !(self.cells.is_empty() && self.spawning.is_empty() && self.listing.is_empty() && self.listed.is_empty())
+    }
+
     fn idle(&self) -> bool {
         self.reach == 0 && self.cells.is_empty() && self.spawning.is_empty() && self.dying.is_empty() && self.listing.is_empty() && self.listed.is_empty()
     }
@@ -845,9 +959,10 @@ impl DistantState {
     /// at rest and nothing under way (`quiet`, the state in which [`stream`] returns at
     /// once). The benchmark's settings sweep waits for it before it measures (#5229). The
     /// frame a change of the row reaches [`stream`] is the first that can say otherwise, so a
-    /// reader waits a frame or two after a change before trusting it.
+    /// reader waits a frame or two after a change before trusting it. Kept hidden indoors
+    /// ([`Self::hide`]) nothing goes on either, once what was dropped is despawned.
     pub fn at_rest(&self) -> bool {
-        self.idle() || (self.reach > 0 && self.quiet)
+        self.idle() || (self.reach > 0 && self.quiet) || (self.kept.hidden() && self.dying.is_empty())
     }
 
     /// What keeps the distant objects from [`Self::at_rest`], in a few words; `None` at rest.
@@ -886,6 +1001,9 @@ impl DistantState {
         self.want_for = None;
         self.cells_rev += 1;
         self.quiet = false;
+        if at_once {
+            self.kept.remove(commands);
+        }
     }
 
     /// The triangle budget's parts, read from the cells alive now ([`Budget`]).
@@ -923,6 +1041,17 @@ impl DistantState {
             }
         }
     }
+}
+
+/// Drop the distant objects kept hidden indoors ([`DistantState::hide`]), if there are any,
+/// over the next frames.
+pub(crate) fn remove_hidden(world: &mut World) {
+    if !world.get_resource::<DistantState>().is_some_and(|st| st.kept.hidden() && st.holds_any()) {
+        return;
+    }
+    world.resource_scope(|world, mut st: Mut<DistantState>| st.clear(&mut world.commands(), false));
+    world.flush();
+    info!("distant objects: the cells kept hidden indoors are removed to free memory");
 }
 
 /// What a re-judge scan's lap is for: the blocks' revision, the stamp judged now, the
@@ -988,11 +1117,13 @@ fn plan_cell(list: &CellList, c: Grid, centre: Grid, ratios: &[f32], segment: Op
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let d = Vec2::new(e.p.position[0], e.p.position[1]).distance(p);
             if skip(e) {
                 return (i, Choice::Skipped);
             }
-            let was_full = before.and_then(|b| b.get(&e.p.form_id)) == Some(&Choice::Full);
+            let d = Vec2::new(e.p.position[0], e.p.position[1]).distance(p);
+            // What was drawn before matters only within the hysteresis below the size cut:
+            // few references are there, so few are looked up.
+            let was_full = size_passes(e.radius, d, ratio, true) && !size_passes(e.radius, d, ratio, false) && before.and_then(|b| b.get(&e.p.form_id)) == Some(&Choice::Full);
             (i, choose(Judge { flagged: e.flagged, has_lod: e.lod.is_some(), radius: e.radius }, segment, d, ratio, was_full))
         })
         .collect()
@@ -1033,6 +1164,50 @@ pub fn rebuild_waits_for_credit(c: Grid, credit: Option<Grid>, prev_tris: u64, h
     prev_tris > 0 && has_full && credit.is_some_and(|held| held != c)
 }
 
+/// The triangles the full models of a plan ask for, each counted as the fit counts it
+/// ([`candidates`]: [`UNKNOWN_TRIANGLES`] for one not drawn so far).
+fn plan_tris(list: &CellList, plan: &[(usize, Choice)], tris_of: &HashMap<String, u64>) -> u64 {
+    plan.iter().filter(|(_, ch)| *ch == Choice::Full).map(|&(i, _)| tris_of.get(&list.entries[i].full).copied().unwrap_or(UNKNOWN_TRIANGLES)).sum()
+}
+
+/// Whether a queued cell asking for `asks_more` triangles beyond those it has may be built
+/// before the waiting cells ahead of it, which ask for `ahead`: only where the budget has
+/// room for both, else it would take what a nearer cell gets once the credit is free
+/// [design].
+fn leaves_room(b: Budget, ahead: u64, asks_more: u64) -> bool {
+    ahead == 0 || asks_more == 0 || b.total() + ahead + asks_more <= FULL_TRIANGLE_BUDGET
+}
+
+/// Whether a queued cell planned before still waits while another holds the credit: always
+/// with full models of its own ([`rebuild_waits_for_credit`]), else until it leaves room
+/// for the `ahead` triangles of the cells waiting before it ([`leaves_room`]). Then its own
+/// are added to them.
+fn still_waits(s: &CellState, budget: Budget, ahead: &mut u64) -> bool {
+    let waits = s.full_tris() > 0 || !leaves_room(budget, *ahead, s.asks_more);
+    if waits {
+        *ahead += s.asks_more;
+    }
+    waits
+}
+
+/// Whether queued cell `c`, just planned with full models of `asks` triangles in all, waits
+/// for the credit or behind cells that do, by the rules of [`still_waits`]; then it stays
+/// queued with `wait` and what it asks for.
+fn queue_waits(st: &mut DistantState, c: Grid, wait: CreditWait, has_full: bool, asks: u64, budget: Budget, ahead: &mut u64) -> bool {
+    let prev_tris = st.cells.get(&c).map_or(0, CellState::full_tris);
+    let asks_more = asks.saturating_sub(prev_tris);
+    if !rebuild_waits_for_credit(c, st.credit, prev_tris, has_full) && leaves_room(budget, *ahead, asks_more) {
+        return false;
+    }
+    if let Some(s) = st.cells.get_mut(&c) {
+        s.credit_wait = Some(wait);
+        s.asks_more = asks_more;
+    }
+    *ahead += asks_more;
+    st.rebuild.insert(c);
+    true
+}
+
 /// The model (path, alternate textures) a planned reference draws.
 fn model_of(e: &Entry, ch: Choice) -> Option<(&str, &[AltTexture])> {
     match ch {
@@ -1068,6 +1243,15 @@ pub fn stream(
     (children, refs): (Query<&Children>, Query<&nvf_play::RefVisual>),
 ) {
     let st = &mut *state;
+    // Indoors behind a seamless door the cells wait as they are, hidden, unless their row is
+    // switched off.
+    if st.kept.hidden() && streamer.interior.is_some() && (st.world, st.travels) == (world.world, streamer.travels) {
+        if graphics.distant_objects.reach() == 0 && st.holds_any() {
+            st.clear(&mut commands, false);
+        }
+        world::despawn_dying(&mut commands, &mut st.dying, &children);
+        return;
+    }
     let reach = if lod.enabled { graphics.distant_objects.reach() } else { 0 };
     if reach == 0 && st.idle() {
         return;
@@ -1094,15 +1278,19 @@ pub fn stream(
         ring_moving: ring.cells.values().any(|s| !s.full()),
         overrides: streamer.model_overrides.len(),
         blocks: blocks.rev(),
+        simulated: sim.is_some(),
     };
     // Model overrides that came or went (one pass over the overrides, every frame).
     let changed = override_changes(&st.overrides_seen, &streamer.model_overrides);
-    if st.quiet && st.settled == settle && changed.is_empty() {
+    let fading = streamer.fade_secs > 0.0;
+    let rate = if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 };
+    if st.settled == settle && changed.is_empty() && (st.quiet || (st.one_fade && advance_one_fade(st, rate))) {
         st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
         return;
     }
     st.settled = settle;
     st.quiet = false;
+    st.one_fade = false;
     st.fade_dirty = true;
     world::despawn_dying(&mut commands, &mut st.dying, &children);
     let travelled = st.world != world.world || st.travels != streamer.travels;
@@ -1127,7 +1315,6 @@ pub fn stream(
     }
     let Some(centre) = centre else { return };
     let Ok(root) = root.single() else { return };
-    let fading = streamer.fade_secs > 0.0;
     let cover = |c: &Grid| (streamer.loaded.contains_key(c) || ring.cells.contains_key(c)).then(|| scenery_level(streamer.cell_level(*c), &ring.cells, *c));
     let cover_full = |c: &Grid| (streamer.loaded.contains_key(c) && !streamer.fades.contains_key(c)) || ring.cells.get(c).is_some_and(|s| s.full());
 
@@ -1151,7 +1338,7 @@ pub fn stream(
         reach,
         shrank,
         fading,
-        rate: if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 },
+        rate,
         clamp_reach: if reach > 0 { reach } else { st.fade_reach },
     };
     advance_cells(&mut commands, st, &frame, &want, &cover, &cover_full);
@@ -1246,12 +1433,14 @@ pub fn stream(
     let skip = |e: &Entry| streamer.model_overrides.contains_key(&e.p.form_id) || !full_detail::drawn_for_enable_state(e.enabled, e.p.deleted(), simulated);
     let mut waiting = 0usize;
     let mut stopped = false;
+    // The triangles asked for by the cells of this queue that wait for the credit or behind
+    // one that does.
+    let mut ahead = 0u64;
     for (c, replaces) in todo {
         if (progressed && Instant::now() >= deadline) || waiting >= PREFETCH_CELLS {
             stopped = true;
             break;
         }
-        progressed = true;
         // Nearest first: a cell waits for its list.
         let Some(list) = st.listed.get(&c).cloned() else {
             if replaces {
@@ -1264,29 +1453,36 @@ pub fn stream(
             break;
         };
         let segment = blocks.segment(c);
+        let room = FULL_TRIANGLE_BUDGET.saturating_sub(budget.total());
+        let wait = CreditWait { list: list.clone(), now, segment, simulated, refused_fits: st.cells.get(&c).is_some_and(|s| s.refused_min.is_some_and(|m| m <= room)) };
+        if replaces && st.credit.is_some_and(|held| held != c) && st.cells.get(&c).is_some_and(|s| s.credit_wait.as_ref() == Some(&wait) && still_waits(s, budget, &mut ahead)) {
+            // Still waiting, nothing to plan: it stays queued, and the frame's one item past
+            // the deadline is left for a cell with work.
+            continue;
+        }
+        progressed = true;
         let before = if replaces { st.cells.get(&c).map(|s| &s.plan) } else { None };
         let plan = plan_cell(&list, c, judged, &st.ratios, segment, before, &skip);
         if replaces {
             st.rebuild.remove(&c);
             // The same planned set, and no model refused for the budget that fits in the
             // remaining room now (read from the live budget, after earlier cells spawned).
-            let room = FULL_TRIANGLE_BUDGET.saturating_sub(budget.total());
             let same = st.cells.get(&c).is_some_and(|s| rebuild_unneeded(&drawn_set(&list, &plan), &s.plan, s.refused_min, room));
             if same {
                 if let Some(s) = st.cells.get_mut(&c) {
                     s.stamp = now;
                     s.segment = segment;
                     s.dirty = false;
+                    s.credit_wait = None;
                 }
                 continue;
             }
             // Wait for the predecessor credit if another cell holds it: rebuilding a
             // cell that carries full models without credit could drop its own models near
-            // the budget cap.
-            let prev_tris = st.cells.get(&c).map_or(0, CellState::full_tris);
+            // the budget cap. A cell behind one that waits leaves it room there too.
             let has_full = plan.iter().any(|&(_, ch)| ch == Choice::Full);
-            if rebuild_waits_for_credit(c, st.credit, prev_tris, has_full) {
-                st.rebuild.insert(c);
+            let asks = plan_tris(&list, &plan, &st.tris_of);
+            if queue_waits(st, c, wait, has_full, asks, budget, &mut ahead) {
                 continue;
             }
         }
@@ -1301,7 +1497,8 @@ pub fn stream(
         }
         let origin = cell_origin(c);
         let entity = commands.spawn((Name::new(format!("Distant cell {},{}", c.0, c.1)), DistantCell { grid: c }, nvf_play::DrawOnlyCell, Transform::from_translation(origin), Visibility::Hidden)).id();
-        commands.entity(root).add_child(entity);
+        let holder = st.kept.under(&mut commands, root, "Distant objects");
+        commands.entity(holder).add_child(entity);
         let mut sp = CellSpawn { entity, grid: c, replaces, list, plan, next: 0, later: Vec::new(), origin, stamp: now, segment, drawn: HashMap::new(), full_of: HashMap::new(), refused_min: None, dirty: false };
         spawn_refs(&mut commands, &ctx, st, &mut sp, &mut budget, deadline, &mut models, &mut emittance);
         if sp.done() {
@@ -1321,6 +1518,7 @@ pub fn stream(
     // now, so the next frames with the same inputs need do nothing.
     let busy = stopped || settle.ring_moving || settle.loaded_fading || waiting > 0;
     st.quiet = layer_quiet(st, busy, &want, now, &blocks);
+    st.one_fade = one_fade_left(st, busy, &want, now, &blocks);
     if !st.quiet {
         st.why_busy = busy_reason(st, (stopped, settle.ring_moving, settle.loaded_fading, waiting), &want, now, &blocks);
     }
@@ -1457,18 +1655,50 @@ fn rejudge(commands: &mut Commands, st: &mut DistantState, now: Stamp, blocks: &
 /// and judged for now ([`cell_settled`]). Cells being despawned only wait for the next
 /// frames' bounded slices (`world::despawn_dying`, run by every frame that is not quiet).
 fn layer_quiet(st: &DistantState, busy: bool, want: &[Grid], now: Stamp, blocks: &BlockContents) -> bool {
-    let scan_key = ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev };
     !busy
-        && scan_complete(st, scan_key)
-        && st.spawning.is_empty()
+        && nothing_under_way(st, now, blocks)
         && st.rebuild.is_empty()
-        && st.listing.is_empty()
-        && st.dying.is_empty()
-        && st.fitting.is_none()
-        && !st.fit_wanted
-        && !st.lists_changed
         && want.iter().all(|c| st.cells.contains_key(c))
         && st.cells.iter().all(|(c, s)| cell_settled(s, now, blocks.segment(*c)))
+}
+
+/// The re-judge scan through a whole lap for the blocks, stamp, reach and cells now, and no
+/// spawn, list, despawn or fit waited for.
+fn nothing_under_way(st: &DistantState, now: Stamp, blocks: &BlockContents) -> bool {
+    let scan_key = ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev };
+    scan_complete(st, scan_key) && st.spawning.is_empty() && st.listing.is_empty() && st.dying.is_empty() && st.fitting.is_none() && !st.fit_wanted && !st.lists_changed
+}
+
+/// Whether nothing is left to do after this frame ([`stream`]) until the rebuilt cell
+/// holding the predecessor credit has faded in: as for [`layer_quiet`], but that cell is
+/// crossfading and the queued ones, at rest, were all planned and wait for its credit
+/// ([`CreditWait`]). Every wanted cell has its list too, so none would be started.
+fn one_fade_left(st: &DistantState, busy: bool, want: &[Grid], now: Stamp, blocks: &BlockContents) -> bool {
+    let Some(credit) = st.credit.filter(|_| !busy) else { return false };
+    nothing_under_way(st, now, blocks)
+        && want.iter().all(|c| st.cells.contains_key(c) && st.listed.contains_key(c))
+        && st.cells.iter().all(|(c, s)| {
+            if *c == credit {
+                s.old.is_some() && !s.under && !s.leaving
+            } else if st.rebuild.contains(c) {
+                s.credit_wait.is_some() && (s.level >= 1.0 || s.under) && !s.leaving && s.old.is_none()
+            } else {
+                cell_settled(s, now, blocks.segment(*c))
+            }
+        })
+}
+
+/// A frame of the one crossfade left ([`one_fade_left`]): what [`advance_cells`] would do.
+/// False, with nothing done, for the frame the cell comes to rest in: that one takes the
+/// whole way, in which its predecessor goes and the next cell gets the credit.
+fn advance_one_fade(st: &mut DistantState, rate: f32) -> bool {
+    let Some(s) = st.credit.and_then(|c| st.cells.get_mut(&c)) else { return false };
+    let level = s.level + rate;
+    if level < 1.0 {
+        s.level = level;
+        return true;
+    }
+    false
 }
 
 /// The first part of [`layer_quiet`] that does not hold, in a few words; `busy` is the
@@ -1703,9 +1933,11 @@ fn mark_refused(st: &mut DistantState, room: u64) {
 }
 
 /// Mark the drawn cells and the cells being spawned that hold one of `changed` (their
-/// override came or went): judged again.
+/// override came or went): judged again. A wait for the credit is forgotten in every cell:
+/// a queued cell's new list may hold one that its present drawing does not.
 fn mark_overridden(st: &mut DistantState, changed: &HashSet<u32>) {
     for s in st.cells.values_mut() {
+        s.credit_wait = None;
         if changed.iter().any(|r| s.plan.contains_key(r)) {
             s.dirty = true;
         }
@@ -1872,7 +2104,7 @@ fn finish(commands: &mut Commands, st: &mut DistantState, c: Grid, sp: CellSpawn
         }
         if fading && crossfade {
             let drawn = prev.plan.iter().filter(|(_, c)| c.drawn()).map(|(r, _)| *r).collect();
-            old = Some(Old { entity: prev.entity, full_of: prev.full_of, drawn });
+            old = Some(Old { entity: prev.entity, full_of: prev.full_of.by_ref, drawn });
         } else {
             st.retire(commands, prev.entity);
             level = 1.0;
@@ -1899,11 +2131,13 @@ fn finish(commands: &mut Commands, st: &mut DistantState, c: Grid, sp: CellSpawn
         leaving: false,
         under: false,
         plan: sp.drawn,
+        credit_wait: None,
+        asks_more: 0,
         stamp: sp.stamp,
         segment: sp.segment,
         flagged,
         dirty: sp.dirty,
-        full_of: sp.full_of,
+        full_of: sp.full_of.into(),
         refused_min: sp.refused_min,
         old,
         applied: None,
@@ -1960,6 +2194,9 @@ pub fn fade_distant(
             s.applied = None;
             st.fade_dirty = true;
         }
+    }
+    if state.kept.hidden() {
+        return;
     }
     let eye = camera.single().map(|g| crate::world::bevy_to_game(g.translation())).ok();
     if !state.fade_dirty && !(state.watch && state.eye_at != eye) {
@@ -2442,6 +2679,90 @@ pub(crate) mod tests {
         assert!(!st.is_full_drawn((5, 0), 10), "missing cell");
     }
 
+    /// Moving the one crossfade on by itself gives each frame the level the whole lifecycle
+    /// step gives, and leaves it the frame in which the cell comes to rest, its predecessor
+    /// goes and the credit is free.
+    #[test]
+    fn the_one_fade_left_ends_in_the_same_frame() {
+        let c = (4, 1);
+        let make = || {
+            let mut st = DistantState { credit: Some(c), reach: REACH_NEAR, ..default() };
+            let mut s = drawn_cell(100, Some(40));
+            s.level = 0.0;
+            st.cells.insert(c, s);
+            st
+        };
+        let world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &world);
+        for rate in [0.0005, 0.019, 0.125, 0.333, 0.5, 1.0, 2.0] {
+            let (mut whole, mut short) = (make(), make());
+            let frame = CellFrame { centre: (0, 0), inner: 2, reach: REACH_NEAR, shrank: false, fading: true, rate, clamp_reach: REACH_NEAR };
+            for n in 1.. {
+                assert!(n < 4096, "rate {rate}: comes to rest");
+                advance_cells(&mut commands, &mut whole, &frame, &[c], &|_| None, &|_| false);
+                assert_eq!(advance_one_fade(&mut short, rate), whole.credit.is_some(), "rate {rate}, frame {n}");
+                if whole.credit.is_none() {
+                    break;
+                }
+                assert_eq!(short.cells[&c].level.to_bits(), whole.cells[&c].level.to_bits(), "rate {rate}, frame {n}");
+                assert!(short.cells[&c].old.is_some() && whole.cells[&c].old.is_some());
+            }
+        }
+        assert!(!advance_one_fade(&mut DistantState::default(), 0.1), "no credit");
+    }
+
+    /// Only a crossfade with nothing else to do around it is waited for alone: any other
+    /// work, a queued cell not planned yet, another fade, or a list still to read keeps the
+    /// whole pass.
+    #[test]
+    fn one_fade_left_means_no_other_work() {
+        let (a, b, c) = ((4, 0), (5, 0), (6, 0));
+        let want = [a, b, c];
+        let now = Stamp::default();
+        let mut blocks = BlockContents::default();
+        let list = Arc::new(CellList::default());
+        let mut st = DistantState { reach: REACH_NEAR, credit: Some(a), ..default() };
+        for p in want {
+            st.cells.insert(p, drawn_cell(1, (p == a).then_some(1)));
+            st.listed.insert(p, list.clone());
+        }
+        st.cells.get_mut(&a).unwrap().level = 0.5;
+        st.rebuild.insert(b);
+        let waits = |st: &mut DistantState, w: bool| st.cells.get_mut(&b).unwrap().credit_wait = w.then(|| CreditWait { list: list.clone(), now, segment: None, simulated: true, refused_fits: false });
+        waits(&mut st, true);
+        st.scan_for = Some(ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev });
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "the scan not through");
+        st.scan_seen = want.len();
+        assert!(one_fade_left(&st, false, &want, now, &blocks));
+        assert!(!layer_quiet(&st, false, &want, now, &blocks), "but not quiet");
+        assert!(!one_fade_left(&st, true, &want, now, &blocks), "stopped, waiting for models or a cover fading");
+        waits(&mut st, false);
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a queued cell to plan");
+        waits(&mut st, true);
+        st.cells.get_mut(&c).unwrap().dirty = true;
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a cell to judge again, not queued yet");
+        st.cells.get_mut(&c).unwrap().dirty = false;
+        for p in [b, c] {
+            st.cells.get_mut(&p).unwrap().level = 0.8;
+            assert!(!one_fade_left(&st, false, &want, now, &blocks), "another fade");
+            st.cells.get_mut(&p).unwrap().level = 1.0;
+        }
+        st.fit_wanted = true;
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a fit to start");
+        st.fit_wanted = false;
+        st.listed.remove(&c);
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a list to read");
+        st.listed.insert(c, list.clone());
+        assert!(!one_fade_left(&st, false, &[a, b, c, (7, 0)], now, &blocks), "a wanted cell to draw");
+        st.cells.get_mut(&a).unwrap().under = true;
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a loaded cell came over it");
+        st.cells.get_mut(&a).unwrap().under = false;
+        assert!(one_fade_left(&st, false, &want, now, &blocks));
+        blocks.set_for_test((4, 0), 1);
+        assert!(!one_fade_left(&st, false, &want, now, &blocks), "a block came");
+    }
+
     /// The re-judge scan goes on where it stopped, in a stable order, so every cell is
     /// reached however short the frames; a fit for another centre or reach is not taken.
     #[test]
@@ -2806,7 +3127,7 @@ pub(crate) mod tests {
         st.cells.get_mut(&(10, 0)).unwrap().old = None;
         retry_refused(&mut st);
         assert!(!st.cells[&(9, 0)].dirty, "400,000 free: still too little for 500,000");
-        st.cells.get_mut(&(10, 0)).unwrap().full_of = HashMap::from([(1, 2_400_000)]);
+        st.cells.get_mut(&(10, 0)).unwrap().full_of = HashMap::from([(1, 2_400_000)]).into();
         retry_refused(&mut st);
         assert!(st.cells[&(9, 0)].dirty, "600,000 free: retried in the same frame");
     }
@@ -2861,6 +3182,8 @@ pub(crate) mod tests {
         assert_eq!(plan.iter().map(|p| p.1).collect::<Vec<_>>(), [Choice::Full, Choice::Small, Choice::Lod, Choice::Held]);
         let set = drawn_set(&list, &plan);
         assert_eq!(set.len(), 2);
+        assert_eq!(plan_tris(&list, &plan, &HashMap::new()), UNKNOWN_TRIANGLES, "the one full model, not drawn so far");
+        assert_eq!(plan_tris(&list, &plan, &HashMap::from([(list.entries[0].full.clone(), 120)])), 120);
         // The block not known yet: the flagged one waits.
         assert_eq!(plan_cell(&list, (8, 0), (0, 0), &[], None, None, &no_skip)[3].1, Choice::Unknown);
         // Its segment empty: drawn by size.
@@ -2873,6 +3196,46 @@ pub(crate) mod tests {
         assert_eq!(plan_cell(&list, (8, 0), (0, 0), &ratios, Some(true), Some(&before), &no_skip)[0].1, Choice::Full, "hysteresis");
     }
 
+    /// The plan looks up what was drawn before only within the hysteresis: it comes out as
+    /// when every reference is judged with it, for every earlier choice, size about both
+    /// cuts, flag, LOD model and block answer.
+    #[test]
+    fn the_previous_choice_only_matters_in_the_full_model_hysteresis_band() {
+        let base = Arc::new(BaseObject { form_id: 1, sig: *b"STAT", edid: None, model: None, world_model: None, world_alt_textures: vec![], worn_only: false, flags: 0, bounds: None });
+        let mut list = CellList::default();
+        let mut was = HashMap::new();
+        for prev in [Choice::Full, Choice::Budget, Choice::Lod, Choice::Skipped, Choice::Small] {
+            for radius in [0.0, 79.99, 80.0, 80.01, 99.99, 100.0, 100.01, f32::NAN, f32::INFINITY] {
+                for flagged in [false, true] {
+                    for lod in [false, true] {
+                        let id = list.entries.len() as u32;
+                        was.insert(id, prev);
+                        list.entries.push(Entry {
+                            p: Placement { form_id: id, sig: *b"REFR", flags: 0, base: Some(1), position: [10_000.0 + 0.5 * CELL_SIZE, 0.5 * CELL_SIZE, 0.0], rotation: [0.0; 3], scale: 1.0, enable_parent: None, open_by_default: false, teleport: false, emittance: None, imposter: false, primitive: false },
+                            base: base.clone(),
+                            full: String::new(),
+                            lod: lod.then(String::new),
+                            flagged,
+                            radius,
+                            enabled: true,
+                        });
+                    }
+                }
+            }
+        }
+        for seg in [None, Some(true), Some(false)] {
+            for prev in [None, Some(&was)] {
+                let skip = |e: &Entry| e.p.form_id % 17 == 3;
+                for (i, ch) in plan_cell(&list, (2, 0), (0, 0), &[], seg, prev, &skip) {
+                    let e = &list.entries[i];
+                    let was_full = prev.and_then(|b| b.get(&e.p.form_id)) == Some(&Choice::Full);
+                    let j = Judge { flagged: e.flagged, has_lod: e.lod.is_some(), radius: e.radius };
+                    assert_eq!(ch, if skip(e) { Choice::Skipped } else { choose(j, seg, 10_000.0, SIZE_RATIO, was_full) });
+                }
+            }
+        }
+    }
+
     /// A drawn cell for the lifecycle tests, with its full models' triangles and those of
     /// the cell it replaces.
     fn drawn_cell(full_tris: u64, old: Option<u64>) -> CellState {
@@ -2882,16 +3245,66 @@ pub(crate) mod tests {
             leaving: false,
             under: false,
             plan: HashMap::new(),
+            credit_wait: None,
+            asks_more: 0,
             stamp: Stamp::default(),
             segment: None,
             flagged: false,
             dirty: false,
-            full_of: HashMap::from([(1, full_tris)]),
+            full_of: HashMap::from([(1, full_tris)]).into(),
             refused_min: None,
             old: old.map(|t| Old { entity: Entity::PLACEHOLDER, full_of: HashMap::from([(1, t)]), drawn: HashSet::from([1]) }),
             applied: None,
             old_applied: None,
             extent: None,
+        }
+    }
+
+
+    /// Near the triangle cap a cell behind one that waits for the credit goes first only
+    /// where the budget has room for both, the same with time left in the frame (both planned
+    /// in it) and with the time spent (the nearer one planned a frame earlier and passed over).
+    #[test]
+    fn a_cell_behind_a_waiting_one_leaves_it_its_triangles() {
+        let (holder, near, far) = ((4, 0), (5, 0), (6, 0));
+        let list = Arc::new(CellList::default());
+        let wait = || CreditWait { list: list.clone(), now: Stamp::default(), segment: None, simulated: true, refused_fits: false };
+        // The near cell draws 40 triangles and asks for 140, the far one has none and asks
+        // for 100: each wants 100 more.
+        for (room, far_waits) in [(100, true), (199, true), (200, false)] {
+            for time_left in [true, false] {
+                let mut st = DistantState { credit: Some(holder), ..default() };
+                st.cells.insert(holder, drawn_cell(FULL_TRIANGLE_BUDGET - 60 - room, Some(20)));
+                st.cells.insert(near, drawn_cell(40, None));
+                st.cells.insert(far, drawn_cell(0, None));
+                let budget = st.budget();
+                assert_eq!(FULL_TRIANGLE_BUDGET - budget.total(), room);
+                let mut ahead = 0;
+                assert!(queue_waits(&mut st, near, wait(), true, 140, budget, &mut ahead), "the credit is the holder's");
+                if !time_left {
+                    ahead = 0;
+                    assert!(still_waits(&st.cells[&near], budget, &mut ahead), "passed over in the next frame");
+                }
+                assert_eq!(ahead, 100);
+                assert_eq!(queue_waits(&mut st, far, wait(), true, 100, budget, &mut ahead), far_waits, "room {room}, time left {time_left}");
+                assert!(st.rebuild.contains(&near) && st.rebuild.contains(&far) == far_waits);
+                if far_waits {
+                    let mut ahead = 0;
+                    assert!(still_waits(&st.cells[&near], budget, &mut ahead) && still_waits(&st.cells[&far], budget, &mut ahead), "and in the frames after");
+                    assert_eq!(ahead, 200, "a third cell leaves room for both");
+                    assert!(!still_waits(&st.cells[&far], Budget { retained: budget.retained - 100, ..budget }, &mut 100), "until there is room for both");
+                }
+                // The holder rests: the near cell is next and what it asks for fits, which it
+                // would not have after the far one.
+                st.cells.get_mut(&holder).unwrap().old = None;
+                st.release_credit();
+                let budget = st.budget();
+                assert!(!queue_waits(&mut st, near, wait(), true, 140, budget, &mut 0));
+                assert!(admits(budget, 40, 140, FULL_TRIANGLE_BUDGET));
+                if room == 100 {
+                    assert!(!admits(Budget { reserved: 100, ..budget }, 40, 140, FULL_TRIANGLE_BUDGET));
+                }
+            }
         }
     }
 
@@ -2914,13 +3327,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// A cell waiting for the credit is planned again as soon as anything its plan reads is
+    /// another: its list (also an equal one read again), the centre, the ratios, its block's
+    /// answer, the game running, room for a refused model; and after any override's change.
+    #[test]
+    fn a_wait_for_the_credit_ends_with_each_input_of_the_plan() {
+        let list = Arc::new(CellList::default());
+        let now = Stamp { centre: (1, 2), ratios: 7 };
+        let wait = || CreditWait { list: list.clone(), now, segment: Some(true), simulated: false, refused_fits: true };
+        assert!(wait() == wait());
+        assert!(wait() != CreditWait { list: Arc::new(CellList::default()), ..wait() });
+        assert!(wait() != CreditWait { now: Stamp { centre: (1, 3), ..now }, ..wait() });
+        assert!(wait() != CreditWait { now: Stamp { ratios: 8, ..now }, ..wait() });
+        assert!(wait() != CreditWait { segment: Some(false), ..wait() });
+        assert!(wait() != CreditWait { segment: None, ..wait() });
+        assert!(wait() != CreditWait { simulated: true, ..wait() });
+        assert!(wait() != CreditWait { refused_fits: false, ..wait() });
+        let mut st = DistantState::default();
+        let mut s = drawn_cell(10, None);
+        s.credit_wait = Some(wait());
+        st.cells.insert((8, 2), s);
+        mark_overridden(&mut st, &HashSet::from([9]));
+        assert!(st.cells[&(8, 2)].credit_wait.is_none());
+        assert!(!st.cells[&(8, 2)].dirty, "it draws nothing of that reference: only planned again");
+    }
+
+    /// An override takes its reference's triangles out of the cell's sum, once, and one of a
+    /// reference without a full model takes none.
+    #[test]
+    fn a_repeated_override_releases_only_its_own_triangles_once() {
+        let mut s = drawn_cell(0, Some(10));
+        s.full_of = HashMap::from([(1, 800), (2, 500), (3, 0)]).into();
+        let mut st = DistantState::default();
+        st.cells.insert((5, 0), s);
+        assert_eq!(st.budget().total(), 1310);
+        for id in [2, 2, 3, 7] {
+            st.cells.get_mut(&(5, 0)).unwrap().full_of.remove(&id);
+            assert_eq!(st.budget(), Budget { retained: 800, reserved: 0, fading: 10 });
+        }
+        st.cells.remove(&(5, 0));
+        assert_eq!(st.budget().total(), 0);
+    }
+
     /// The budget equals the sum over the cells alive at every step of a lifecycle: a cell
     /// spawning reserves, a cancelled one gives its share back by leaving, a finished one
     /// retains, a rebuilt one's predecessor counts as fading until it rests, a retired one
     /// counts no more. Nothing is left over once every cell is gone.
     #[test]
     fn the_budget_is_the_sum_over_the_cells_alive() {
-        let sum = |st: &DistantState| -> u64 { st.cells.values().map(|s| s.full_tris() + s.old.as_ref().map_or(0, Old::share)).sum::<u64>() + st.spawning.values().map(|s| s.full_of.values().sum::<u64>()).sum::<u64>() };
+        let sum = |st: &DistantState| -> u64 { st.cells.values().map(|s| s.full_of.by_ref.values().sum::<u64>() + s.old.as_ref().map_or(0, Old::share)).sum::<u64>() + st.spawning.values().map(|s| s.full_of.values().sum::<u64>()).sum::<u64>() };
         let world = World::new();
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let mut commands = Commands::new(&mut queue, &world);
@@ -2963,6 +3418,88 @@ pub(crate) mod tests {
         st.cells.insert((12, 0), drawn_cell(0, None));
         st.clear(&mut commands, true);
         assert!(st.dying.is_empty() && st.cells.is_empty(), "a travel: everything at once");
+    }
+
+    /// Distant objects drawn in `world` at `travels` under `root`, with cells at rest at
+    /// `grids` and nothing under way; the entity they hang under, and theirs.
+    pub(crate) fn drawn_at(commands: &mut Commands, root: Entity, (world, travels): (u32, u64), grids: &[Grid]) -> (DistantState, Entity, Vec<Entity>) {
+        let mut st = DistantState { reach: REACH_NEAR, world, travels, settled: Settle { world, travels, ..default() }, quiet: true, ..default() };
+        let holder = st.kept.under(commands, root, "Distant objects");
+        let mut cells = Vec::new();
+        for &grid in grids {
+            let entity = commands.spawn((DistantCell { grid }, Transform::default(), Visibility::Inherited, ChildOf(holder))).id();
+            st.cells.insert(grid, CellState { entity, ..drawn_cell(0, None) });
+            cells.push(entity);
+        }
+        (st, holder, cells)
+    }
+
+    /// Whether the distant objects wait hidden indoors, with cells drawn.
+    pub(crate) fn waits(st: &DistantState) -> bool {
+        st.kept.hidden() && !st.cells.is_empty()
+    }
+
+    #[test]
+    fn the_first_outdoor_frame_checks_cover_even_at_the_same_centre() {
+        let mut w = World::new();
+        let root = w.spawn_empty().id();
+        let (mut st, ..) = drawn_at(&mut w.commands(), root, (7, 1), &[(5, 0)]);
+        st.settled.centre = Some((0, 0));
+        let same_counts = Settle { travels: 3, ..st.settled };
+        st.hide(&mut w.commands(), Crossing { world: 7, travels: 2 });
+        st.show(&mut w.commands(), root, Crossing { world: 7, travels: 3 }, (0, 0));
+        assert_ne!(st.settled, same_counts);
+    }
+
+    /// Behind a seamless door the distant objects wait hidden and give no ranges, and are
+    /// drawn again on the way out: at rest still by the same door, without the cells out of
+    /// reach by another. A travel in between or memory running short drops them.
+    #[test]
+    fn the_distant_objects_wait_hidden_behind_a_seamless_door() {
+        fn with(w: &mut World, f: impl FnOnce(&mut DistantState, &mut Commands)) {
+            w.resource_scope(|w, mut st: Mut<DistantState>| f(&mut st, &mut w.commands()));
+            w.flush();
+        }
+        let at = |travels: u64| Crossing { world: 7, travels };
+        let mut w = World::new();
+        w.insert_resource(test_streamer());
+        w.init_resource::<FullDetailRing>();
+        let root = w.spawn_empty().id();
+        let (st, holder, cells) = drawn_at(&mut w.commands(), root, (7, 1), &[(5, 0), (-5, 0)]);
+        w.flush();
+        w.insert_resource(st);
+        let mesh = w.spawn((MeshMaterial3d::<nvf_assets::NifMaterial>(Handle::default()), Transform::default(), ChildOf(cells[0]))).id();
+        let fade = w.register_system(fade_distant);
+        // In, on into the next room, and out by the same door.
+        with(&mut w, |st, c| st.hide(c, at(2)));
+        with(&mut w, |st, c| st.hide(c, at(3)));
+        w.resource_mut::<DistantState>().fade_dirty = true;
+        w.run_system(fade).unwrap();
+        assert!(waits(w.resource::<DistantState>()) && w.resource::<DistantState>().at_rest());
+        assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Hidden));
+        assert!(w.get::<VisibilityRange>(mesh).is_none(), "hidden: no ranges given");
+        with(&mut w, |st, c| st.show(c, root, at(4), (0, 0)));
+        w.run_system(fade).unwrap();
+        assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Inherited));
+        assert!(w.get::<VisibilityRange>(mesh).is_some(), "given on the way out");
+        let st = w.resource::<DistantState>();
+        assert_eq!((st.cells.len(), st.quiet, st.travels, st.settled.travels), (2, true, 4, 4), "as they were");
+        // Out by a door seven cells further east.
+        with(&mut w, |st, c| st.hide(c, at(5)));
+        with(&mut w, |st, c| st.show(c, root, at(6), (7, 0)));
+        let st = w.resource::<DistantState>();
+        assert!(st.cells.contains_key(&(5, 0)) && !st.cells.contains_key(&(-5, 0)) && !st.quiet);
+        assert_eq!((st.dying.as_slice(), w.get::<Visibility>(cells[1])), (&cells[1..], Some(&Visibility::Hidden)), "hidden and despawned over the next frames");
+        // Memory runs short indoors.
+        with(&mut w, |st, c| st.hide(c, at(7)));
+        remove_hidden(&mut w);
+        let st = w.resource::<DistantState>();
+        assert!(st.cells.is_empty() && st.dying.len() == 2 && !st.at_rest());
+        // A travel in between: not shown, and the frame's clear drops them.
+        with(&mut w, |st, c| st.show(c, root, at(9), (0, 0)));
+        assert!(w.resource::<DistantState>().kept.hidden());
+        with(&mut w, |st, c| st.clear(c, true));
+        assert!(w.get_entity(holder).is_err() && cells.iter().all(|&e| w.get_entity(e).is_err()));
     }
 
     /// At the cap a cell rebuilt in place may keep the models of its predecessor (whose

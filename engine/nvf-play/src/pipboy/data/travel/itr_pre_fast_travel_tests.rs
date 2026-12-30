@@ -77,6 +77,11 @@ end)"#), Default::default()).unwrap();
     let state = app.world().resource::<DataState>();
     assert!(matches!(state.popup.as_ref().unwrap().ask, Ask::Travel(MARKER)));
     assert!(app.world().resource::<Messages<FastTravelGo>>().is_empty());
+    let world = app.world();
+    assert_eq!(state.travel_interest(world.resource::<crate::pipboy::PipBoy>()), Some((MARKER, true)));
+    let hint = state.travel_hint(MARKER, world.resource::<SimState>(), Some(world.resource::<ScriptState>()), None);
+    assert_eq!(hint, Some((WORLD, if relink { RELINKED_FEET } else { FEET })));
+    assert!(world.resource::<Pending>().approved().is_none());
 
     app.world_mut().write_message(MenuInput(Command::One));
     app.update();
@@ -85,6 +90,8 @@ end)"#), Default::default()).unwrap();
     assert!(app.world().resource::<Messages<TravelRequest>>().is_empty());
     let accepted = app.world_mut().resource_mut::<Messages<MenuInput>>().drain()
         .filter(|input| matches!(input.0, Command::Close)).count();
+    let approved = app.world().resource::<Pending>().approved();
+    assert_eq!(approved.map(|(marker, t)| (marker, t.feet)), (accepted == 1).then_some((MARKER, hint.unwrap().1)));
     app.insert_resource(State::new(PlayState::Playing));
     app.update();
     let travels = app.world_mut().resource_mut::<Messages<TravelRequest>>().drain().count();
@@ -225,4 +232,19 @@ fn a_second_confirmation_before_play_resumes_cannot_replace_the_paid_trip() {
     }
     let travels = app.world_mut().resource_mut::<Messages<TravelRequest>>().drain().count();
     assert_eq!((goes(&mut app), travels, bottles(&mut app)), (0, 0, 1));
+}
+
+#[test]
+fn no_removes_the_question_without_approving_a_trip() {
+    use crate::pipboy::PipBoy;
+    let (mut app, _) = ui::scene(super::super::WORLD, 1.0, 1.0);
+    app.world_mut().resource_mut::<DataState>().popup = Some(Popup::travel(MARKER, String::new()));
+    let interest = |app: &App| app.world().resource::<DataState>().travel_interest(app.world().resource::<PipBoy>());
+    assert_eq!(interest(&app), Some((MARKER, true)));
+    app.world_mut().write_message(MenuInput(Command::Down));
+    app.world_mut().write_message(MenuInput(Command::One));
+    app.update();
+    assert!(app.world().resource::<DataState>().popup.is_none());
+    assert!(!interest(&app).is_some_and(|(_, question)| question));
+    assert!(app.world().resource::<Messages<FastTravelConfirmed>>().is_empty());
 }

@@ -105,8 +105,10 @@ use bevy::image::{CompressedImageFormats, ImageAddressMode, ImageFilterMode, Ima
 use bevy::math::Affine3A;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
+use bevy::tasks::{futures::check_ready, Task};
 use fnv_world::{cell_of, CELL_SIZE};
 use nvf_assets::model::ModelCtx;
+use nvf_assets::read_pool::{ReadClass, ReadPriority, ReadTicket};
 use nvf_assets::texture::dds_image;
 use nvf_assets::{nif_material, NifMaterial, PreparedModel, PreparedShape};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -126,6 +128,8 @@ type Grid = (i32, i32);
 pub type Chunk = (i32, i32, i32);
 /// Each cell's part of a square's object block: mesh, material, transform.
 type Pieces = Vec<Vec<(Handle<Mesh>, Handle<NifMaterial>, Transform)>>;
+/// The same with its meshes not among the assets yet ([`split_block`]).
+type SplitBlock = Vec<Vec<(Mesh, Handle<NifMaterial>, Transform)>>;
 
 /// Distances that choose what distant LOD is drawn (game units). The defaults are the
 /// owner's `FalloutPrefs.ini` values (the game's "Very High" preset, which ships as
@@ -350,6 +354,77 @@ struct TerrainEntities {
     drawn: Option<bool>,
 }
 
+/// Whether an object block is split by cell on the read pool ([`BlockSplits`]), and one drawn
+/// by cell already changes only where its cells did ([`change_cells`]).
+/// `NVF_LOD_SPLIT_AHEAD=0`: split on the main thread in the frame its first cell comes in, and
+/// built anew for every cell that comes, is fully drawn or goes, as before, to compare.
+fn split_on_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_LOD_SPLIT_AHEAD").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Object blocks being split by cell on the read pool: those a drawn cell came into, and
+/// ahead of that those beside the drawn cells ([`beside`]).
+#[derive(Default)]
+struct BlockSplits {
+    under_way: HashMap<Grid, Split>,
+    /// The squares to be split next, for the last set of masks.
+    next: Vec<Grid>,
+    made: HashMap<Grid, (u16, u16)>,
+}
+
+struct Split {
+    task: Task<SplitBlock>,
+    ticket: ReadTicket,
+    /// A drawn cell waits for it: asked for now, not behind the cells' reads.
+    needed: bool,
+}
+
+impl BlockSplits {
+    /// Split `model`, the block of square `sq`, on the read pool; `needed`: a drawn cell waits
+    /// for it.
+    fn begin(&mut self, sq: Grid, model: Arc<PreparedModel>, needed: bool) {
+        let priority = if needed { ReadPriority::NOW } else { ReadPriority::new(ReadClass::Near, 1500) };
+        let (task, ticket) = nvf_assets::read_pool::spawn_at(priority, async move { split_block(&model, sq) });
+        self.under_way.insert(sq, Split { task, ticket, needed });
+    }
+
+    /// The block of square `sq`, taken, if it has been split.
+    fn take(&mut self, sq: Grid) -> Option<SplitBlock> {
+        let split = check_ready(&mut self.under_way.get_mut(&sq)?.task)?;
+        self.under_way.remove(&sq);
+        Some(split)
+    }
+
+    /// A drawn cell waits for the block of square `sq` now.
+    fn need(&mut self, sq: Grid) {
+        if let Some(s) = self.under_way.get_mut(&sq).filter(|s| !s.needed) {
+            s.ticket.raise(ReadPriority::NOW);
+            s.needed = true;
+        }
+    }
+}
+
+/// The squares without a drawn cell that have one beside them (the squares' `masks`,
+/// [`block_masks`]), by place: the ones the player's next steps bring a cell into.
+fn beside(masks: &HashMap<Grid, (u16, u16)>) -> Vec<Grid> {
+    let mut out = Vec::new();
+    for (&(x, y), &(_, present)) in masks {
+        for i in (0..CELLS).filter(|i| present >> i & 1 == 1) {
+            let c = chunk_cell((x, y), i);
+            for (dx, dy) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))) {
+                // On the squares' own grid, which `(x, y)` is on.
+                let sq = chunk_bit((c.0 + dx, c.1 + dy), (x, y)).0;
+                if !masks.contains_key(&sq) && !out.contains(&sq) {
+                    out.push(sq);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// One object block's entities.
 #[derive(Default)]
 struct BlockEntities {
@@ -360,6 +435,13 @@ struct BlockEntities {
     steps: [u8; CELLS],
     key: BlockKey,
     drawn: bool,
+}
+
+pub(crate) const LAND: &str = "Distant land";
+
+fn land_as_chosen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_LAND_AS_CHOSEN").as_deref() != Ok("0"))
 }
 
 fn despawn_all(commands: &mut Commands, entities: impl IntoIterator<Item = Entity>) {
@@ -392,8 +474,9 @@ pub struct LodState {
     block_entities: HashMap<Grid, BlockEntities>,
     /// Shading-fixed meshes of whole (untrimmed) game terrain chunks, per chunk and shape.
     meshes: HashMap<Chunk, Vec<Option<Handle<Mesh>>>>,
-    /// Object blocks split by cell, for squares with loaded cells.
+    /// Object blocks split by cell, for squares with loaded cells, and those being split.
     pieces: HashMap<Grid, Pieces>,
+    splits: BlockSplits,
     /// Frames in a row each square still waiting for its new or changed block was put off
     /// by the budget (cleared when its block goes in or it leaves the range).
     put_off_runs: HashMap<Grid, usize>,
@@ -401,6 +484,8 @@ pub struct LodState {
     pub gen: Option<GenState>,
     /// Distant tree billboards (treelod.rs).
     pub trees: crate::treelod::DistantTrees,
+    /// What everything above hangs under.
+    pub(crate) land: crate::kept_exterior::Kept,
     /// Game terrain chunks drawn (and per level, finest first), generated terrain
     /// chunks and object blocks drawn.
     pub chunks: usize,
@@ -692,9 +777,11 @@ impl LodState {
             block_entities: HashMap::new(),
             meshes: HashMap::new(),
             pieces: HashMap::new(),
+            splits: BlockSplits::default(),
             put_off_runs: HashMap::new(),
             gen,
             trees: Default::default(),
+            land: crate::kept_exterior::Kept::default(),
             chunks: 0,
             levels: [0; 4],
             generated: 0,
@@ -732,16 +819,49 @@ impl LodState {
             despawn_all(commands, b.entities.into_iter().chain(b.pieces.into_iter().map(|(_, e)| e)));
         }
         self.trees.clear(commands);
+        self.land.remove(commands);
         self.chunks = 0;
         self.levels = [0; 4];
         self.generated = 0;
         self.blocks = 0;
     }
 
+    /// Indoors through a seamless door (#5771): distant LOD is off, but what is drawn is kept,
+    /// hidden, for the way back out. Removing it here and building it again there both cost
+    /// the frames right after a door, which has no loading screen to cover them. Any other
+    /// way to another place, and the distant land switched off, remove it
+    /// ([`LodState::set_enabled`]); so does memory running short ([`remove_hidden`]).
+    pub fn hide(&mut self, commands: &mut Commands) {
+        self.enabled = false;
+        if !land_as_chosen() {
+            self.chosen.clear();
+            self.choice += 1;
+        }
+        self.land.hide(commands);
+    }
+
+    /// Outdoors again through a seamless door: distant LOD is on and what [`LodState::hide`]
+    /// kept is drawn again. It moves under the root the exterior stands under
+    /// now. The next update chooses the chunks, blocks and tree cells again from the camera's new spot and
+    /// builds only what differs. The choice is made from the exact spot but otherwise kept
+    /// within a cell, and another door of the building can lead out elsewhere in the same one.
+    pub fn show(&mut self, commands: &mut Commands, root: Entity) {
+        self.enabled = true;
+        self.centre = None;
+        self.trees.choose_again();
+        self.land.show(commands, root);
+    }
+
+    /// Whether distant land is kept hidden ([`LodState::hide`]).
+    pub fn hidden(&self) -> bool {
+        self.land.hidden()
+    }
+
     /// Terrain chunks drawn per level, for the overlay and logs.
     pub fn describe(&self) -> String {
         let l = self.levels;
-        format!("LOD chunks {} (levels 4/8/16/32: {}/{}/{}/{}) generated {} (baking {}) blocks {} trees {}", self.chunks, l[0], l[1], l[2], l[3], self.generated, self.gen_pending(), self.blocks, self.trees.count)
+        let hidden = if self.hidden() { ", hidden indoors" } else { "" };
+        format!("LOD chunks {} (levels 4/8/16/32: {}/{}/{}/{}) generated {} (baking {}) blocks {} trees {}{hidden}", self.chunks, l[0], l[1], l[2], l[3], self.generated, self.gen_pending(), self.blocks, self.trees.count)
     }
 
     fn terrain_path(&self, (l, x, y): Chunk) -> String {
@@ -751,6 +871,28 @@ impl LodState {
     fn block_path(&self, x: i32, y: i32) -> String {
         block_path(&self.world_name, x, y)
     }
+}
+
+/// Remove the distant land kept hidden indoors ([`LodState::hide`]), if there is any: memory
+/// is short (memory_budget.rs). It is built again outdoors, as after a loading screen.
+pub(crate) fn remove_hidden(world: &mut World) {
+    if !world.get_resource::<LodState>().is_some_and(LodState::hidden) {
+        return;
+    }
+    world.resource_scope(|world, mut lod: Mut<LodState>| {
+        lod.set_enabled(&mut world.commands(), false);
+        // Despawning alone leaves strong handles until the next outdoor update.
+        lod.meshes.clear();
+        lod.pieces.clear();
+        lod.splits = BlockSplits::default();
+        lod.trees = Default::default();
+        if let Some(gen) = &mut lod.gen {
+            gen.ready.clear();
+            gen.baker.schedule(&[], &mut gen.pending);
+        }
+    });
+    world.flush();
+    info!("distant LOD: the land kept hidden indoors is removed to free memory");
 }
 
 /// Strictly inside the cells of `full` (game x/y): every cell whose closed square holds
@@ -1040,6 +1182,7 @@ pub fn update_lod(
     }
     contents.follow(&lod.world_name, lod.block_origin);
     let (Ok(root), Ok(cam)) = (root.single(), camera.single()) else { return };
+    let root = lod.land.under(&mut commands, root, LAND);
     let update_started = std::time::Instant::now();
     let g = bevy_to_game(cam.translation());
     let c = cell_of(g.x, g.y);
@@ -1065,6 +1208,7 @@ pub fn update_lod(
         lod.meshes.retain(|ch, _| chosen.contains(ch));
         lod.pieces.retain(|sq, _| squares.contains(sq));
         lod.put_off_runs.retain(|sq, _| squares.contains(sq));
+        lod.splits.under_way.retain(|sq, _| squares.contains(sq));
         let gone: Vec<Chunk> = lod.terrain.keys().filter(|ch| !chosen.contains(ch)).copied().collect();
         for ch in gone {
             if let Some(t) = lod.terrain.remove(&ch) {
@@ -1158,6 +1302,10 @@ pub fn update_lod(
     let blocks_started = std::time::Instant::now();
     let mut blocks_this_frame = 0usize;
     let mut waiting = 0usize;
+    let on_pool = split_on_pool();
+    if on_pool {
+        split_ahead(&mut lod, &mut models, &masks);
+    }
     for &sq in &squares {
         let (full_mask, present) = masks.get(&sq).copied().unwrap_or_default();
         let key = BlockKey { full: full_mask, present };
@@ -1165,6 +1313,13 @@ pub fn update_lod(
             0 => [0; CELLS],
             _ => std::array::from_fn(|i| fade::step(drawn.block_level(chunk_cell(sq, i)))),
         };
+        if on_pool && present != 0 && change_cells(&mut commands, root, &mut lod, sq, key, steps) {
+            lod.put_off_runs.remove(&sq);
+            lod.block_stats.rebuilt += 1;
+            rebuilt += 1;
+            changed = true;
+            continue;
+        }
         match lod.block_entities.get_mut(&sq) {
             Some(b) if b.key == key => {
                 // The same cells: only the per-cell parts' fade steps move.
@@ -1214,6 +1369,16 @@ pub fn update_lod(
                         continue;
                     }
                 };
+                // Drawn by cell from now on: split on the read pool. Until it is, the whole
+                // block stays drawn and the cell come into it is hidden still (step 0); once
+                // the cell begins to show, the block is split here, or both would be drawn.
+                if let Some(m) = model.as_ref().filter(|_| on_pool && present != 0) {
+                    let shows = had && steps.iter().any(|&s| s > 0);
+                    if !split_in(&mut lod, &mut models.meshes, sq, m, shows) {
+                        waiting += 1;
+                        continue;
+                    }
+                }
                 lod.put_off_runs.remove(&sq);
                 // What the block holds by cell, for the distant objects (#3014).
                 contents.set(sq, model.as_ref().map_or(0, |m| segment_mask(m.shapes.iter().map(|s| s.segments.as_slice()))));
@@ -1450,7 +1615,7 @@ fn spawn_block(
         out.drawn = !model.shapes.is_empty();
         return out;
     }
-    let pieces = lod.pieces.entry((cx, cy)).or_insert_with(|| split_block(&model, (cx, cy), &mut models.meshes));
+    let pieces = lod.pieces.entry((cx, cy)).or_insert_with(|| add_meshes(split_block(&model, (cx, cy)), &mut models.meshes));
     for (i, parts) in pieces.iter().enumerate() {
         if key.full & (1 << i) != 0 {
             continue;
@@ -1464,12 +1629,100 @@ fn spawn_block(
     out
 }
 
+/// Take in a block split beside the drawn cells, and ask for the next, one a frame each: their
+/// meshes go to the GPU while the block is still drawn whole, and are there when a cell comes
+/// into it.
+fn split_ahead(lod: &mut LodState, models: &mut ModelCtx, masks: &HashMap<Grid, (u16, u16)>) {
+    if lod.splits.made != *masks {
+        lod.splits.made.clone_from(masks);
+        lod.splits.next = beside(masks);
+    }
+    // One with a drawn cell in it is taken in where it is drawn ([`split_in`]).
+    let ahead: Vec<Grid> = lod.splits.under_way.keys().filter(|sq| !masks.contains_key(sq)).copied().collect();
+    if let Some((sq, split)) = ahead.into_iter().find_map(|sq| Some((sq, lod.splits.take(sq)?))) {
+        lod.pieces.insert(sq, add_meshes(split, &mut models.meshes));
+    }
+    let mut i = 0;
+    while let Some(&sq) = lod.splits.next.get(i) {
+        // Its whole block comes first; it is asked for where it is drawn.
+        let Some(b) = lod.block_entities.get(&sq) else {
+            i += 1;
+            continue;
+        };
+        if !b.drawn || lod.pieces.contains_key(&sq) || lod.splits.under_way.contains_key(&sq) {
+            lod.splits.next.remove(i);
+            continue;
+        }
+        // Prepared for the whole block, and again if it was released since.
+        if let Some(model) = models.model_with_cpu_ready(&lod.block_path(sq.0, sq.1)) {
+            lod.splits.next.remove(i);
+            if let Some(m) = model {
+                lod.splits.begin(sq, m, false);
+            }
+        }
+        return;
+    }
+}
+
+/// Whether the block of square `sq` (`model`) can be drawn by cell: once the read pool has split
+/// it, asked for here the first time, and its meshes have had a frame to go to the GPU. With
+/// `now` it cannot wait: what is not split yet is split where it is drawn ([`spawn_block`]).
+fn split_in(lod: &mut LodState, meshes: &mut Assets<Mesh>, sq: Grid, model: &Arc<PreparedModel>, now: bool) -> bool {
+    if lod.pieces.contains_key(&sq) {
+        return true;
+    }
+    if let Some(split) = lod.splits.take(sq) {
+        lod.pieces.insert(sq, add_meshes(split, meshes));
+    } else if now {
+        lod.splits.under_way.remove(&sq);
+    } else if lod.splits.under_way.contains_key(&sq) {
+        lod.splits.need(sq);
+    } else {
+        lod.splits.begin(sq, model.clone(), true);
+    }
+    now
+}
+
+/// Change a block drawn by cell to `key` where it differs: the parts of the cells fully drawn
+/// now go, those of the cells no longer so come back, and a part whose cell fades takes its
+/// step; the rest stays as it is. False when the block is not drawn by cell now and then, or
+/// nothing but the steps changed.
+fn change_cells(commands: &mut Commands, root: Entity, lod: &mut LodState, sq: Grid, key: BlockKey, steps: [u8; CELLS]) -> bool {
+    let LodState { block_entities, pieces, .. } = lod;
+    let (Some(b), Some(parts)) = (block_entities.get_mut(&sq), pieces.get(&sq)) else { return false };
+    if b.key == key || b.key.present == 0 || key.present == 0 {
+        return false;
+    }
+    let (before, had) = (b.steps, b.key.full);
+    b.pieces.retain(|&(i, e)| {
+        let stays = key.full >> i & 1 == 0;
+        if !stays {
+            commands.entity(e).despawn();
+        } else if before[i] != steps[i] {
+            commands.entity(e).insert(fade::complement(steps[i]));
+        }
+        stays
+    });
+    for (i, parts) in parts.iter().enumerate().filter(|(i, _)| had >> i & 1 == 1 && key.full >> i & 1 == 0) {
+        for (mesh, material, t) in parts {
+            b.pieces.push((i, spawn_entity(commands, root, mesh.clone(), material.clone(), *t, Some(fade::complement(steps[i])))));
+        }
+    }
+    (b.key, b.steps, b.drawn) = (key, steps, !b.pieces.is_empty());
+    true
+}
+
+/// `split` with its meshes among the assets.
+fn add_meshes(split: SplitBlock, meshes: &mut Assets<Mesh>) -> Pieces {
+    split.into_iter().map(|parts| parts.into_iter().map(|(m, material, t)| (meshes.add(m), material, t)).collect()).collect()
+}
+
 /// A square's object block split by cell: by the block's own segments (module docs),
 /// which keep every object whole. A shape without usable segments is split by triangle
 /// instead, each going to the cell holding its centre (triangles reaching past the
-/// square go to the nearest edge cell).
-fn split_block(model: &PreparedModel, chunk: Grid, meshes: &mut Assets<Mesh>) -> Pieces {
-    let mut out: Pieces = vec![Vec::new(); CELLS];
+/// square go to the nearest edge cell). On the read pool ([`BlockSplits`]).
+fn split_block(model: &PreparedModel, chunk: Grid) -> SplitBlock {
+    let mut out: SplitBlock = vec![Vec::new(); CELLS];
     for s in &model.shapes {
         let Some(m) = s.cpu.as_deref() else { continue };
         let st = model.root * s.transform;
@@ -1477,7 +1730,7 @@ fn split_block(model: &PreparedModel, chunk: Grid, meshes: &mut Assets<Mesh>) ->
         let parts = split_by_segment(m, &s.segments).unwrap_or_else(|| split_by_cell(m, &st, chunk));
         for (i, part) in parts.into_iter().enumerate() {
             if let Some(p) = part {
-                out[i].push((meshes.add(p), s.material.clone(), t));
+                out[i].push((p, s.material.clone(), t));
             }
         }
     }
@@ -1698,6 +1951,37 @@ mod tests {
         assert!(block_waits(40, 3.0, 4.0, 4.0));
         // A smaller budget (stream_pace.rs, above 60 fps) makes the share smaller too.
         assert!(block_waits(2, 0.25, 1.0, 1.0));
+    }
+
+    #[test]
+    fn a_return_in_the_same_cell_rechecks_distances() {
+        let (mut app, root, ..) = crate::world::tests::out_with_land();
+        let (a, b) = (Vec2::ZERO, Vec2::new(3000.0, 0.0));
+        let settings = LodSettings { far: 4.0 * CELL_SIZE, ..default() };
+        assert_eq!(cell_of(a.x, a.y), cell_of(b.x, b.y));
+        assert_ne!(block_squares(a, &settings, (0, 0)), block_squares(b, &settings, (0, 0)));
+        app.world_mut().resource_scope(|w, mut lod: Mut<LodState>| {
+            lod.centre = Some((0, 0));
+            lod.hide(&mut w.commands());
+            lod.show(&mut w.commands(), root);
+            assert_eq!(lod.centre, None);
+        });
+    }
+
+    #[test]
+    fn pressure_releases_cached_meshes_and_block_materials_indoors() {
+        let mut w = World::new();
+        let root = w.spawn_empty().id();
+        let mut lod = LodState::new(&crate::world::tests::world_data(), default(), true, None);
+        lod.land.under(&mut w.commands(), root, LAND);
+        lod.meshes.insert((4, 0, 0), vec![Some(default())]);
+        lod.pieces.insert((0, 0), vec![vec![(default(), default(), Transform::IDENTITY)]]);
+        lod.hide(&mut w.commands());
+        w.flush();
+        w.insert_resource(lod);
+        remove_hidden(&mut w);
+        let lod = w.resource::<LodState>();
+        assert!(lod.meshes.is_empty() && lod.pieces.is_empty());
     }
 
     #[test]
@@ -2121,6 +2405,122 @@ mod tests {
         assert!(matches!(surface_of(&[(Missing, false), (Ready, true)]), Surface::Failed(_)));
     }
 
+    /// The squares split ahead are those with no drawn cell that a drawn one touches, on the
+    /// blocks' own grid.
+    #[test]
+    fn the_blocks_beside_the_drawn_cells_are_split_next() {
+        let of = |cells: &[Grid], o: Grid| beside(&block_masks(&cells.iter().map(|&c| (c, false)).collect::<Vec<_>>(), o));
+        assert!(of(&[], (0, 0)).is_empty());
+        assert!(of(&[(1, 2), (2, 1)], (0, 0)).is_empty(), "a step of the player away");
+        assert_eq!(of(&[(3, 1)], (0, 0)), [(4, 0)]);
+        assert_eq!(of(&[(0, 0)], (0, 0)), [(-4, -4), (-4, 0), (0, -4)]);
+        assert!(of(&[(3, 1), (4, 1)], (0, 0)).is_empty(), "both squares have a cell");
+        assert_eq!(of(&[(-7, -6)], (-10, -8)), [(-6, -8)], "a grid that is not from 0");
+    }
+
+    /// Distant land with no files, and a block of two shapes split in cells 4 and 9.
+    fn land() -> (LodState, Arc<PreparedModel>) {
+        static INDEX: std::sync::LazyLock<fnv_world::WorldIndex> = std::sync::LazyLock::new(|| {
+            let mut index = fnv_world::WorldIndex::default();
+            index.worldspaces.insert(1, Default::default());
+            index
+        });
+        let world = WorldData { world: 1, index: &INDEX, ..crate::outfits::tests::empty_world_data() };
+        let shape = |segments| PreparedShape {
+            mesh: Handle::default(),
+            material: Handle::default(),
+            transform: Affine3A::IDENTITY,
+            name: None,
+            ancestors: Vec::new(),
+            node: None,
+            own: Affine3A::IDENTITY,
+            cpu: Some(Arc::new(quad(true))),
+            segments,
+            external_emittance: false,
+            look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
+            missing_diffuse: None,
+            block: 0,
+            skin: None,
+            hidden_at_rest: false,
+        };
+        // Segments 1 and 6 are cells 4 and 9 (`segment_cell`).
+        let model = PreparedModel { shapes: vec![shape(vec![0..0, 0..2, 2..2, 2..2, 2..2, 2..2, 2..3]), shape(vec![0..0, 0..3])], ..default() };
+        (LodState::new(&world, LodSettings::default(), true, None), Arc::new(model))
+    }
+
+    /// A block a cell comes into is split on the read pool and waited for, its meshes one frame
+    /// ahead of the parts drawn with them; with a cell showing already it is not waited for.
+    #[test]
+    fn a_block_is_split_on_the_read_pool_unless_a_cell_shows() {
+        let (mut lod, model) = land();
+        let mut meshes = Assets::<Mesh>::default();
+        assert!(!split_in(&mut lod, &mut meshes, (0, 0), &model, false), "asked for");
+        assert!(lod.splits.under_way[&(0, 0)].needed);
+        let start = std::time::Instant::now();
+        while lod.pieces.is_empty() {
+            assert!(!split_in(&mut lod, &mut meshes, (0, 0), &model, false), "not in the frame its meshes come in");
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "never split");
+            std::thread::yield_now();
+        }
+        assert!(split_in(&mut lod, &mut meshes, (0, 0), &model, false));
+        assert!(lod.splits.under_way.is_empty());
+        let parts = |p: &Pieces| p.iter().map(Vec::len).collect::<Vec<_>>();
+        let mut two = [0; CELLS];
+        (two[4], two[9]) = (2, 1);
+        assert_eq!(parts(&lod.pieces[&(0, 0)]), two);
+        let vertices: Vec<usize> = lod.pieces[&(0, 0)].iter().flatten().map(|(m, ..)| meshes.get(m).unwrap().count_vertices()).collect();
+        assert_eq!(vertices, [4, 5, 3], "each part with the vertices it uses");
+        // One asked for ahead moves up when a cell waits for it.
+        lod.splits.begin((4, 0), model.clone(), false);
+        lod.splits.need((4, 0));
+        assert!(lod.splits.under_way[&(4, 0)].needed);
+        // A cell shows: at once, split where it is drawn if it is not in yet.
+        assert!(split_in(&mut lod, &mut meshes, (4, 0), &model, true));
+        assert!(lod.splits.under_way.is_empty());
+        assert!(split_in(&mut lod, &mut meshes, (8, 0), &model, true));
+        assert!(lod.splits.under_way.is_empty() && !lod.pieces.contains_key(&(8, 0)));
+    }
+
+    /// A block drawn by cell changes only where its cells do: the other parts keep their
+    /// entities, and each part drawn has its cell's step.
+    #[test]
+    fn a_block_drawn_by_cell_changes_only_the_changed_cells() {
+        let (mut lod, _) = land();
+        let mut world = World::new();
+        let root = world.spawn_empty().id();
+        let sq = (0, 0);
+        lod.pieces.insert(sq, (0..CELLS).map(|i| vec![(Handle::default(), Handle::default(), Transform::from_xyz(i as f32, 0.0, 0.0)); 2]).collect());
+        // Cell 0 fully drawn, cell 1 fading in.
+        let mut steps = [0; CELLS];
+        (steps[0], steps[1]) = (fade::STEPS, 5);
+        let old = BlockKey { full: 0b01, present: 0b11 };
+        let mut b = BlockEntities { key: old, steps, drawn: true, ..default() };
+        for (i, &step) in steps.iter().enumerate().skip(1) {
+            for _ in 0..2 {
+                b.pieces.push((i, world.spawn((Transform::from_xyz(i as f32, 0.0, 0.0), fade::complement(step))).id()));
+            }
+        }
+        let before = b.pieces.clone();
+        lod.block_entities.insert(sq, b);
+        assert!(!change_cells(&mut world.commands(), root, &mut lod, sq, old, steps), "the same cells");
+        assert!(!change_cells(&mut world.commands(), root, &mut lod, sq, BlockKey::default(), [0; CELLS]), "whole again");
+        assert!(!change_cells(&mut world.commands(), root, &mut lod, (4, 0), old, steps), "not split");
+        // Cell 1 is fully drawn now, cell 0 fades out, cell 2 has come.
+        (steps[0], steps[1], steps[2]) = (9, fade::STEPS, 3);
+        let new = BlockKey { full: 0b010, present: 0b111 };
+        assert!(change_cells(&mut world.commands(), root, &mut lod, sq, new, steps));
+        world.flush();
+        let b = &lod.block_entities[&sq];
+        assert_eq!((b.key, b.steps, b.drawn), (new, steps, true));
+        assert!(before[..2].iter().all(|&(i, e)| i == 1 && world.get_entity(e).is_err()), "cell 1's parts are gone");
+        assert_eq!(b.pieces[..2 * (CELLS - 2)], before[2..], "the others are the ones drawn before");
+        assert_eq!(b.pieces[2 * (CELLS - 2)..].iter().map(|p| p.0).collect::<Vec<_>>(), [0, 0], "cell 0's are back");
+        for &(i, e) in &b.pieces {
+            assert_eq!(world.get::<Transform>(e).unwrap().translation.x, i as f32);
+            assert!(world.get::<VisibilityRange>(e) == Some(&fade::complement(steps[i])), "cell {i}");
+        }
+    }
+
     #[test]
     fn chunk_surface_reads_the_prepared_shapes() {
         let mut images = Assets::<Image>::default();
@@ -2340,5 +2740,104 @@ mod tests {
         assert_eq!(block.base.perceptual_roughness, LOD_TERRAIN_ROUGHNESS);
         assert_eq!(block.base.reflectance, LOD_TERRAIN_REFLECTANCE);
         assert!(!lod_surface_needs_matte(&block, true));
+    }
+
+    /// The distant land hangs under one entity, made once and moved to the root the exterior
+    /// stands under now: a place staged anew can come to stand under the other one.
+    #[test]
+    fn the_land_moves_with_the_exterior_to_the_other_root() {
+        let mut world = World::new();
+        let (first, second) = (world.spawn_empty().id(), world.spawn_empty().id());
+        let mut holder = crate::kept_exterior::Kept::default();
+        let land = holder.under(&mut world.commands(), first, LAND);
+        world.flush();
+        let chunk = world.spawn(ChildOf(land)).id();
+        for root in [first, second, second, first] {
+            assert_eq!(holder.under(&mut world.commands(), root, LAND), land);
+            world.flush();
+            assert_eq!(world.get::<ChildOf>(land).map(ChildOf::parent), Some(root));
+            assert!(world.get_entity(chunk).is_ok());
+        }
+    }
+
+    /// In through one door and out through another in the same cell: what is drawn follows the
+    /// spot the player comes out at, as when the land is built anew, and the chunks drawn from
+    /// both spots keep their entities.
+    #[test]
+    fn coming_out_elsewhere_in_the_same_cell_chooses_the_land_again() {
+        use bevy::ecs::system::RunSystemOnce;
+        const WORLD: u32 = 0x100;
+        let settings = LodSettings { far: 47_000.0, terrain_far: 100_000.0, near: 63_000.0, split: 0.5, trees: 30_000.0 };
+        let (one, other) = (Vec2::new(100.0, 100.0), Vec2::new(4000.0, 100.0));
+        assert_eq!(cell_of(one.x, one.y), cell_of(other.x, other.y));
+        let chunks = |p: Vec2| select_chunks(p, &settings, (0, 0));
+        let squares = |p: Vec2| block_squares(p, &settings, (0, 0));
+        let trees = |p: Vec2| crate::treelod::cells_within(p, settings.trees);
+        fn set<T: Eq + std::hash::Hash>(items: impl IntoIterator<Item = T>) -> HashSet<T> {
+            items.into_iter().collect()
+        }
+        assert_ne!(set(chunks(one)), set(chunks(other)), "a chunk's split distance lies between");
+        assert_ne!(set(squares(one)), set(squares(other)), "the blocks' reach lies between");
+        assert_ne!(set(trees(one)), set(trees(other)), "the trees' reach lies between");
+
+        let mut index = fnv_world::WorldIndex::default();
+        index.worldspaces.insert(WORLD, Default::default());
+        let world = WorldData { world: WORLD, index: Box::leak(Box::new(index)), ..crate::outfits::tests::empty_world_data() };
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.insert_resource(LodState::new(&world, settings, true, None))
+            .insert_resource(world)
+            .insert_resource(crate::sky::cartographer_live_tests::test_streamer(None))
+            .init_resource::<crate::stream_pace::StreamPace>()
+            .init_resource::<BlockContents>()
+            .init_resource::<Assets<crate::tree::BillboardMaterial>>();
+        let w = app.world_mut();
+        let root = w.spawn(WorldRoot).id();
+        let camera = w.spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 })).id();
+        // The updates of the frames until all of the land is drawn from `p`, and what it is.
+        let draw = |w: &mut World, p: Vec2| {
+            w.entity_mut(camera).insert(GlobalTransform::from_xyz(p.x, 0.0, -p.y));
+            for _ in 0..1000 {
+                w.run_system_once(update_lod).unwrap();
+                w.run_system_once(crate::treelod::update_distant_trees).unwrap();
+                let lod = w.resource::<LodState>();
+                if lod.terrain.len() == lod.chosen.len() && lod.block_entities.len() == lod.squares.len() && lod.outgoing.is_empty() {
+                    break;
+                }
+            }
+            let lod = w.resource::<LodState>();
+            assert_eq!(lod.chosen, chunks(p));
+            assert_eq!(lod.squares, squares(p));
+            assert_eq!(lod.trees.wanted_for_test(), trees(p));
+            assert_eq!(set(lod.terrain.keys().copied()), set(chunks(p)));
+            assert_eq!(set(lod.block_entities.keys().copied()), set(squares(p)));
+        };
+        let through_the_building = |w: &mut World| {
+            w.resource_scope(|w, mut lod: Mut<LodState>| lod.hide(&mut w.commands()));
+            w.flush();
+            w.resource_scope(|w, mut lod: Mut<LodState>| lod.show(&mut w.commands(), root));
+            w.flush();
+        };
+        draw(w, one);
+        // There are no LOD files here: an entity of each chunk stands for its meshes.
+        let meshes: HashMap<Chunk, Entity> = w.resource_scope(|w, mut lod: Mut<LodState>| {
+            let land = lod.land.under(&mut w.commands(), root, LAND);
+            lod.terrain
+                .iter_mut()
+                .map(|(&chunk, t)| {
+                    let e = w.spawn(ChildOf(land)).id();
+                    t.entities.push(e);
+                    (chunk, e)
+                })
+                .collect()
+        });
+        through_the_building(w);
+        draw(w, other);
+        let kept = chunks(other);
+        for (chunk, &e) in &meshes {
+            assert_eq!(w.get_entity(e).is_ok(), kept.contains(chunk), "chunk {chunk:?}");
+        }
+        assert!(meshes.keys().any(|chunk| kept.contains(chunk)));
+        through_the_building(w);
+        draw(w, one);
     }
 }

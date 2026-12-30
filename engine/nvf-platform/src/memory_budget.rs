@@ -39,9 +39,10 @@
 //! programs' use counts): when the process uses over 85 % of the GPU budget, or the machine
 //! has under 10 % of its RAM free, the sweep keeps [`PRESSED`] (unused entries go after
 //! 30 s, at most 128 per cache, the longest unused first) until the GPU use is under 75 % and
-//! over 20 % of the RAM is free. Each change is logged. Each check's figures stay on
-//! [`MemoryBudget`] (`vram_use_mb`, `ram_share`) for the performance overlay's VRAM and
-//! RAM rows (`perf_overlay`, issue #1868), which do not read them again.
+//! over 20 % of the RAM is free. Pressing the caches also removes the distant land kept
+//! hidden indoors behind a seamless door (nvforever `kept_exterior::remove_hidden`). Each change is logged. Each
+//! check's figures stay on [`MemoryBudget`] (`vram_use_mb`, `ram_share`) for the performance
+//! overlay's VRAM and RAM rows (`perf_overlay`, issue #1868), which do not read them again.
 //!
 //! **The GPU allocator's blocks** (#2754: a 2 GB GeForce GT 1030 ran out of GPU memory at
 //! the default settings). wgpu takes GPU memory from the driver in blocks and hands parts
@@ -115,6 +116,12 @@
 //! page afterwards [design: on that card the lower value is the one that fits]. Nothing
 //! is raised again in the run.
 //!
+//! **The ground's collision** [design, 2026-12-25]: the physics keeps the ground of the squares it
+//! prepared last (nvf-play `phys/ground.rs`), [`GROUND_SQUARES`] of them, fewer on a machine with
+//! less than [`FULL_RAM_MB`] of RAM ([`ground_squares`]), and two while under 10 % of the RAM is
+//! free. The keep limits do not say it: a travel's trim presses them for the GPU's sake just as
+//! the squares of the place entered are asked for, and no ground is in the GPU's memory.
+//!
 //! Test aids, since there is no small machine to test on: `NVF_PLAY_TEST_VRAM_MB=<MB>` and
 //! `NVF_PLAY_TEST_RAM_MB=<MB>` take the GPU budget and the RAM as at most that (the RAM's
 //! free part shrinks by what was taken off).
@@ -139,6 +146,9 @@ pub const USE_GPU_PRESSURE: bool = !cfg!(target_os = "android");
 /// the game's own commit (about 5 GB in a soak) on an 8 GB machine leaves about a quarter
 /// free, which is not pressed].
 pub const RAM_PRESSURE: (f64, f64) = (0.90, 0.80);
+/// The squares whose ground the physics keeps with [`FULL_RAM_MB`] and over (module notes)
+/// another number.
+pub const GROUND_SQUARES: usize = 64;
 /// The keep limits while pressed: the least the budgets scale to [design: 10 s and 32
 /// entries were tried first; on a tour slice capped at a 2 GB card they pressed at 77 s
 /// and never let go (the allocator keeps emptied blocks, #898, so dropping assets does not
@@ -338,6 +348,10 @@ pub struct MemoryBudget {
     /// Android device-local capacity when the driver exposes no process budget.
     pub vram_capacity_mb: Option<u64>,
     pub ram_share: Option<f64>,
+    /// Little of the machine's RAM is free ([`RAM_PRESSURE`]), whatever the GPU's memory is.
+    ram_short: bool,
+    /// The squares whose ground this machine has the RAM to keep ([`ground_squares`]).
+    ground_squares: usize,
     /// The test aids' caps (MB), applied again at each check.
     aid_vram: Option<u64>,
     aid_ram: Option<u64>,
@@ -391,6 +405,20 @@ pub fn shared_memory_mb(integrated: bool, ram_mb: Option<u64>) -> Option<u64> {
 pub fn texture_bound_for(vram_mb: Option<u64>) -> nvf_assets::release::TextureByteBound {
     let bytes = vram_mb.filter(|&mb| mb > 0).map(|mb| (mb as f64 * TEXTURE_IDLE_SHARE * MB as f64) as u64);
     nvf_assets::release::TextureByteBound(bytes)
+}
+
+/// The squares whose ground is kept with `ram_mb` of RAM: [`GROUND_SQUARES`] at [`FULL_RAM_MB`] and
+/// over, else by the share of it. As few as before where the RAM is not known, and on Android,
+/// where the system ends the largest process first and nothing was measured.
+fn ground_squares(ram_mb: Option<u64>, android: bool) -> usize {
+    let few = nvf_play::phys::FEW_SQUARES;
+    let Some(mb) = ram_mb.filter(|_| !android) else { return few };
+    ((GROUND_SQUARES as f64 * (mb as f64 / FULL_RAM_MB as f64).min(1.0)) as usize).max(few)
+}
+
+/// Whether the machine is short of RAM now, by the share in use (not read: no).
+fn ram_short(was: bool, ram_share: Option<f64>) -> bool {
+    ram_share.is_some_and(|s| pressed(was, &[(s, RAM_PRESSURE)]))
 }
 
 /// Whether the caches are pressed now, from each budget's share used with its
@@ -963,7 +991,10 @@ fn read_budgets(mut commands: Commands, device: Option<Res<RenderDevice>>, adapt
         .filter(|v| cfg!(target_os = "android") && v.used_mb.is_none())
         .map(|v| v.budget_mb);
     let ram_in_use = ram.map(|r| ram_share(r, aid_ram));
-    *budget = MemoryBudget { vram_mb, vram_use_mb, vram_capacity_mb, ram_share: ram_in_use, aid_vram, aid_ram, base, pressed: false, told: false, vram_peak_mb: vram_use_mb.map_or(0, |u| u.0), ..default() };
+    let (ram_short, ground_squares) = (ram_short(false, ram_in_use), ground_squares(ram_mb, cfg!(target_os = "android")));
+    // Before the first cell is asked for, so the start's squares are kept too.
+    nvf_play::phys::keep_ground(ground_squares, ram_short);
+    *budget = MemoryBudget { vram_mb, vram_use_mb, vram_capacity_mb, ram_share: ram_in_use, ram_short, ground_squares, aid_vram, aid_ram, base, pressed: false, told: false, vram_peak_mb: vram_use_mb.map_or(0, |u| u.0), ..default() };
     commands.insert_resource(base);
     commands.insert_resource(bound);
 }
@@ -1013,6 +1044,8 @@ fn watch_use(
         );
     }
     budget.ram_share = ram.map(|r| ram_share(r, budget.aid_ram));
+    budget.ram_short = ram_short(budget.ram_short, budget.ram_share);
+    nvf_play::phys::keep_ground(budget.ground_squares, budget.ram_short);
     let mut shares = Vec::new();
     if let Some((_, used)) = gpu {
         budget.vram_peak_mb = budget.vram_peak_mb.max(used);
@@ -1065,7 +1098,10 @@ fn watch_use(
         limits.max
     );
     if now_pressed {
-        commands.queue(|world: &mut World| say_held(world, "caches pressed"));
+        commands.queue(|world: &mut World| {
+            say_held(world, "caches pressed");
+            (crate::seams::host().caches_pressed)(world);
+        });
     }
 }
 
@@ -1123,6 +1159,18 @@ mod tests {
         assert_eq!(limits_for(Some(32 * 1024), Some(4 * 1024)), KeepLimits { secs: 150.0, max: 1024 }, "a 4 GB card: half");
         assert_eq!(limits_for(Some(8 * 1024), Some(2 * 1024)), KeepLimits { secs: 75.0, max: 512 }, "the smaller share");
         assert_eq!(limits_for(Some(1024), Some(256)), MIN_LIMITS, "never under the least");
+    }
+
+    /// The ground of 64 squares is about 300 MB: all of it with 16 GB of RAM, less with less, two
+    /// squares where the RAM is not known, on Android and while little is free.
+    #[test]
+    fn the_ground_kept_follows_the_ram() {
+        let of = |ram_mb| ground_squares(ram_mb, false);
+        assert_eq!((of(Some(31 * 1024)), of(Some(16 * 1024))), (64, 64));
+        assert_eq!((of(Some(8 * 1024)), of(Some(4 * 1024)), of(Some(256)), of(None)), (32, 16, 2, 2));
+        assert_eq!(ground_squares(Some(12 * 1024), true), 2);
+        assert!(!ram_short(false, Some(0.85)) && ram_short(true, Some(0.85)), "between: as it was");
+        assert!(ram_short(false, Some(0.92)) && !ram_short(true, Some(0.7)) && !ram_short(true, None));
     }
 
     /// The Linux RAM read: `/proc/meminfo`'s two lines, kB as MB; another key that starts the
