@@ -2611,6 +2611,21 @@ impl Residents {
         self.core.list.iter().filter(|r| r.present && !r.spawned && !r.failed).filter_map(at).collect()
     }
 
+    /// Whether `actor` is drawn where it stands or lies, or will be as soon as its cell and its
+    /// parts are there: in the world and enabled, in the cells `streamer` draws or is about to
+    /// ([`Streamer::draws`]). It may have no body for the moment: one goes with its cell, and a
+    /// travel lets go of every cell, of those it draws again too.
+    pub fn to_be_drawn(&self, actor: u32, world: &WorldData, streamer: &Streamer) -> bool {
+        let Some(r) = self.core.list.iter().find(|r| r.actor.0 == actor) else { return false };
+        let Some(agent) = self.core.ai.agents.get(&r.actor) else { return false };
+        let (space, feet) = (agent.walker.space, agent.walker.feet);
+        let drawn = match space {
+            Space::Interior(_) => in_cells(world, streamer, space, feet),
+            Space::World(w) => w == world.world && streamer.interior.is_none() && streamer.draws(fnv_world::cell_of(feet[0], feet[1])),
+        };
+        r.present && !r.failed && drawn
+    }
+
     /// Keep driving the current body until its replacement is built. A stale
     /// request must not take a different body after a door handoff.
     pub(crate) fn refresh_body(&mut self, actor: u32, old: Entity, build: impl FnOnce(u32, bool, f32) -> Option<Entity>) -> Option<bool> {
@@ -6573,6 +6588,18 @@ pub(crate) mod tests {
         let r = residents.core.list.iter_mut().find(|r| r.actor == actor).unwrap();
         r.joined = true;
         r.present = true;
+        residents
+    }
+
+    /// `actor`, handed to the AI and not drawn, outdoors at `feet`; `present`: in the world and
+    /// enabled.
+    pub(crate) fn undrawn_outdoors(world: &crate::world::WorldData, game: &fnv_game::Game<'_>, actor: FormId, feet: [f32; 3], present: bool) -> super::Residents {
+        let mut residents = with_test_walker(world, game, actor);
+        let walker = &mut residents.core.ai.agents.get_mut(&actor).unwrap().walker;
+        (walker.space, walker.feet) = (fnv_nav::Space::World(world.world), feet);
+        residents.core.add_resident(actor, 1, false, 1.0, feet, String::new(), false);
+        let r = residents.core.list.iter_mut().find(|r| r.actor == actor).unwrap();
+        (r.joined, r.present) = (true, present);
         residents
     }
 
