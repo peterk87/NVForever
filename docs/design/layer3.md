@@ -225,6 +225,8 @@ What it does now:
   weather's wind (WTHR wind speed, TREE CNAM rock and rustle speeds; tree.wesl, also in
   the shadow pass). A tree that fails to generate falls back to its
   billboard: one upright quad turned towards the camera every frame, normals up.
+  With the row Lighter distant plants on (off by default, #9713; `far_plants.rs`) the far ones
+  are drawn with less detail, the farthest as one card with a picture of the tree (`tree_far.rs`).
 - Interiors: `--cell <interior Editor ID>` loads that one cell with its own lighting
   (XCLL merged with its lighting template, world.md §8) instead of sky, LOD and terrain;
   the camera starts at the middle of its references. Lights: every enabled LIGH

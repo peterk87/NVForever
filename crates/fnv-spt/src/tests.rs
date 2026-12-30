@@ -297,3 +297,29 @@ fn stub_reading_with_a_spread_matches_the_mirrored_curve() {
     still.levels[1].curves[7].variance = 0.0;
     assert!(!same(&g, &generate(&still)));
 }
+
+#[test]
+fn coarse_wood_has_the_same_branches_and_fewer_triangles() {
+    let t = Tree::parse(&sample()).unwrap();
+    let (full, coarse) = (generate(&t), generate_coarse(&t, 0.0));
+    assert_eq!(full.leaves, coarse.leaves, "the same branches, so the same leaves");
+    assert_eq!(full.crown, coarse.crown);
+    // 6 sides and 3 steps along each branch become 3 sides and 2 steps.
+    assert_eq!(coarse.indices.len() * 3, full.indices.len());
+    assert!(coarse.indices.iter().all(|&i| (i as usize) < coarse.positions.len()));
+    assert_eq!((coarse.positions.len(), coarse.positions.len()), (coarse.normals.len(), coarse.uvs.len()));
+    // The trunk comes first: its foot and its tip are kept.
+    let (foot, tip) = (full.positions[0][2], full.positions[4 * 7 - 1][2]);
+    assert_eq!((coarse.positions[0][2], coarse.positions[3 * 4 - 1][2]), (foot, tip));
+}
+
+#[test]
+fn coarse_wood_leaves_out_thin_branches_but_not_their_leaves() {
+    let t = Tree::parse(&sample()).unwrap();
+    let full = generate(&t);
+    let none = generate_coarse(&t, f32::MAX);
+    assert!(none.indices.is_empty() && none.positions.is_empty());
+    assert_eq!(none.leaves, full.leaves);
+    // The trunk (radius 0.01) alone is thicker than this.
+    assert_eq!(generate_coarse(&t, 0.008).positions.len(), 3 * 4);
+}

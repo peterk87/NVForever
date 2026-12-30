@@ -138,6 +138,9 @@ BNAM width and height; OBND max z without BNAM). OBND does not give the tree's s
 WastelandShrub01's OBND z 0-175 equals its BNAM, but its billboard shows a tree 0.62 of
 that tall [observed].
 
+For the row Lighter distant plants (#9713) `generate_coarse` makes the same tree with lighter wood:
+half the sides (at least 3), every other ring and the last, and no wood on thin branches.
+
 ## 6. Textures and records [observed]
 
 - Use: WastelandNV places 18,050 TREE references: WastelandShrub01 17,998,
@@ -179,6 +182,12 @@ quarter of the crown's reach (`canopy_normals`) [design, chosen by eye]; the def
 the rule above.
 
 ### Wind [hypothesis; amplitudes and speeds chosen by eye]
+
+[design] All four vertices of a generated leaf card share a position.
+When its distance rule gives it exactly zero size, both triangles collapse.
+The vertex shader can place them outside the clip volume before evaluating
+the wind in colour and depth passes. Sun cascades use their own rule and skip no wind.
+`NVF_LEAF_ZERO=0` restores wind evaluation for collapsed cards.
 
 The records give a wind strength and two speeds, not the motion: WTHR DATA wind speed
 (0-255; 50 for most weathers, 127 HVDustStorm, 130 NVHooverFinalBattle [observed]) and

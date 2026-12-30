@@ -1,0 +1,17 @@
+[[scenario]]
+name = "lighter-distant-plants"
+source = "issue #9713 (docs/settings-reference.md `far-plants`; nvforever far_plants.rs): with NVF_FAR_PLANTS=1 the SpeedTree plants around Novac are drawn with less detail far from the camera, and every shader that takes compiles without a rendering error. How they look is checked by eye against a run without it"
+areas = ["renderer", "graphics"]
+paths = [
+  "engine/nvforever/src/far_plants.rs", "engine/nvforever/src/tree.rs", "engine/nvforever/src/tree.wesl",
+  "engine/nvforever/src/tree_far.rs", "engine/nvforever/src/tree_far_tests.rs",
+]
+env = { NVF_FAR_PLANTS = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--cell", "Novac", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 20
+expect = [
+  { text = "lighter distant plants: on", count = 1, label = "the test aid turns it on" },
+]
+forbid = [
+  { text = "Caught rendering error", label = "a rendering (validation) error in the plants' shaders or meshes" },
+]
