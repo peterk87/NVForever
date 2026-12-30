@@ -242,7 +242,8 @@ impl PhysWorld {
 
     /// Whether the fixed thing `c` stops loose body `h`: all do, but a corpse at rest only what
     /// its bodies have contacts with, so not the ash pile it left
-    /// ([`PhysWorld::set_ref_passes_ragdoll`]).
+    /// ([`PhysWorld::set_ref_passes_ragdoll`]), and nothing with a part that blew apart
+    /// ([`PhysWorld::set_ragdoll_undrawn`]).
     fn stops(&self, h: RigidBodyHandle, c: &Collider) -> bool {
         let Some(&part) = c.parent().and_then(|b| self.ragdoll_of.get(&b)) else { return true };
         self.ragdoll_body_meets(part, self.w.bodies.get(h).and_then(|b| Owner::decode(b.user_data)))
