@@ -291,7 +291,15 @@ pub fn ray_miss(segments: &[PartSegment], origin: Vec3, dir: Vec3, max_t: f32) -
 /// by the radius (never past the next joint, or a lone segment's middle; not the torso's
 /// lower end).
 pub fn part_capsules(segments: &[PartSegment], size: f32) -> Vec<PartCapsule> {
-    let mut out: Vec<PartCapsule> = Vec::with_capacity(segments.len());
+    let mut out = Vec::new();
+    part_capsules_into(segments, size, &mut out);
+    out
+}
+
+/// [`part_capsules`] in place of what `out` held.
+fn part_capsules_into(segments: &[PartSegment], size: f32, out: &mut Vec<PartCapsule>) {
+    out.clear();
+    out.reserve(segments.len());
     let mut i = 0;
     while i < segments.len() {
         // A chain: the segments of one part that follow on from each other (a part can
@@ -323,7 +331,7 @@ pub fn part_capsules(segments: &[PartSegment], size: f32) -> Vec<PartCapsule> {
         }
         i = j;
     }
-    let fitted: Vec<PartCapsule> = segments.iter().zip(&out).filter(|(s, _)| s.fitted).map(|(_, c)| *c).collect();
+    let fitted: Vec<PartCapsule> = segments.iter().zip(out.iter()).filter(|(s, _)| s.fitted).map(|(_, c)| *c).collect();
     for (s, c) in segments.iter().zip(out.iter_mut()) {
         if s.limb == Limb::Torso && !s.fitted {
             for f in &fitted {
@@ -331,7 +339,6 @@ pub fn part_capsules(segments: &[PartSegment], size: f32) -> Vec<PartCapsule> {
             }
         }
     }
-    out
 }
 
 /// Shorten torso capsule `t` at its far end (`b`) so that its cap stops where the model
@@ -471,27 +478,73 @@ type BoundsPart = (&'static RefVisual, &'static Aabb, &'static GlobalTransform, 
 /// Each actor's game-space bounds: the union of the boxes of its shown meshes.
 type Bounds = BTreeMap<u32, ([f32; 3], [f32; 3])>;
 
-/// Walk meshes for the actors' bounds, whichever way the meshes were found.
-fn gather<'a>(parts: impl Iterator<Item = (&'a RefVisual, &'a Aabb, &'a GlobalTransform, &'a InheritedVisibility)>, sim: &SimState) -> (Bounds, ScanCounts) {
+/// Whether the meshes of actors that get no volume (corpses hit on their ragdoll, actors not
+/// present or in the staged place) are passed over in the walk, instead of being put into
+/// bounds that are thrown away after it. On unless `NVF_HITVOL_PASS_OVER=0`.
+fn pass_over() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_HITVOL_PASS_OVER").is_none_or(|v| v != "0"))
+}
+
+/// What [`gather`] does with a reference's shown meshes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    NoActor,
+    /// Counted as an actor's, and no more.
+    LeftOut,
+    Bounded,
+}
+
+/// Walk meshes for the actors' bounds, whichever way the meshes were found. The actors
+/// `left_out` get none; their meshes are counted with the others.
+fn gather<'a>(parts: impl Iterator<Item = (&'a RefVisual, &'a Aabb, &'a GlobalTransform, &'a InheritedVisibility)>, sim: &SimState, left_out: impl Fn(u32) -> bool) -> (Bounds, ScanCounts) {
     let mut bounds = Bounds::new();
     let mut scan = ScanCounts::default();
+    // An actor's meshes come mostly one after another: what it is, and its box so far, are
+    // kept until the next actor's.
+    let mut of: Option<(u32, Shown)> = None;
+    let mut so_far: Option<([f32; 3], [f32; 3])> = None;
     for (r, aabb, gt, vis) in parts {
         scan.matched += 1;
         if !vis.get() {
             continue;
         }
         scan.visible += 1;
-        // Placed actors and created ones (PlaceAtMe), `SimState::is_actor`.
-        if !sim.is_actor(r.0) && !is_player_puppet(r.0) {
+        let shown = match of {
+            Some((id, shown)) if id == r.0 => shown,
+            _ => {
+                if let (Some((id, _)), Some(whole)) = (of, so_far.take()) {
+                    bounds.insert(id, whole);
+                }
+                // Placed actors and created ones (PlaceAtMe), `SimState::is_actor`.
+                let shown = match sim.is_actor(r.0) || is_player_puppet(r.0) {
+                    false => Shown::NoActor,
+                    true if left_out(r.0) => Shown::LeftOut,
+                    true => Shown::Bounded,
+                };
+                of = Some((r.0, shown));
+                if shown == Shown::Bounded {
+                    so_far = bounds.get(&r.0).copied();
+                }
+                shown
+            }
+        };
+        if shown == Shown::NoActor {
             continue;
         }
         scan.accepted += 1;
+        if shown == Shown::LeftOut {
+            continue;
+        }
         let (lo, hi) = game_box(aabb, gt);
-        let e = bounds.entry(r.0).or_insert((lo, hi));
+        let e = so_far.get_or_insert((lo, hi));
         for k in 0..3 {
             e.0[k] = e.0[k].min(lo[k]);
             e.1[k] = e.1[k].max(hi[k]);
         }
+    }
+    if let (Some((id, _)), Some(whole)) = (of, so_far) {
+        bounds.insert(id, whole);
     }
     (bounds, scan)
 }
@@ -517,20 +570,27 @@ fn sync_volumes(
 ) {
     // No way out of here when nothing is found: no bounds is what clears the volumes,
     // blocks, living actors and heights below.
-    let (mut bounds, mut scan) = gather(parts.iter(), &sim);
-    if let Some(c) = compare.as_deref_mut() {
-        c.used.clone_from(&bounds);
-    }
+    //
     // A corpse with a ragdoll is hit on its ragdoll bodies (`fnv_phys::ragdoll`). A living
     // actor in a code mod's rig keeps its volume: VATS, aim assist and the AI find actors by
     // their volumes, and with it dropped no one near the player (where the motion overhaul
     // builds rigs) could be targeted in VATS [observed in NVForever: the owner's play of
     // 2026-12-13, "anyone too close would prevent it from working"].
-    bounds.retain(|&id, _| sim.present(id) && (!phys.world.has_ragdoll(id) || phys.world.has_living_ragdoll(id)));
     // [design, #5771] A body drawn in the staged place (the far side of a seamless door) is
     // in another place than this physics world's: no volume and no block here.
-    if let Some(staged) = staged.as_deref().filter(|s| !s.0.is_empty()) {
-        bounds.retain(|id, _| !staged.0.contains(id));
+    let left_out = |id: u32| {
+        !sim.present(id)
+            || (phys.world.has_ragdoll(id) && !phys.world.has_living_ragdoll(id))
+            || staged.as_deref().is_some_and(|s| s.0.contains(&id))
+    };
+    // The comparison looks at every actor's bounds.
+    let early = compare.is_none() && pass_over();
+    let (mut bounds, mut scan) = gather(parts.iter(), &sim, |id| early && left_out(id));
+    if let Some(c) = compare.as_deref_mut() {
+        c.used.clone_from(&bounds);
+    }
+    if !early {
+        bounds.retain(|&id, _| !left_out(id));
     }
     let stale: Vec<u32> = phys.world.actor_volumes().filter(|id| !bounds.contains_key(id)).collect();
     for id in stale {
@@ -551,6 +611,7 @@ fn sync_volumes(
             }
         }
     }
+    let mut caps: Vec<PartCapsule> = Vec::new();
     for (&id, &(lo, hi)) in &bounds {
         let dead = crate::combat::is_dead(script.as_deref(), id);
         let v = volume_for(lo, hi, dead);
@@ -581,7 +642,7 @@ fn sync_volumes(
         match posed {
             Some(p) => {
                 let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
-                let mut caps = part_capsules(&p.segments, size);
+                part_capsules_into(&p.segments, size, &mut caps);
                 if phys.world.actor_part_count(id) != caps.len() {
                     debug!("actor {id:08X}: {} part capsules (size {size:.0}, bounds {lo:?}..{hi:?}): {caps:?}", caps.len());
                 }
@@ -706,7 +767,7 @@ impl ScanCompare {
 
     /// [`Self::used`] against the walk over every mesh.
     fn check_bounds(&mut self, every_mesh: &EveryMeshes, sim: &SimState) {
-        let (full, full_scan) = gather(every_mesh.iter().map(|(_, part, _)| part), sim);
+        let (full, full_scan) = gather(every_mesh.iter().map(|(_, part, _)| part), sim, |_| false);
         let marked = every_mesh.iter().filter(|(_, _, has)| *has).count();
         self.meshes.clear();
         let mut walked = HashMap::with_capacity(self.walked.len());
@@ -1192,6 +1253,71 @@ mod tests {
         assert!(world.resource::<PhysState>().actor_heights.contains_key(&id));
         assert!(world.resource::<ActorBlocks>().list.iter().any(|b| b.actor == id));
         assert!(world.resource::<HitVolumes>().living.iter().any(|l| l.0 == id));
+    }
+
+    /// The meshes of those that get no volume are passed over in the walk: the bounds of the
+    /// others are the same to the bit as when they were left out after it, and so are the
+    /// counts, also with the meshes of several actors mixed.
+    #[test]
+    fn passing_over_gives_the_bounds_of_leaving_out_afterwards() {
+        let ids = [ACHR_REF, ACRE_REF, STATIC_REF, 0x1003, 0x1004, 0x1005];
+        let sim = sim_of(&ids.map(|id| (id, if id == STATIC_REF { *b"REFR" } else { *b"ACHR" })));
+        let mut seed = 7u32;
+        let mut below = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        for round in 0..200 {
+            let mut id = ids[0];
+            let meshes: Vec<_> = (0..below(60))
+                .map(|_| {
+                    // Mostly one after another.
+                    if below(4) == 0 {
+                        id = ids[below(ids.len() as u32) as usize];
+                    }
+                    let at = [below(4000) as f32 * 0.37, below(4000) as f32 * -0.51, below(300) as f32 * 0.13];
+                    let vis = if below(5) == 0 { InheritedVisibility::HIDDEN } else { InheritedVisibility::VISIBLE };
+                    (RefVisual(id), the_box(), placement(at), vis)
+                })
+                .collect();
+            let out: Vec<u32> = ids.into_iter().filter(|_| below(3) == 0).collect();
+            let walk = |early: bool| gather(meshes.iter().map(|(r, aabb, at, vis)| (r, aabb, at, vis)), &sim, |id| early && out.contains(&id));
+            let ((mut after, all), (early, counted)) = (walk(false), walk(true));
+            after.retain(|id, _| !out.contains(id));
+            let bits = |b: &Bounds| b.iter().map(|(&id, (lo, hi))| (id, lo.map(f32::to_bits), hi.map(f32::to_bits))).collect::<Vec<_>>();
+            assert_eq!(bits(&early), bits(&after), "round {round}");
+            assert_eq!(counted, all, "round {round}");
+        }
+    }
+
+    /// The whole step, with the comparison (which leaves out after the walk) and without: an
+    /// actor in the staged place gets nothing, one that leaves it does, one that enters it
+    /// loses what it had.
+    #[test]
+    fn an_actor_passed_over_has_no_volume_no_block_and_is_not_among_the_living() {
+        let mut with = app(sim());
+        let mut without = app(sim());
+        without.world_mut().remove_resource::<ScanCompare>();
+        without.edit_schedule(Update, |schedule| *schedule = Schedule::new(Update));
+        without.add_systems(Update, sync_volumes);
+        for app in [&mut with, &mut without] {
+            mesh(app, ACHR_REF, [0.0; 3]);
+            mesh(app, ACRE_REF, [300.0, 0.0, 0.0]);
+        }
+        for staged in [vec![], vec![ACRE_REF], vec![ACHR_REF], vec![ACHR_REF, ACRE_REF], vec![]] {
+            let [a, b] = [&mut with, &mut without].map(|app| {
+                app.insert_resource(crate::seamless::StagedActors(staged.iter().copied().collect()));
+                app.update();
+                let world = app.world();
+                let vols = world.resource::<HitVolumes>();
+                let phys = world.resource::<PhysState>();
+                let shapes: Vec<_> = volumes(app).into_iter().map(|id| (id, phys.world.actor_volume(id))).collect();
+                (shapes, world.resource::<ActorBlocks>().list.clone(), vols.living.clone(), vols.scan, vols.count)
+            });
+            assert_eq!(a, b, "staged {staged:08X?}");
+            let ids: Vec<u32> = a.0.iter().map(|v| v.0).collect();
+            assert_eq!(ids, [ACHR_REF, ACRE_REF].into_iter().filter(|id| !staged.contains(id)).collect::<Vec<_>>());
+        }
     }
 
     /// A guest's stand-in is hit where its hit pose puts it, not where its drawn body is,

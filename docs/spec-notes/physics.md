@@ -935,31 +935,29 @@ decides what the next query refresh costs.
   identical pose. On the towns route, the refresh under the player controller cost
   1.7-2.6 ms a frame, most of it these writes [observed: tracy spans
   `phys::refresh_detect` under `phys::player_move`, 2026-11-03].
-- **Now**: the capsules are colliders of no body, placed with `Collider::set_position`.
-  That flags only `POSITION`, which takes the capsules off the forced re-parent path
-  (removal, re-insertion as a new leaf, forced full refit). It does not end every
-  re-insertion or refit: a capsule inside its margin leaves the tree untouched, one that
-  leaves it is updated in place or, when only a small batch of leaves moved, re-inserted
-  by SAH descent [design: `update.rs:139`, `:216-223`], and a frame can still take a
-  full refit for other reasons [design: `:288`].
+- **From 2026-11-03** the capsules were colliders of no body, placed with
+  `Collider::set_position`, which flags only `POSITION`. That took them off the forced
+  re-parent path, but the limbs of every moving actor still left their boxes in the tree,
+  which were brought up to date for the first ray that could see them, and the next step
+  looked at them once more [design: `geometry/broad_phase_bvh/update.rs:139`, `:216-223`].
+- **Now** they are not in the physics world at all (`crates/fnv-phys/src/volumes.rs`): each
+  actor keeps its own list of capsules, placed at `body pose * pose on the body` (the product
+  rapier forms for an attached collider, from the same operands [design: rapier
+  `pipeline/user_changes.rs:24`]), with a box round each and one round them all.
+  `Queries::ray`, `ray_all`, `sweep`, `overlap` and `character_overlap`, and the character's
+  contacts with the dead, ask the tree first and then the capsules of the actors whose boxes
+  the query meets [design]. Any new query that is to meet hit volumes has to ask both.
   - Each kinematic body stays as it was, moved as before. The body set, `state_digest`
-    and the body counts are unchanged.
-  - A write queues `(collider, body, pose on the body)`. `PhysWorld::flush_hit_volumes`
-    places the capsule at `body pose * pose on the body`, at the start of every query
-    refresh that has work and at the start of every `step`
-    [design: `crates/fnv-phys/src/world.rs:820,865`, `actors.rs:311`]. That is the same
-    product, from the same operands, at the same point where rapier places an attached
-    collider [design: rapier `pipeline/user_changes.rs:24`]. So poses read after a
-    refresh are bit-identical to the attached ones, and direct reads before a refresh
-    (aim points, part centres) are exactly as stale as before.
-  - A new capsule starts where rapier puts a new attached one
-    [design: rapier `dynamics/rigid_body_components.rs:1242`]. Removing the actor
-    removes its capsules explicitly [design: `actors.rs:284`].
-  - `update_queries_for` and `step` are the only rapier pipeline entry points in
-    `fnv-phys`. Any new direct call into rapier's pipeline needs a flush first.
-  - A parentless collider gets no soft-CCD or motion margin from a parent
-    [design: rapier `geometry/collider.rs:623-651`]. That only changes broad-phase
-    culling: the exact shape tests decide every hit.
+    and the counts of bodies and colliders in `Stats` are unchanged.
+  - A write still marks the world `DirtyBy::HitVolume`, and the refreshes come when they
+    did. With no other cause a refresh now has nothing to do. With one (a body struck since
+    the last step, an actor added) it is the same full pass as before, which also finds the
+    loose bodies' contacts: left out, they could come to rest elsewhere [design].
+  - The answers are those of attached capsules to the bit, exact ties included (tests
+    `hitvol_diff_*`, below).
+  - The order in which the broad phase lists contacts that begin within one step follows the
+    shape of its tree [design: rapier `geometry/broad_phase_bvh/update.rs`, the pair
+    traversal]. The capsules no longer shape it, as they did anew with every drawn frame.
 - **Identical writes are skipped**: a `set_actor_parts` call whose volume and parts
   match the last write to the bit writes nothing and dirties nothing
   [design: `actors.rs:234`]. This holds in both representations.
@@ -967,17 +965,21 @@ decides what the next query refresh costs.
   the attached capsules again, for comparison
   [design: `engine/nvf-play/src/phys.rs:158-172`]. The library switch is
   `PhysWorld::set_standalone_hit_volumes`, on by default. The startup log says which is
-  in use (`actor hit volumes: standalone colliders` or `... attached to their bodies`).
+  in use (`actor hit volumes: beside the physics world` or `... attached to their bodies`).
   The `phys-refresh:` line ends with `hitvol_standalone=<0|1>`.
 - **What a query asks for decides what its refresh costs** (#4962, #5397). A `Filter`
   that leaves every actor hit volume out (`no_actors`, or both `BIPED` and `DEAD_BIP`
   excluded) is `Filter::skips_actor_volumes`; a query with it asks through
-  `PhysWorld::queries_no_hitvol`, which does not rebuild the broad and narrow phase for a
-  mark whose only cause is hit volumes. `PhysState::ray` and `ray_all` use it, so ground
+  `PhysWorld::queries_no_hitvol`, which does not refresh for a mark whose only cause is hit
+  volumes. `PhysState::ray` and `ray_all` use it, so ground
   probes and other actor-blind rays do not pay for actor poses written since the last
   refresh. A filter that keeps actor volumes asks the full `queries()`, as before: the
   may-hit test `queries_for_ray` also applies is a sweep of every actor's bounds per ray,
   and sending all rays through it measured slower in `battle-25`.
+  [design] Ground rays pass a list of walking characters in reference order,
+  sometimes followed by the player. A long exclusion list checks this order
+  once and searches the ordered part by bisection. Later additions still
+  count. `NVF_WALK_FILTER=0` restores the linear search.
   `PhysState::add_npc` reads the drawn ground with the same vertical ray as before, but
   before `add_character`: adding marks `DirtyBy::Bodies`, so the ray used to rebuild the
   whole broad and narrow phase inside the add for a ground that leaves characters out.
@@ -2256,6 +2258,19 @@ too high). The fence top is a triangle mesh too, so "mesh against box" does not 
 it. Ideas for a capture: drops onto a single straight branch or a second thin static edge
 at several speeds; a drop from below the branches' level (e.g. `SetPos` 5 above a branch
 at the rim).
+
+[design] The controller's ground check at the end of a move wants to know whether anything
+holds the character up, and on a mesh it asks one triangle at a time, the one below the
+character's middle first, and stops at the first that does (`vendor/rapier3d`,
+`mesh_grounds`). The published check worked out the contacts with every triangle whose box
+is near the character (two for each square of the terrain it stands over, more on a
+street's mesh) before it asked. Each triangle's contacts are worked out by themselves, so
+the answer is the same (`crates/fnv-phys/tests/ground_first.rs`, and
+`controller_reference.rs` for whole moves). `NVF_WALK_GROUND=0` gives the published check.
+
+[design] Filter exclusions keep up to three keys in the filter. The fourth
+spills to a vector, preserving order and duplicates. NVF_FILTER_INLINE=0
+starts with a vector. Array literals convert with `.into()`.
 
 ### 6.4.2 Running down slopes: staying on the ground (playtest list 4 item 8, 2026-10-13)
 
@@ -3932,6 +3947,11 @@ where the road piece 0x00104FB6 meets the ground [observed: `fnvtool phys walk` 
 the ripples themselves: on the road the first rule smoothed nothing. Over rough ground
 the controller also snaps the feet down 4-6 units in a step (§6.4.2) and climbs steep
 rock (0x00107B90) in 3-unit steps every other fixed step.
+
+[design] After the last step, a batch with more than eight walkers uses one
+exclusion list for the player and the walkers. Each job updates its own
+drawn height and lift from the ray it already casts. The player's ray still
+precedes the batch. `NVF_WALK_SINKS=0` restores the separate correction pass.
 
 **Now** [design; `engine/nvf-play/src/phys/step_lift.rs`]: every character (the player
 and the actors the controller walks) has a drawn lift. In each fixed step on the ground,

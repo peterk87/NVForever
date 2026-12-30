@@ -801,6 +801,20 @@ impl PhysWorld {
                 visit(self.contact_side(handle, owner, collider), corpse);
             }
         }
+        // The dead whose capsules are kept beside the colliders (`crate::volumes`).
+        for m in self.volumes_near(&crate::Filter::default(), |b| b.intersects(&bounds)) {
+            if !matches!(m.owner, Owner::Actor { layer: crate::layers::DEAD_BIP, .. }) || !interested(m.owner) {
+                continue;
+            }
+            manifolds.clear();
+            let _ = DefaultQueryDispatcher.contact_manifolds(
+                &pos.inv_mul(&m.volume.pose), c.shape.as_ref(), &m.volume.shape,
+                near_corpse, &mut manifolds, &mut None,
+            );
+            if manifolds.iter().any(|m| m.points.iter().any(|p| p.dist <= near_corpse)) {
+                visit(crate::contacts::ContactSide { owner: m.owner, static_collider: None }, true);
+            }
+        }
     }
 
     pub fn remove_character(&mut self, c: Character) {

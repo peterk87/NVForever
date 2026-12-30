@@ -1640,7 +1640,7 @@ fn character_rests_on_contact_shells() {
     // Dropped from above, the controller ends where the arrival rule puts the feet.
     let mut c = w.add_character(1, p, [0.0, 0.0, 60.0]);
     let s = settle(&mut w, &mut c, 90);
-    let a = w.arrival([0.0, 0.0, 60.0], &p, &Filter { exclude: vec![c.key()], ..f.clone() });
+    let a = w.arrival([0.0, 0.0, 60.0], &p, &Filter { exclude: [c.key()].into(), ..f.clone() });
     assert!(s.grounded && (s.feet[2] - TERRAIN_SHELL).abs() < 0.02, "{:?}", s.feet);
     assert!((s.feet[2] - a.feet[2]).abs() < 0.02 && s.gap == TERRAIN_SHELL);
     // Standing still, it stays there.
@@ -2294,7 +2294,7 @@ fn a_hit_volume_only_mark_waits_for_a_query_that_can_see_it() {
 
 #[test]
 fn standalone_hit_volumes_answer_as_attached_ones_to_the_bit() {
-    // The same writes into a world with attached capsules and one with standalone ones
+    // The same writes into a world with attached capsules and one with its own beside it
     // (both set explicitly, whatever the default): every query, aim point, body digest and
     // step agrees to the bit, including aim points read between a write and the next refresh.
     let mut a = ground();
@@ -2338,7 +2338,7 @@ fn standalone_hit_volumes_answer_as_attached_ones_to_the_bit() {
     assert_eq!(a.state_digest(), b.state_digest());
     assert_eq!((a.stats().bodies_kinematic, a.stats().colliders), (b.stats().bodies_kinematic, b.stats().colliders));
     assert!(a.remove_actor_volume(0x10) && b.remove_actor_volume(0x10));
-    assert_eq!(a.stats().colliders, b.stats().colliders, "the standalone colliders went with the volume");
+    assert_eq!(a.stats().colliders, b.stats().colliders, "the capsules went with the volume");
     assert_eq!(look(&mut a), look(&mut b));
     assert!(b.queries().ray([0.0, 0.0, 90.0], [1.0, 0.0, 0.0], 1000.0, &Filter::default()).is_none());
 }
@@ -2814,16 +2814,17 @@ fn loose_items_float_or_sink_by_material() {
 
 // --- attached vs standalone hit volumes: differential tests ---
 //
-// Each scenario drives a world with attached part capsules and one with standalone ones
-// (`PhysWorld::set_standalone_hit_volumes`, both set explicitly) through the same script and
-// compares every answer. Exact ties are built on purpose: before #1459 first-hit `ray`/`sweep`
+// Each scenario drives a world with attached part capsules and one with standalone ones,
+// kept beside it (`PhysWorld::set_standalone_hit_volumes`, both set explicitly), through the
+// same script and compares every answer. Exact ties are built on purpose: before #1459 first-hit `ray`/`sweep`
 // kept the first of equal costs in tree-traversal order [design: parry3d 0.31.1
 // `partitioning/bvh/bvh_traverse.rs:393`] and `ray_all` broke equal distances only by owner;
 // several segments can share a part id [design: engine/nvforever/src/limbs.rs:334]. Now all
 // three break ties by owner, segment and hit geometry (`first_hit`, physics.md §5.1).
 //
 // Every scenario (`hitvol_diff_*`) compares to the bit: owner, part, normal, point, distance,
-// hit order, aim points, body states, the character. The comments above six of them keep the
+// hit order, aim points, body states, the character and what it touches; and that both worlds
+// refreshed at the same moments, for the same causes. The comments above six of them keep the
 // divergences observed before #1459, when they were `#[ignore]`d and a relaxed run of each
 // (`hitvol_ties_*`, removed in #7295 once the bit-exact runs passed) accepted exact ties.
 
@@ -3009,6 +3010,12 @@ impl Pair {
     /// Panics listing every answer that differed.
     fn finish(self) {
         assert!(self.asked > 0);
+        // A refresh finds the loose bodies' contacts too: it comes when it did.
+        let refreshed = |w: &PhysWorld| {
+            let s = w.refresh_stats();
+            (s.refreshes, s.by_consumer, s.hitvol_only, s.marks, s.refreshes_with, s.step_absorbed)
+        };
+        assert_eq!(refreshed(&self.a), refreshed(&self.s));
         assert!(self.diffs.is_empty(), "{}", summary(&self.diffs, self.asked));
         println!("{} answers, all equal to the bit", self.asked);
     }
@@ -3436,8 +3443,10 @@ fn crowd_probe() -> Probe {
 
 /// Scenario 6: 20 actors of 19 parts each, posed from a seeded generator over 50 frames (every actor
 /// written each frame before any query), with falling boxes and a walking character; every
-/// third frame the writes go straight into the step. With `twins`, the last two actors copy
-/// the first two exactly (coincident actors in a full tree).
+/// third frame the writes go straight into the step. One of the actors is dead and lies in the
+/// character's way every second frame; a blast throws the boxes now and then, between the
+/// writes and the queries. With `twins`, the last two actors copy the first two exactly
+/// (coincident actors in a full tree).
 fn crowd(twins: bool) {
     let mut p = Pair::new(ground_with_boxes);
     let params = CharacterParams::default();
@@ -3445,15 +3454,28 @@ fn crowd(twins: bool) {
     let mut cs = p.s.add_character(9, params, [30.0, -100.0, 0.0]);
     let probe = crowd_probe();
     let mut rng = Lcg(0x5eed_2026_1103);
+    let mut touched = false;
     for frame in 0..50 {
         let mut poses: Vec<(HitVolume, Vec<PartCapsule>)> = (0..20).map(|i| crowd_pose(i, &mut rng)).collect();
         if twins {
             poses[18] = poses[0].clone();
             poses[19] = poses[1].clone();
         }
+        poses[5].0.dead = true;
+        if frame % 2 == 1 {
+            let (to, from) = (ca.feet, poses[5].0.feet);
+            let shift = |p: [f32; 3]| [0, 1, 2].map(|i| p[i] - from[i] + to[i]);
+            poses[5].0.feet = to;
+            for c in &mut poses[5].1 {
+                (c.a, c.b) = (shift(c.a), shift(c.b));
+            }
+        }
         p.act(|w| {
             for (i, (v, parts)) in poses.iter().enumerate() {
                 w.set_actor_parts(0x100 + i as u32, *v, parts);
+            }
+            if frame % 4 == 2 {
+                w.push_dynamic([190.0, 0.0, 0.0], 400.0, 150.0);
             }
         });
         let input = CharacterInput { velocity: [120.0, 25.0 * ((frame % 9) as f32 - 4.0)], ..Default::default() };
@@ -3469,11 +3491,24 @@ fn crowd(twins: bool) {
         let (xa, xs) = (ans_character(&sa, &ca), ans_character(&ss, &cs));
         p.compare(&ctx, vec![xa], vec![xs]);
         p.check(&ctx, &probe);
+        // What the character touches or is near: of the hit volumes, the dead alone.
+        let near = |w: &PhysWorld, c: &Character| {
+            let mut met: Vec<String> = Vec::new();
+            w.visit_character_contacts(c, |_| true, |side, corpse| met.push(format!("{:?} {:?} {corpse}", side.owner, side.static_collider)));
+            met.sort();
+            ans_plain("contacts".into(), format!("{met:?}"), Vec::new())
+        };
+        let stands = |w: &mut PhysWorld, c: &Character| ans_plain("stands".into(), format!("{:?}", w.queries().character_overlap(c, c.feet)), Vec::new());
+        let (na, ns) = (near(&p.a, &ca), near(&p.s, &cs));
+        touched |= na.shown.contains("Actor");
+        let (oa, os) = (stands(&mut p.a, &ca), stands(&mut p.s, &cs));
+        p.compare(&ctx, vec![na, oa], vec![ns, os]);
         if !straight {
             p.act(|w| w.step());
         }
         p.check_boxes(&ctx);
     }
+    assert!(touched, "the dead actor was never near the character");
     assert_eq!(p.a.stats().steps, 50);
     assert_eq!((p.a.actor_volumes().count(), p.a.actor_part_count(0x100)), (20, 19));
     p.finish();

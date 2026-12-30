@@ -1,3 +1,4 @@
+// Modified by NVForever: the pairs worked out among threads the program lends; see README.nvforever.md.
 //! `NarrowPhase::compute_contacts`: the per-step contact-update drivers
 //! (single-threaded loop and broadcast parallel-for over the update
 //! candidates), plus the deferred solver-graph coloring pass.
@@ -21,6 +22,23 @@ use crate::math::Real;
 #[cfg(all(feature = "parallel", feature = "unsync-callbacks"))]
 use crate::pipeline::ActiveHooks;
 use crate::pipeline::{ActiveEvents, EventHandler, PhysicsHooks};
+
+/// NVForever: how many pairs there have to be before others are asked to help, and how many of
+/// them make a piece. Most of a small number are at rest and done at once.
+#[cfg(all(feature = "std", not(any(feature = "parallel", feature = "unsync-callbacks"))))]
+const SHARED_FROM: usize = 64;
+#[cfg(all(feature = "std", not(any(feature = "parallel", feature = "unsync-callbacks"))))]
+const SHARED_BLOCK: usize = 16;
+
+/// What a piece of the shared pairs leaves for the thread that asked.
+#[cfg(all(feature = "std", not(any(feature = "parallel", feature = "unsync-callbacks"))))]
+#[derive(Clone, Default)]
+struct SharedPart {
+    /// The pairs of the block whose place in the solver graph may have changed, a bit each.
+    dirty: u16,
+    force_full_rebuild: bool,
+    transitions: Vec<PairTransition>,
+}
 
 impl NarrowPhase {
     pub(crate) fn compute_contacts(
@@ -99,7 +117,9 @@ impl NarrowPhase {
         #[cfg(not(feature = "parallel"))]
         let mut transitions: Vec<PairTransition> = Vec::new();
         #[cfg(not(feature = "parallel"))]
-        let process_pair = |edge: &mut crate::data::graph::Edge<ContactPair>, edge_id: u32| {
+        let process_pair = |edge: &mut crate::data::graph::Edge<ContactPair>,
+                            edge_id: u32,
+                            transitions: &mut Vec<PairTransition>| {
             pair_update::process_pair(
                 edge,
                 edge_id,
@@ -116,7 +136,7 @@ impl NarrowPhase {
                 &awake_body_mask,
                 hints_ptr,
                 soft_ctx,
-                &mut transitions,
+                transitions,
             )
         };
         // Takes the hooks as an argument rather than capturing them: under
@@ -151,15 +171,65 @@ impl NarrowPhase {
         // prefetcher can't predict; prefetch a few iterations ahead.
         const PREFETCH_AHEAD: usize = 4;
 
+        // NVForever: the pairs among the threads the program lends (`crate::nvf_share`), as the
+        // `parallel` feature has them among rayon's below.
+        #[cfg(all(feature = "std", not(any(feature = "parallel", feature = "unsync-callbacks"))))]
+        let share = (update_candidates.len() >= SHARED_FROM)
+            .then(crate::nvf_share::wanted)
+            .flatten();
+        #[cfg(all(feature = "std", not(any(feature = "parallel", feature = "unsync-callbacks"))))]
+        if let Some(share) = share {
+            let candidates = &update_candidates[..];
+            let mut parts = vec![SharedPart::default(); candidates.len().div_ceil(SHARED_BLOCK)];
+            {
+                let edges_ptr = &crate::utils::SyncPtr(self.contact_graph.graph.edges.as_mut_ptr());
+                let parts_ptr = &crate::utils::SyncPtr(parts.as_mut_ptr());
+                crate::nvf_share::run(share, parts.len(), &|n| {
+                    let start = n * SHARED_BLOCK;
+                    let block = &candidates[start..(start + SHARED_BLOCK).min(candidates.len())];
+                    // SAFETY: each part is worked on once, by one thread.
+                    let part = unsafe { &mut *parts_ptr.add(n) };
+                    for (i, id) in block.iter().enumerate() {
+                        if let Some(next_id) = block.get(i + PREFETCH_AHEAD) {
+                            crate::utils::prefetch_read::<2, _>(
+                                edges_ptr.add(*next_id as usize) as *const _
+                            );
+                        }
+                        // SAFETY: `update_candidates` is deduplicated, so each edge (and its
+                        //         solver hint) belongs to one part.
+                        let edge = unsafe { &mut *edges_ptr.add(*id as usize) };
+                        match process_pair(edge, *id, &mut part.transitions) {
+                            OUTCOME_RECYCLED_REQUALIFIED | OUTCOME_FULL => part.dirty |= 1 << i,
+                            OUTCOME_FULL_COMPOSITE | OUTCOME_CLEARED_IN_GRAPH => {
+                                part.dirty |= 1 << i;
+                                part.force_full_rebuild = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+            for (part, block) in parts.iter_mut().zip(candidates.chunks(SHARED_BLOCK)) {
+                for (i, id) in block.iter().enumerate() {
+                    if part.dirty & (1 << i) != 0 {
+                        solver_graph_dirty.push(*id);
+                    }
+                }
+                force_full_rebuild |= part.force_full_rebuild;
+                transitions.append(&mut part.transitions);
+            }
+        }
+        #[cfg(all(not(feature = "parallel"), any(not(feature = "std"), feature = "unsync-callbacks")))]
+        let share = None::<()>;
+
         #[cfg(not(feature = "parallel"))]
-        {
-            let mut process_pair = process_pair;
+        if share.is_none() {
             let edges = &mut self.contact_graph.graph.edges;
             for (i, id) in update_candidates.iter().enumerate() {
                 if let Some(next_id) = update_candidates.get(i + PREFETCH_AHEAD) {
                     crate::utils::prefetch_read::<2, _>(&edges[*next_id as usize]);
                 }
-                match process_pair(&mut edges[*id as usize], *id) {
+                match process_pair(&mut edges[*id as usize], *id, &mut transitions) {
                     OUTCOME_RECYCLED_REQUALIFIED | OUTCOME_FULL => {
                         solver_graph_dirty.push(*id);
                     }
@@ -170,7 +240,10 @@ impl NarrowPhase {
                     _ => {}
                 }
             }
+        }
 
+        #[cfg(not(feature = "parallel"))]
+        {
             // Canonical order, matching what the parallel path's fold + sort produces.
             // The candidates are gathered per-collider adjacency in the sparse-awake
             // regime, so pushing in visit order is NOT ascending edge id — and this list

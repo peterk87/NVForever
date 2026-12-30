@@ -100,6 +100,32 @@ pub const MAX_AWAKE_CROWDED: f32 = 3.0;
 /// (or roused) first; the others get [`MAX_AWAKE_CROWDED`] [engineering choice].
 pub const FULL_TIME: usize = 4;
 
+/// [`CALM_TIME`] for a ragdoll under [`MAX_AWAKE_CROWDED`]: calm for this long it settles
+/// (or is held at once when all but still, [`CALM_QUIET`]), not only after 1.5 s. A cost
+/// guard for battles like that limit [design]: a fall can leave less than 1.5 s before the settle
+/// that ends those 3 s begins at 2.25 s. What the eye gets is the same settle, sooner: a
+/// corpse whose bones all stayed under [`CALM_SPEED`] and [`CALM_SPIN`] for three windows
+/// slows to a stop over [`MIN_SETTLE`]. The [`FULL_TIME`] youngest, a corpse in water and
+/// slow motion keep [`CALM_TIME`]. `NVF_RAGDOLL_CROWDED_CALM=0` is the old way.
+pub const CALM_TIME_CROWDED: f32 = 0.75;
+
+/// How long a ragdoll has to have been calm before it settles or is held: [`CALM_TIME`], or
+/// [`CALM_TIME_CROWDED`] for one of a crowd (`crowded`: under [`MAX_AWAKE_CROWDED`] and not
+/// in water) while that rule is on (`sooner`, [`crowded_calm_sooner`]).
+pub(crate) fn calm_time(crowded: bool, sooner: bool) -> f32 {
+    if crowded && sooner {
+        CALM_TIME_CROWDED
+    } else {
+        CALM_TIME
+    }
+}
+
+/// `NVF_RAGDOLL_CROWDED_CALM` (on unless `=0`): [`CALM_TIME_CROWDED`].
+fn crowded_calm_sooner() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_RAGDOLL_CROWDED_CALM").map_or(true, |v| v.trim() != "0"))
+}
+
 /// [`MAX_AWAKE`] for a ragdoll in water (`fnv_phys::buoyancy`): long enough for a corpse
 /// on a deep bed to rise to the surface and settle there [design: from 400 units down it
 /// takes about 10 s].
@@ -1272,6 +1298,35 @@ fn moved_pose(pose: &[Option<Iso>], parts: &[usize], to: [f32; 3]) -> Option<Vec
     Some(pose.iter().enumerate().map(shift).collect())
 }
 
+/// `NVF_CORPSE_POSE_REST` (on unless `=0`): [`pose`] leaves a corpse at rest alone
+/// ([`lies_still`]); `=0`: it reads and judges its bodies in every frame, as before.
+fn rest_untouched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_CORPSE_POSE_REST").is_none_or(|v| v != "0"))
+}
+
+/// Whether corpse `c` of actor `id` lies at rest with its bones in that pose already, on
+/// ground that is there, and nothing has happened to it since: [`pose`] has nothing to do.
+///
+/// Held at rest its bodies are fixed and stay where they were when it settled, and every
+/// question [`pose`] asks of them got its answer then. What changes one is asked here:
+/// a hit or a blast sets it moving and ends its rest (`PhysWorld::is_ragdoll_at_rest`, false
+/// too once its bodies are out of the world), the player's grab holds it, the frame after its settle still has that to end (`settle`),
+/// a lifted one still has its speed capped, one whose bones lay over cells not loaded yet is
+/// still to be measured against the ground (`measured`; `from_host`: not one that lies as the
+/// host's game has it), and its place or its trunk's cell can be gone. (The terrain under it
+/// comes and goes with the cell.)
+fn lies_still(phys: &PhysState, c: &Corpse, id: u32, from_host: bool) -> bool {
+    c.settled
+        && (c.measured || from_host)
+        && c.settle.is_none()
+        && c.capped <= 0.0
+        && phys.world.is_ragdoll_at_rest(id)
+        && !phys.world.ragdoll_held(id)
+        && same_place(c.place, (phys.space, phys.worldspace))
+        && phys.world.ragdoll_trunk_bone(id).is_some_and(|first| phys.ready_at(first))
+}
+
 /// Write the ragdolls' bodies to their bones, and take out of the world the ragdolls
 /// whose ground or whose actor is gone.
 pub(crate) fn pose(
@@ -1308,6 +1363,7 @@ pub(crate) fn pose(
     moving.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let full_time: HashSet<u32> = moving.iter().take(FULL_TIME).map(|m| m.1).collect();
     let mut seen = HashSet::new();
+    let untouched = rest_untouched();
     for (rig, mut c, vis) in &mut corpses {
         let rig = rig_of(rig);
         if !c.live {
@@ -1319,6 +1375,10 @@ pub(crate) fn pose(
             phys.world.remove_ragdoll(id);
             ragdolls.forget(id);
             c.live = false;
+            continue;
+        }
+        if untouched && lies_still(&phys, &c, id, ragdolls.from_host.contains(&id)) {
+            seen.insert(id);
             continue;
         }
         let Some(nodes) = phys.world.ragdoll_nodes(id) else {
@@ -1504,14 +1564,17 @@ pub(crate) fn pose(
             Woken::Fresh if crowded => MAX_AWAKE_CROWDED,
             Woken::Fresh => MAX_AWAKE,
         };
-        let limit = if phys.world.ragdoll_in_water(id) { limit.max(MAX_AWAKE_IN_WATER) } else { limit };
-        let last_window = ragdolls.calm.get(&id).map_or((0.0, 0.0), |m| (m.speed, m.spin));
-        let (moving, quiet) = ragdolls.calm.get(&id).map_or((false, true), |m| (m.moving, m.quiet));
-        let spinner = ragdolls.calm.get(&id).map_or_else(String::new, |m| m.spinner.clone());
+        let asleep = phys.world.ragdoll_asleep(id);
+        // One asleep needs no limit (the probe tells it): whether each body lies in water was
+        // most of what a corpse at rest cost in every frame.
+        let limit = if (!asleep || probe_on) && phys.world.ragdoll_in_water(id) { limit.max(MAX_AWAKE_IN_WATER) } else { limit };
+        let (last_window, moving, quiet) = ragdolls.calm.get(&id).map_or(((0.0, 0.0), false, true), |m| ((m.speed, m.spin), m.moving, m.quiet));
         let (awake, calm_for) = (c.awake, c.calm);
+        // How long calm sets it at rest: sooner for one of a crowd, as its time limit is.
+        let calm_needed = calm_time(crowded && limit < MAX_AWAKE_IN_WATER, crowded_calm_sooner());
         // How it is set at rest this frame, if it is (#2083's probe logs it first).
         let mut rest_how: Option<&'static str> = None;
-        if phys.world.ragdoll_asleep(id) {
+        if asleep {
             // The physics engine put every body to sleep: nothing moves.
             rest_how = Some("slept");
         } else if slowed {
@@ -1552,6 +1615,7 @@ pub(crate) fn pose(
                 if !s.calm && moving {
                     ragdolls.held += 1;
                     ragdolls.held_crowded += usize::from(s.crowded);
+                    let spinner = ragdolls.calm.get(&id).map_or("", |m| m.spinner.as_str());
                     info!(
                         "ragdoll: actor {id:08X} held at rest still moving after {:.1} s{} (calm for {:.2} s), settled over {:.2} s from {:.1} units/s and {:.2} rad/s to {:.1} units/s and {:.2} rad/s ({} turning fastest)",
                         awake,
@@ -1562,16 +1626,16 @@ pub(crate) fn pose(
                         s.from.1,
                         last_window.0,
                         last_window.1,
-                        if spinner.is_empty() { "no body" } else { spinner.as_str() }
+                        if spinner.is_empty() { "no body" } else { spinner }
                     );
                 }
             }
-        } else if calm_for >= CALM_TIME && quiet {
+        } else if calm_for >= calm_needed && quiet {
             // Calm and all but still: held at once, nothing left to see stop.
             rest_how = Some("held still");
-        } else if calm_for >= CALM_TIME || awake >= limit - settle_time(limit) {
+        } else if calm_for >= calm_needed || awake >= limit - settle_time(limit) {
             // Calm long enough, or near its time limit: it settles, then is held at rest.
-            let calm = calm_for >= CALM_TIME;
+            let calm = calm_for >= calm_needed;
             let length = if calm { MIN_SETTLE } else { settle_time(limit) };
             c.settle = Some(Settle { elapsed: 0.0, length, calm, crowded: !calm && crowded && limit < MAX_AWAKE_IN_WATER, from: last_window });
             // #2083's probe: what it touches as its settle begins.
@@ -1857,6 +1921,19 @@ pub(crate) mod tests {
         assert!(!super::same_place(Some((Space::Exterior, FREESIDE)), (Space::Exterior, 0x000D_A726)));
         // No place recorded: counts as here.
         assert!(super::same_place(None, (Space::Exterior, FREESIDE)));
+    }
+
+    /// A corpse of a crowd settles after half the calm of another, while that rule is on;
+    /// the youngest few, and every corpse with the rule off, wait the full time.
+    #[test]
+    fn a_calm_corpse_of_a_crowd_settles_sooner() {
+        assert_eq!(calm_time(true, true), CALM_TIME_CROWDED);
+        assert_eq!([calm_time(false, true), calm_time(true, false), calm_time(false, false)], [CALM_TIME; 3]);
+        // Whole calm windows, and fewer of them; before the settle that ends the crowded
+        // limit begins, or the rule would never be the one to set a corpse at rest.
+        assert_eq!(calm_time(true, true), 3.0 * CALM_WINDOW);
+        assert!(calm_time(true, true) < calm_time(false, true));
+        assert!(calm_time(true, true) < MAX_AWAKE_CROWDED - settle_time(MAX_AWAKE_CROWDED));
     }
 
     /// #2083: a ragdoll held at its time limit counts as still moving only when its last
@@ -2300,6 +2377,68 @@ pub(crate) mod tests {
         let mut phys = world.resource_mut::<PhysState>();
         let cell = phys.cell_at([0.0; 3]);
         phys.cells.insert(cell, nvf_play::phys::LoadedCell::default());
+    }
+
+    /// A corpse at rest is left alone by [`pose`] until something happens to it: a hit, its
+    /// ground gone, or another place round the player.
+    #[test]
+    fn a_corpse_at_rest_is_left_alone_until_something_happens_to_it() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut world, e) = killed(false, false, false);
+        world.init_resource::<Time>();
+        world.init_resource::<Time<Virtual>>();
+        run_start(&mut world);
+        let still = |world: &World| lies_still(world.resource::<PhysState>(), world.get::<Corpse>(e).unwrap(), KILLED, false);
+        let settle = |world: &mut World| {
+            assert!(world.resource_mut::<PhysState>().world.set_ragdoll_at_rest(KILLED));
+            world.run_system_once(pose).expect("pose runs");
+        };
+        assert!(!still(&world), "falling");
+        settle(&mut world);
+        assert!(world.get::<Corpse>(e).unwrap().settled && still(&world));
+        // Whole, its trunk's bone is the first of all its bones, to the bit.
+        {
+            let phys = world.resource::<PhysState>();
+            let nodes = phys.world.ragdoll_nodes(KILLED).unwrap();
+            assert_eq!(phys.world.ragdoll_trunk_bone(KILLED), nodes.iter().flatten().next().map(|b| b.translation));
+        }
+        let rest = world.resource::<Ragdolls>().rest.get(&KILLED).cloned();
+        world.clear_trackers();
+        for _ in 0..100 {
+            world.run_system_once(pose).expect("pose runs");
+        }
+        // Even with zero elapsed time the old loop writes the calm timers. Check
+        // the actual system took the shortcut, not just its eligibility predicate.
+        assert_eq!(world.entity(e).get_ref::<Corpse>().unwrap().is_changed(), !rest_untouched());
+        let c = world.get::<Corpse>(e).unwrap();
+        assert!(c.live && c.settled && world.resource::<PhysState>().world.is_ragdoll_at_rest(KILLED), "still there, still at rest");
+        assert!(world.resource::<Ragdolls>().rest.get(&KILLED).cloned() == rest && world.resource::<Ragdolls>().rested == 1);
+        // A hit: it moves, and is looked at again.
+        assert!(world.resource_mut::<PhysState>().world.push_ragdoll(KILLED, [0.0; 3], [100.0, 0.0, 0.0]));
+        assert!(!still(&world));
+        world.run_system_once(pose).expect("pose runs");
+        assert!(!world.get::<Corpse>(e).unwrap().settled);
+        // One lifted before is slowed until its time is over, at rest or not.
+        settle(&mut world);
+        world.get_mut::<Corpse>(e).unwrap().capped = 0.5;
+        assert!(!still(&world));
+        world.get_mut::<Corpse>(e).unwrap().capped = 0.0;
+        assert!(still(&world));
+        // Not measured against all of its ground yet: looked at until it is.
+        world.get_mut::<Corpse>(e).unwrap().measured = false;
+        assert!(!still(&world));
+        world.run_system_once(pose).expect("pose runs");
+        assert!(world.get::<Corpse>(e).unwrap().measured && still(&world));
+        // Another place round the player.
+        let place = world.get::<Corpse>(e).unwrap().place;
+        world.get_mut::<Corpse>(e).unwrap().place = place.map(|(s, w)| (s, w ^ 1));
+        assert!(!still(&world));
+        world.get_mut::<Corpse>(e).unwrap().place = place;
+        // Its ground gone: set aside, its pose kept.
+        unload(&mut world);
+        assert!(!still(&world));
+        world.run_system_once(pose).expect("pose runs");
+        assert!(!world.get::<Corpse>(e).unwrap().live && world.resource::<Ragdolls>().rest.contains_key(&KILLED));
     }
 
     #[test]

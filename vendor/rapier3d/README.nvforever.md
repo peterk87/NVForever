@@ -5,7 +5,7 @@
 Its published VCS metadata names `475caa3ff4646fd9a796b67d14116256f4962bc7`
 and records `dirty: true`; the package checksum identifies the exact published
 source. All 326 published files are retained. Only the Rust files listed
-below differ from that package, each with a modification notice. The standard
+below differ from that package, each with a modification notice; one file is added. The standard
 Apache-2.0 LICENSE text is retained unchanged from the earlier vendored baseline.
 No global Cargo registry source is modified.
 
@@ -111,6 +111,36 @@ splits awake islands only, and waking a body wakes its whole island: what a remo
 alone had held together woke together. Nothing changes for who does not call it; fnv-phys
 does for the neighbours of a taken item (`crates/fnv-phys/src/sides.rs`), beside the
 request above, `removal_leaves_asleep`.
+
+[design] Contacts shared among threads, speed alone too, with the results the same to the bit:
+
+- `src/nvf_share.rs` (new, named in `src/lib.rs`) and
+  `src/geometry/narrow_phase/contacts.rs`: the contacts of the pairs that may touch are worked
+  out by the stepping thread and whoever the program names with `set_share`. The `parallel`
+  feature does the same with rayon, but starts threads of its own and changes how the
+  constraints are solved; it stays off. Each pair writes to its own edge; what follows for the
+  solver graph and the islands is noted by blocks of 16 pairs and taken up afterwards in the
+  order of the pairs, as without helpers. Under 64 pairs, and with nobody named, the published
+  loop runs. `src/utils/mod.rs` gives `SyncPtr` to builds without `parallel` as well.
+  `crates/fnv-phys/tests/shared_contacts.rs` runs ten ragdolls and thirty boxes for 400 steps
+  both ways and compares every body, to the bit.
+
+[design] Continuous collision:
+
+- `src/dynamics/ccd/sweeps.rs`: the sweeps of four fast bodies and more are worked out by the
+  stepping thread and whoever the program names with `set_share`, as contacts are; each body's
+  answer goes to its own place. They only read the bodies, and what they find is applied
+  afterwards, as before. `crates/fnv-phys/tests/shared_contacts.rs` throws drums among its
+  ragdolls for it.
+
+- `src/control/character_controller.rs`: the ground check asks a triangle mesh one triangle
+  at a time and stops at the first that holds the character up, the one below its middle
+  first (`mesh_grounds`). The published check has parry work out the contacts with every
+  triangle near the character and then asks whether any of them holds it up; each triangle's
+  contacts are worked out by themselves, so the answer is the same. A character of several
+  parts and a mesh that changes its form keep the published way. `NVF_WALK_GROUND=0` gives
+  it to all. `crates/fnv-phys/tests/ground_first.rs` holds the two side by side
+  (`KinematicCharacterController::grounded_on_mesh` is there for it).
 
 [implementation evidence] Compared with the exact official 0.36.0 package,
 0.36.1 changes only published VCS/package-version metadata, its internal lock's

@@ -236,11 +236,14 @@ fn a_dynamic_drop_falls_settles_and_is_written_back() {
     phys.world.add_ref(&pose, &[object(Motion::Dynamic, 3.0, local)]);
     phys.created.insert(DROPPED, CreatedBody { local: Some(local), dynamic: true, start, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
     let mut moved_once = false;
+    // Falling in its own square it stays the same item to `sync_drawn`.
+    let gen = sim.non_actor_created_gen();
     for _ in 0..600 {
         phys.world.step();
         moved_once |= phys.settle_created(&ix, WORLD, &mut sim).contains(&DROPPED);
     }
     assert!(moved_once);
+    assert_eq!(sim.non_actor_created_gen(), gen, "a falling item is not a changed one");
     let s = sim.peek(FormId(DROPPED)).unwrap().clone();
     // Body centre on the floor top + its half size; the reference 2 below its body.
     assert!((s.pos[2] - (10.0 + 3.0 - 2.0)).abs() < 1.0, "rests at {:?}", s.pos);
@@ -283,8 +286,10 @@ fn a_body_that_moves_into_the_next_square_changes_cell() {
     pushed.position[0] = CELL_SIZE + 5.0;
     phys.world.add_ref(&pushed, &[object(Motion::Dynamic, 3.0, Iso::IDENTITY)]);
     phys.world.step();
+    let gen = sim.non_actor_created_gen();
     assert_eq!(phys.settle_created(&ix, WORLD, &mut sim), vec![DROPPED]);
     assert_eq!(sim.peek(FormId(DROPPED)).unwrap().cell, Some(FormId(CELL_10)));
+    assert_ne!(sim.non_actor_created_gen(), gen, "its plan is made again: it is drawn in another cell");
 }
 
 /// A drop put into a wall is pulled back in front of it, towards where it was dropped

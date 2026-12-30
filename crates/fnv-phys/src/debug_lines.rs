@@ -219,6 +219,10 @@ impl CollisionLines {
                 g.draw_polyline(object, poly.points(), &edges, co.position(), rapier3d::math::Vector::splat(1.0), [0.0; 4]);
             }
         }
+        // The actors' own capsules (`crate::volumes`), drawn as the colliders they stand for:
+        // their handles are of a set of their own.
+        g.last = None;
+        self.pipeline.render_colliders(&mut g, &world.w.bodies, &world.volume_colliders());
         self.dropped = g.dropped;
         self.colliders = g.colliders;
     }
@@ -243,10 +247,10 @@ impl PhysWorld {
         l.segments
     }
 
-    /// How many colliders the world has (a caller keeping still outlines gathers them again
-    /// when this changes: a cell or reference came or went).
+    /// How many colliders the world has, the actors' hit volumes among them (a caller keeping
+    /// still outlines gathers them again when this changes: a cell or reference came or went).
     pub fn collider_count(&self) -> usize {
-        self.w.colliders.len()
+        self.w.colliders.len() + self.own_volumes()
     }
 }
 
@@ -393,7 +397,6 @@ mod tests {
         let owner = Owner::Actor { form_id: 10, layer: layers::DEAD_BIP, part: 0 }.encode();
         w.w.insert_collider(rapier3d::prelude::ColliderBuilder::ball(10.0 * k).user_data(owner), Some(body));
         w.ragdoll_of.insert(body, (10, 0));
-        // Places the standalone hit volumes.
         w.update_queries();
         w
     }

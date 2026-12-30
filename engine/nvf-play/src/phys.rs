@@ -280,20 +280,54 @@ pub fn play_params() -> PhysParams {
 }
 
 /// Switch back (any value but empty or `0`, e.g. `1`): actor hit volumes are attached to
-/// their bodies again, the representation before 2026-11-03, instead of standalone colliders
-/// (`PhysWorld::set_standalone_hit_volumes`, `fnv_phys::actors`: the cost of a write;
+/// their bodies again, the representation before 2026-11-03, instead of kept beside the
+/// physics world (`PhysWorld::set_standalone_hit_volumes`, `fnv_phys::volumes`;
 /// physics.md §5.1). For comparing; not a test aid: it does not make the run unattended.
 pub const HITVOL_ATTACHED_VAR: &str = "NVF_PHYS_HITVOL_ATTACHED";
 
-/// The physics world of play: [`play_params`], hit volumes standalone unless
+/// The threads with time help the stepping one with a step's contacts, about half of the
+/// work with some dead bodies in motion (`fnv_phys::set_share`: the same results to the bit).
+/// `NVF_SHARED_CONTACTS=0`: the stepping thread alone.
+fn share_contacts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let alone = std::env::var("NVF_SHARED_CONTACTS").is_ok_and(|v| v.trim() == "0");
+        fnv_phys::set_share((!alone).then_some(contacts_among_threads as fnv_phys::Share));
+    });
+}
+
+/// The stepping thread cannot wait for the compute pool: any of its workers may
+/// itself be waiting for this step. Lend up to three dedicated helpers [design].
+fn contacts_among_threads(count: usize, piece: &(dyn Fn(usize) + Sync)) {
+    use bevy::tasks::{TaskPool, TaskPoolBuilder};
+    static HELPERS: std::sync::OnceLock<Option<TaskPool>> = std::sync::OnceLock::new();
+    let pool = HELPERS.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(1, usize::from).min(4);
+        (n > 1).then(|| TaskPoolBuilder::new().num_threads(n - 1).thread_name("Physics helper".into()).build())
+    });
+    if let Some(pool) = pool {
+        let workers = (pool.thread_num() + 1).min(count);
+        pool.scope(|scope| {
+            for i in 1..workers {
+                scope.spawn(async move { (i..count).step_by(workers).for_each(piece) });
+            }
+            (0..count).step_by(workers).for_each(piece);
+        });
+    } else {
+        (0..count).for_each(piece);
+    }
+}
+
+/// The physics world of play: [`play_params`], hit volumes beside it unless
 /// [`HITVOL_ATTACHED_VAR`] is set.
 fn play_world() -> PhysWorld {
+    share_contacts();
     let mut w = PhysWorld::new(play_params());
     let attached = std::env::var(HITVOL_ATTACHED_VAR).is_ok_and(|v| !v.is_empty() && v != "0");
     if attached {
         info!("actor hit volumes: attached to their bodies ({HITVOL_ATTACHED_VAR})");
     } else {
-        info!("actor hit volumes: standalone colliders ({HITVOL_ATTACHED_VAR}=1 attaches them)");
+        info!("actor hit volumes: beside the physics world ({HITVOL_ATTACHED_VAR}=1 attaches them)");
     }
     w.set_standalone_hit_volumes(!attached);
     w
@@ -1176,7 +1210,9 @@ impl PhysState {
     /// bodies (`fnv_phys::drawn`, [`PhysState::drawn_ref_pose`]), nvforever's corpses, gore,
     /// wrecks and swing traps. Worked out in one place, `fnv_phys::Stepper::alpha`.
     pub fn draw_alpha(&self) -> f32 {
-        self.stepper.alpha(self.world.params.dt)
+        // The step's length without waiting for a step under way (`deferred`): the step does
+        // not change it, and every frame's drawing asks for this.
+        self.stepper.alpha(self.world.step_len())
     }
 
     /// The reference pose (position, row-major rotation) to draw reference `id` at this
@@ -1301,9 +1337,13 @@ impl PhysState {
     /// The drawn ground at a downward ray's hit: the hit's height, or, on a placed model
     /// with drawn floors, the highest of them within [`DRAWN_FLOOR_WINDOW`] of it.
     pub fn drawn_over(&self, hit: &RayHit) -> f32 {
+        Self::drawn_over_map(&self.drawn, hit)
+    }
+
+    fn drawn_over_map(floors: &HashMap<u32, (Arc<DrawnFloors>, RefPose)>, hit: &RayHit) -> f32 {
         let bare = hit.point[2];
         let drawn = match hit.owner {
-            Owner::Ref { form_id, .. } => self.drawn.get(&form_id).and_then(|(floors, pose)| drawn_floor(floors, pose, hit.point)),
+            Owner::Ref { form_id, .. } => floors.get(&form_id).and_then(|(floors, pose)| drawn_floor(floors, pose, hit.point)),
             _ => None,
         };
         drawn.unwrap_or(bare)
@@ -1312,6 +1352,44 @@ impl PhysState {
     /// Bring every character's drawn sink up to date (after its physics step). A change
     /// of the drawn ground is taken up by the character's lift ([`step_lift::StepLift`]).
     pub fn update_drawn_sinks(&mut self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let batch = self.npcs.len() > 8 && bevy::tasks::ComputeTaskPool::try_get().is_some()
+            && *ON.get_or_init(|| std::env::var_os("NVF_WALK_SINKS").is_none_or(|v| v != "0"));
+        self.drawn_sinks(batch);
+    }
+
+    fn drawn_sinks(&mut self, batch: bool) {
+        if batch {
+            // Both rays exclude every walker and the player. Keep the two
+            // refreshes in order in case the first finds a broken body and
+            // schedules a repair. No character needs to be cloned.
+            let mut filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+            filter.exclude.extend(self.npcs.values().map(|b| b.ch.key()).chain(self.player.as_ref().map(|c| c.key())));
+            let floors = &self.drawn;
+            let update = |q: &fnv_phys::Queries<'_>, c: &Character, sink: &mut f32, lift: &mut step_lift::StepLift| {
+                let hit = q.ray([c.feet[0], c.feet[1], c.feet[2] + 1.0], [0.0, 0.0, -1.0], 1.0 + c.gap + DRAWN_FLOOR_WINDOW, &filter);
+                let next = drawn_sink(c, hit.map(|hit| Self::drawn_over_map(floors, &hit)));
+                if !c.swimming {
+                    lift.ground_moved(*sink - next);
+                }
+                *sink = next;
+            };
+            if let Some(c) = &self.player {
+                update(&self.world.queries_no_hitvol(), c, &mut self.player_sink, &mut self.player_lift);
+            }
+            let q = self.world.queries_no_hitvol();
+            // Each ray can also correct its own lift. No per-piece list
+            // of heights or second walk through the bodies is needed.
+            let mut bodies: Vec<_> = self.npcs.values_mut().collect();
+            use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
+            bodies.par_chunk_map_mut(ComputeTaskPool::get(), 8, |_, some| {
+                for body in some {
+                    let NpcBody { ch, sink, lift, .. } = &mut **body;
+                    update(&q, ch, sink, lift);
+                }
+            });
+            return;
+        }
         if let Some(c) = self.player.clone() {
             let sink = drawn_sink(&c, self.drawn_ground(&c));
             if !c.swimming {
@@ -1450,7 +1528,7 @@ impl PhysState {
             return Err(ClampMiss::NotLoaded);
         }
         let filter = Filter {
-            exclude: vec![fnv_phys::Key::Ref(id), fnv_phys::Key::Character(id), fnv_phys::Key::Actor(id)],
+            exclude: [fnv_phys::Key::Ref(id), fnv_phys::Key::Character(id), fnv_phys::Key::Actor(id)].into(),
             exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
             ..Default::default()
         };
@@ -2677,7 +2755,7 @@ impl PhysState {
         let dir = [dx / len, dy / len, 0.0];
         // How far the box reaches past its middle along the way.
         let reach = ((hi[0] - lo[0]) * dir[0].abs() + (hi[1] - lo[1]) * dir[1].abs()) / 2.0;
-        let filter = Filter { exclude: vec![fnv_phys::Key::Ref(id)], no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
+        let filter = Filter { exclude: [fnv_phys::Key::Ref(id)].into(), no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
         let Some(hit) = self.ray([from[0], from[1], mid[2]], dir, len + reach + DROP_WALL_CLEARANCE, filter) else { return false };
         let to = (hit.distance - hit.shell - DROP_WALL_CLEARANCE - reach).clamp(0.0, len);
         let back = len - to;
@@ -2708,7 +2786,7 @@ impl PhysState {
     fn lift_onto_support(&mut self, id: u32) {
         let Some(low) = self.world.ref_lowest_z(id) else { return };
         let Some(c) = self.world.ref_center(id) else { return };
-        let filter = Filter { exclude: vec![fnv_phys::Key::Ref(id)], no_actors: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
+        let filter = Filter { exclude: [fnv_phys::Key::Ref(id)].into(), no_actors: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
         let Some(hit) = self.ray([c[0], c[1], c[2] + 100.0], [0.0, 0.0, -1.0], 100.0 + (c[2] - low) + LIFT_ONTO_SUPPORT_MOST + 10.0, filter) else { return };
         let rest = hit.point[2] + hit.shell;
         let reach = rest - low;
@@ -2730,7 +2808,7 @@ impl PhysState {
     /// below, past actors, ragdolls, loose bodies and the layers a character passes
     /// through. `None` when nothing is found there, or the ray starts inside something.
     pub(crate) fn pile_on_ground(&mut self, id: u32, pos: [f32; 3], rot: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
-        let filter = Filter { exclude: vec![fnv_phys::Key::Ref(id)], no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
+        let filter = Filter { exclude: [fnv_phys::Key::Ref(id)].into(), no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
         let hit = self.ray([pos[0], pos[1], pos[2] + PILE_GROUND_ABOVE], [0.0, 0.0, -1.0], PILE_GROUND_ABOVE + PILE_GROUND_BELOW, filter)?;
         if hit.distance < 1e-3 {
             return None;
@@ -2769,6 +2847,8 @@ impl PhysState {
     /// finds them where physics put them. Logs each one coming to rest (its body asleep).
     /// Returns the references whose pose changed.
     pub fn settle_created(&mut self, index: &WorldIndex, world_id: u32, sim: &mut World) -> Vec<u32> {
+        static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let once = *ONCE.get_or_init(|| !std::env::var("NVF_CREATED_POSE_ONCE").is_ok_and(|v| v.trim() == "0"));
         let mut moved = Vec::new();
         let mut lost = Vec::new();
         // Moving bodies to check against the terrain, and those that woke after resting
@@ -2812,24 +2892,32 @@ impl PhysState {
             // (`World::non_actor_created_gen`), and taking it for every body on every
             // frame, resting ones too, had `dropped::sync_drawn` build its plan again on
             // every frame (0.48 ms a frame in a loaded save, 250 plugins [observed: Tracy,
-            // `dropped::full` on 3,187 of 3,194 frames, each for that count alone]).
+            // `dropped::full` on 3,187 of 3,194 frames, each for that count alone]). A pose
+            // that does differ is counted only where the item leaves its cell.
             let differs = |s: &fnv_sim::world::RefState| {
                 let dist = (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt();
                 dist > 0.01 || max_diff(&ref_rotation(s.rot), &rot) > 1e-4
             };
-            if sim.peek(FormId(id)).is_none_or(differs) {
-                let Ok(s) = sim.get(FormId(id)) else { continue };
-                if differs(s) {
+            let existing = sim.peek(FormId(id));
+            if existing.is_none_or(differs) {
+                // Outdoors the reference is in the grid cell containing it (as an actor
+                // is after a teleport into a worldspace [observed, simulation.md §5]).
+                let cell_there = |s: &fnv_sim::world::RefState| {
+                    let world = s.cell.and_then(|c| index.cells.get(&c.0)).and_then(|c| c.world);
+                    let grid = world.and_then(|w| index.worldspaces.get(&w)).map(|w| &w.grid);
+                    grid.and_then(|g| g.get(&cell_of(pos[0], pos[1]))).map_or(s.cell, |&cell| Some(FormId(cell)))
+                };
+                // Within its cell and square it is the same item to who draws it.
+                let known = once && existing.is_some();
+                let before = if once { existing } else { sim.peek(FormId(id)) };
+                let stays = before.is_some_and(|s| cell_there(s) == s.cell && cell_of(s.pos[0], s.pos[1]) == cell_of(pos[0], pos[1]));
+                let Ok(s) = (if stays { sim.get_to_move(FormId(id)) } else { sim.get(FormId(id)) }) else { continue };
+                if created_pose_changed(known, || differs(s)) {
+                    s.cell = cell_there(s);
                     s.pos = pos;
                     s.rot = ref_angles(&rot);
                     // Moved from where the drop put it: its way from the holder was checked.
                     s.dropped_from = None;
-                    // Outdoors the reference is in the grid cell containing it (as an actor
-                    // is after a teleport into a worldspace [observed, simulation.md §5]).
-                    let world = s.cell.and_then(|c| index.cells.get(&c.0)).and_then(|c| c.world);
-                    if let Some(&cell) = world.and_then(|w| index.worldspaces.get(&w)).and_then(|w| w.grid.get(&cell_of(pos[0], pos[1]))) {
-                        s.cell = Some(FormId(cell));
-                    }
                     moved.push(id);
                 }
             }
@@ -3655,6 +3743,9 @@ impl PhysState {
     /// holding the player is the caller's to let go (`crate::furniture::PlayerSeat::travelled`)
     /// [design, #5771].
     pub fn swap_place(&mut self, staged: &mut PhysState, a: SwapArrival) -> [f32; 3] {
+        // A last step this frame left owed to its end (`deferred`) is the place's being left:
+        // taken now, so it does not wait there for a crossing back.
+        self.world.settle_owed();
         std::mem::swap(self, staged);
         std::mem::swap(&mut self.stepper, &mut staged.stepper);
         std::mem::swap(&mut self.player_sink, &mut staged.player_sink);
@@ -3745,6 +3836,9 @@ impl Plugin for PhysPlugin {
                 Update,
                 (stage_events, travel, ref_changed, destruction_models, stream, stream_staged, sync_land_friction, step_staged, pose_doors, pose_groups).chain().in_set(PhysSystems).in_set(crate::PlaySet::Physics),
             )
+            // The frame's last step, when the player's step left it owed, begins once `Update`
+            // is over and runs beside the rest of the frame (`deferred`, `NVF_STEP_BESIDE`).
+            .add_systems(bevy::app::SpawnScene, deferred::begin_owed_step)
             .add_systems(PostUpdate, trace::trace);
         // The physics rate, the slow clock's pace and the cost guard (`crate::phys_rate`).
         crate::phys_rate::setup(app);
@@ -4188,6 +4282,20 @@ pub(crate) fn piles_pass_their_corpses(mut phys: ResMut<PhysState>, script: Opti
             info!("ash pile 0x{id:08X} passes through the body of {source}");
         }
     }
+}
+
+// World::get and get_to_move mark an existing entry as touched but
+// leave its pose alone. A newly materialised entry still needs comparison.
+fn created_pose_changed(known_different: bool, compare: impl FnOnce() -> bool) -> bool {
+    known_different || compare()
+}
+
+#[cfg(test)]
+#[test]
+fn only_materialising_a_pose_needs_another_comparison() {
+    assert!(created_pose_changed(true, || unreachable!()));
+    assert!(!created_pose_changed(false, || false));
+    assert!(created_pose_changed(false, || true));
 }
 
 /// The settle write-back for dropped items ([`PhysState::settle_created`]) after the

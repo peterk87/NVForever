@@ -38,6 +38,7 @@ use rapier3d::math::{Matrix, Pose, Rotation};
 use rapier3d::parry::query;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 pub mod calm;
@@ -286,10 +287,35 @@ pub fn reuses_pairs() -> bool {
     *ON.get_or_init(|| std::env::var("NVF_PHYS_RAGDOLL_PAIR_REUSE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// The ragdoll body each rigid body of a ragdoll is: the actor's reference FormID and the
+/// body's number. Asked twice for every pair near a ragdoll, every step, hence a hash of its
+/// own.
+pub(crate) type OfBody = HashMap<RigidBodyHandle, (u32, u16), BuildHasherDefault<HandleHasher>>;
+
+/// Hashes a body's handle, two small numbers the world gives out itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HandleHasher(u64);
+
+impl Hasher for HandleHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    fn finish(&self) -> u64 {
+        // The map takes its place from the low bits and its tag from the high ones; the
+        // product is best mixed in its upper half.
+        self.0.rotate_left(26)
+    }
+}
+
 /// Contact filtering for ragdoll colliders (see the module notes).
 pub(crate) struct RagdollHooks<'a> {
     pub ragdolls: &'a BTreeMap<u32, RagdollBodies>,
-    pub of_body: &'a HashMap<RigidBodyHandle, (u32, u16)>,
+    pub of_body: &'a OfBody,
     /// References that pass through one actor's ragdoll ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub passes: &'a HashMap<u32, u32>,
     /// Whether a pair the filter lets through may keep its contacts while it has barely
@@ -1165,6 +1191,24 @@ impl PhysWorld {
         self.nodes_drawn(form_id, None)
     }
 
+    /// Where the bone of the first built body of the ragdoll's trunk is ([`cut_parts`]: not
+    /// of a part cut from it), or of its first built body when the trunk has none: one of
+    /// [`PhysWorld::ragdoll_nodes`], without working out the others.
+    pub fn ragdoll_trunk_bone(&self, form_id: u32) -> Option<[f32; 3]> {
+        let r = self.ragdolls.get(&form_id)?;
+        let bone = |(b, local): (&Option<RigidBodyHandle>, &Iso)| {
+            let body = self.w.bodies.get((*b)?)?;
+            Some(iso_of(body.position(), self.k).compose(&local.inverse()).translation)
+        };
+        let bodies = || r.bodies.iter().zip(&r.local);
+        if r.cut.is_empty() {
+            return bodies().find_map(bone);
+        }
+        let parts = cut_parts(&r.data, &r.cut);
+        let trunk = bodies().zip(&parts).filter(|(_, part)| **part == 0).find_map(|(b, _)| bone(b));
+        trunk.or_else(|| bodies().find_map(bone))
+    }
+
     /// How far each ragdoll body's shapes reach from its bone at most, game units, in body
     /// order (0 for a body that was not built): the farthest point of the spheres round its
     /// colliders. Empty without a ragdoll.
@@ -1278,10 +1322,14 @@ impl PhysWorld {
     /// volume (#2346) [design]. None for a placed object's ragdoll, or none at all.
     pub fn ragdoll_bounds(&self, form_id: u32) -> Option<([f32; 3], f32)> {
         let r = self.ragdolls.get(&form_id).filter(|r| !r.object)?;
-        let center = *self.ragdoll_body_centers(form_id).first()?;
+        let bodies: Vec<(f32, Vector, Vector)> =
+            r.bodies.iter().zip(&r.data.bodies).filter_map(|(b, d)| self.body_extent((*b)?).map(|(lo, hi)| (d.object.mass, lo, hi))).collect();
+        // The first of `ragdoll_body_centers`, without the sort: the first of the heaviest.
+        let &(_, lo, hi) = bodies.iter().reduce(|x, y| if y.0.total_cmp(&x.0).is_gt() { y } else { x })?;
+        let center = arr3((lo + hi) * 0.5 / self.k);
         let c = vec3(center) * self.k;
         let mut reach = 0.0f32;
-        for (lo, hi) in r.bodies.iter().flatten().filter_map(|&b| self.body_extent(b)) {
+        for &(_, lo, hi) in &bodies {
             reach = reach.max(((lo + hi) * 0.5 - c).length() + ((hi - lo) * 0.5).length());
         }
         Some((center, reach / self.k))

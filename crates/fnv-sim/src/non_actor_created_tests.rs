@@ -33,6 +33,11 @@ fn non_actor_created_index_tracks_non_actors_and_ignores_dynamic_actors() {
     let gen2 = w.non_actor_created_gen();
     assert!(gen2 > gen1);
 
+    // Moved about in its cell it is the same item.
+    w.get_to_move(drop_ref).unwrap().pos[0] = 43.0;
+    assert_eq!(w.non_actor_created_gen(), gen2);
+    assert_eq!(w.peek(drop_ref).unwrap().pos[0], 43.0);
+
     // Snapshot & restore rebuilds non_actor_created (excluding actors) and assigns a fresh created_epoch.
     let snap = w.snapshot();
     let w2 = World::restore(&forms, &placed, &snap).unwrap();

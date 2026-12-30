@@ -4621,8 +4621,9 @@ struct PhysView<'a> {
     actor_block_radii: &'a HashMap<u32, f32>,
     /// The corpses whose ragdoll took over from their hit volume (`crate::hitvol`), with
     /// their trunk's centre and the radius of their bodies' bounds: only blasts reach them
-    /// ([`CombatWorld::blast_targets_near`], #2346).
-    corpses: Vec<(ActorId, V3, f32)>,
+    /// ([`CombatWorld::blast_targets_near`], #2346). Worked out when first asked for
+    /// ([`PhysView::corpses`]): a view is made for every shot in flight, few of which burst.
+    corpses: std::cell::OnceCell<Vec<(ActorId, V3, f32)>>,
     /// The ghosts (SetGhost 1) other than the player: rays pass their hit volumes
     /// ([`ghosts`]).
     ghosts: Vec<ActorId>,
@@ -4643,9 +4644,29 @@ impl PhysView<'_> {
     fn protect(&mut self, script: Option<&ScriptState>, by: FormId) {
         self.protected.clear();
         let Some(game) = script.and_then(|s| s.rt.as_ref()).map(|rt| &rt.game).filter(|g| g.coop_no_friendly_fire) else { return };
-        self.protected.extend(self.actors.iter().chain(&self.corpses).filter_map(|&(id, ..)| {
-            game.coop_friendly_hit(Some(by), FormId(actor_ref(id))).then_some(id)
-        }));
+        let protected: Vec<ActorId> = self
+            .actors
+            .iter()
+            .chain(self.corpses())
+            .filter_map(|&(id, ..)| game.coop_friendly_hit(Some(by), FormId(actor_ref(id))).then_some(id))
+            .collect();
+        self.protected = protected;
+    }
+
+    /// The corpses a blast reaches by their ragdoll's bodies. A corpse's hit volume is
+    /// dropped once its ragdoll is built (`crate::hitvol`), or a mine or grenade beside a
+    /// settled corpse never touched it (#2346) [design]. One entry per actor: a volume not
+    /// yet dropped this frame stands for it. Placed objects' ragdolls (traps) and the player
+    /// are left out; gore pieces are not ragdolls.
+    fn corpses(&self) -> &[(ActorId, V3, f32)] {
+        self.corpses.get_or_init(|| {
+            let world = self.physics.borrow();
+            world
+                .ragdolls()
+                .filter(|&id| id != FormId::PLAYER_REF.0 && world.actor_volume(id).is_none())
+                .filter_map(|id| world.ragdoll_bounds(id).map(|(c, r)| (id as ActorId, c, r)))
+                .collect()
+        })
     }
 
     /// The same view for a melee swing's rays: they stop on the transparent layers, which
@@ -4791,14 +4812,14 @@ impl CombatWorld for PhysView<'_> {
 
     fn blast_targets_near(&self, point: V3, radius: f32) -> Vec<(ActorId, V3)> {
         let near = |&&(id, c, r): &&(ActorId, V3, f32)| vec::len(vec::sub(c, point)) <= radius + r && !self.ghosts.contains(&id);
-        self.actors.iter().chain(&self.corpses).filter(near).map(|&(id, c, _)| (id, c)).collect()
+        self.actors.iter().chain(self.corpses()).filter(near).map(|&(id, c, _)| (id, c)).collect()
     }
 
     fn aim_points(&self, actor: ActorId) -> Vec<V3> {
         let physics = self.physics.borrow();
         if self.actors.iter().any(|&(id, ..)| id == actor) {
             physics.actor_part_centers(actor as u32)
-        } else if self.corpses.iter().any(|&(id, ..)| id == actor) {
+        } else if self.corpses().iter().any(|&(id, ..)| id == actor) {
             physics.ragdoll_body_centers(actor as u32)
         } else {
             Vec::new()
@@ -4889,21 +4910,10 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
         let h = ch.params.height.max(0.0);
         actors.push((PLAYER, [ch.feet[0], ch.feet[1], ch.feet[2] + h / 2.0], ch.params.radius));
     }
-    // A corpse's hit volume is dropped once its ragdoll is built (`crate::hitvol`): blasts
-    // reach it by its ragdoll's bodies instead, or a mine or grenade beside a settled corpse
-    // never touched it (#2346) [design]. One entry per actor: a volume not yet dropped this
-    // frame stands for it. Placed objects' ragdolls (traps) and the player are left out; gore
-    // pieces are not ragdolls.
-    let corpses: Vec<(ActorId, V3, f32)> = phys
-        .world
-        .ragdolls()
-        .filter(|&id| id != FormId::PLAYER_REF.0 && phys.world.actor_volume(id).is_none())
-        .filter_map(|id| phys.world.ragdoll_bounds(id).map(|(c, r)| (id as ActorId, c, r)))
-        .collect();
     let player = phys.player.as_ref().map(|c| c.key());
     let npcs = phys.npcs.values().map(|b| b.ch.key()).collect();
     let held = phys.world.held_key();
-    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, protected: Vec::new(), passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held }
+    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses: std::cell::OnceCell::new(), ghosts, protected: Vec::new(), passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held }
 }
 
 fn coop_blocks_hit(script: Option<&ScriptState>, by: Option<FormId>, target: FormId) -> bool {

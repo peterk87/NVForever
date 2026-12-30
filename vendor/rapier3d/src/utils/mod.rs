@@ -1,3 +1,4 @@
+// Modified by NVForever: `SyncPtr` in builds without `parallel` too; see README.nvforever.md.
 //! Miscellaneous utilities.
 
 #[cfg(not(target_arch = "spirv"))]
@@ -186,15 +187,15 @@ where
 ///
 /// Safety: this is only sound if each element is accessed by at most one
 /// thread at a time (threads own disjoint sets of indices).
-#[cfg(feature = "parallel")]
+#[cfg(feature = "std")]
 #[derive(Copy, Clone)]
 pub(crate) struct SyncPtr<T>(pub *mut T);
-#[cfg(feature = "parallel")]
+#[cfg(feature = "std")]
 unsafe impl<T: Send> Send for SyncPtr<T> {}
-#[cfg(feature = "parallel")]
+#[cfg(feature = "std")]
 unsafe impl<T: Send> Sync for SyncPtr<T> {}
 
-#[cfg(feature = "parallel")]
+#[cfg(feature = "std")]
 impl<T> SyncPtr<T> {
     /// Pointer to the `i`-th element. Safety: mutating through it is only sound
     /// under the struct-level contract (disjoint per-thread element indices).

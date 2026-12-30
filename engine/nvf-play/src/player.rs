@@ -2160,6 +2160,14 @@ fn step(
         p.sinks_owed = false;
         p.update_drawn_sinks();
     }
+    // A last step the frame before left owed that nothing began (an app without
+    // `crate::phys::deferred::begin_owed_step`): taken here, before anything moves.
+    if phys.world.owes() {
+        phys.world.settle_owed();
+    }
+    // A frame before that left no step owed because nothing here asked (a menu, the player
+    // held by furniture) ends that mode, as a frame without a step does.
+    phys.world.frame_begins();
     // The frame's last step on a thread of its own (the Debug row, `crate::phys::deferred`).
     let off_chain = off_chain.is_some_and(|o| o.0);
     // The world goes on behind this player's own menu in a co-op game while another player
@@ -2355,6 +2363,10 @@ fn step(
     let p = &mut *phys;
     let dt = p.world.params.dt;
     let n = p.stepper.advance(&p.world.params, time.delta_secs());
+    // Whether the frame's last world step is left owed to the frame's end, where it runs
+    // beside what no longer touches the world (`crate::phys::deferred`, `NVF_STEP_BESIDE`):
+    // only while a step is dear, and not with the Debug row, which hands it off here.
+    let beside = !off_chain && p.world.beside_this_frame(n);
     let playing = *state.get() == PlayState::Playing;
     // A menu has no stance to ask for: the player's body keeps the height it had; the
     // others' bodies still follow theirs.
@@ -2668,9 +2680,15 @@ fn step(
             // steps stay here: the next step's moves read the world each leaves.
             let _span = info_span!("phys::world_step_handoff").entered();
             p.world.step_off_chain();
+        } else if beside && i + 1 == n {
+            // The frame's last step, owed: the characters have moved (the view and the
+            // bodies drawn are as with the step taken here); the world's own step begins
+            // after `Update` (`crate::phys::deferred::begin_owed_step`) and runs beside the
+            // rest of the frame. Until then the frame reads and changes the world before it.
+            p.world.owe_step();
         } else {
             let _span = info_span!("phys::world_step").entered();
-            p.world.step();
+            p.world.step_here();
         }
         status.record(&s, p.prev_feet, [vx, vy], dt);
         // The player's controller and each walked actor's.
@@ -3672,6 +3690,53 @@ mod tests {
             .add_message::<jump_event::JumpStarted>()
             .add_systems(Update, step);
         app
+    }
+
+    /// The frame's last step beside the frame's end (`crate::phys::deferred`): the player's
+    /// step leaves it owed, so the rest of the frame has the world before it; it is taken
+    /// once, after `Update` by the system that begins it or else before the next frame's
+    /// moves, and the characters are where they are with every step taken in place.
+    #[test]
+    fn the_last_step_is_owed_to_the_frames_end() {
+        use crate::phys::deferred::{begin_owed_step, BesideMode};
+        // Swimmers, as in the test below: they move in every stepped frame.
+        let swimmers = |mode: BesideMode| {
+            let (mut phys, npc_id) = phys_with_script_overrides();
+            phys.space = crate::phys::cells::Space::Interior(7);
+            phys.cells.insert(crate::phys::cells::PhysCell::Interior(7), crate::phys::LoadedCell::default());
+            phys.world.set_water(fnv_phys::WaterArea::Interior, Some(500.0));
+            phys.player.as_mut().unwrap().swimming = true;
+            phys.npcs.get_mut(&npc_id).unwrap().ch.swimming = true;
+            phys.world.set_beside(mode);
+            phys
+        };
+        // One frame of one step: whether a step is owed after it, the steps taken, and
+        // where the player and the actor are.
+        let frame = |app: &mut App| {
+            let dt = app.world().resource::<PhysState>().world.step_len();
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt));
+            app.update();
+            let p = app.world().resource::<PhysState>();
+            (p.world.owes(), p.world.steps(), p.player.as_ref().unwrap().feet, p.npcs.values().next().unwrap().ch.feet)
+        };
+        // Today's way (`NVF_STEP_BESIDE=0`): every step in the player's step.
+        let mut in_place = step_app(PlayState::Playing, swimmers(BesideMode::Never));
+        // The last step owed and nothing to begin it: the next frame takes it first.
+        let mut owing = step_app(PlayState::Playing, swimmers(BesideMode::Always));
+        // The last step owed and begun after `Update`, as in the game.
+        let mut beside = step_app(PlayState::Playing, swimmers(BesideMode::Always));
+        beside.add_systems(bevy::app::SpawnScene, begin_owed_step);
+        let start = in_place.world().resource::<PhysState>().world.steps();
+        for n in 1..=4u64 {
+            let (owed, steps, player, npc) = frame(&mut in_place);
+            assert_eq!((owed, steps), (false, start + n), "frame {n}: in place");
+            let (owed, steps, player_owing, npc_owing) = frame(&mut owing);
+            assert_eq!((owed, steps), (true, start + n - 1), "frame {n}: this frame's step is owed, the one before taken");
+            assert_eq!((player_owing, npc_owing), (player, npc), "frame {n}: the characters are where the step in place has them");
+            let (owed, steps, player_beside, npc_beside) = frame(&mut beside);
+            assert_eq!((owed, steps), (false, start + n), "frame {n}: begun after Update, over when read");
+            assert_eq!((player_beside, npc_beside), (player, npc), "frame {n}: beside the frame's end");
+        }
     }
 
     /// #8370: while the player waits for the cell underfoot nothing steps, so a pending

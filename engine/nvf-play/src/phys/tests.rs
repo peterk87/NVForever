@@ -2260,6 +2260,27 @@ fn level_cell(job: &Job) -> Prepared {
     Prepared { cell: job.cell, surface: Some(fnv_world::land_surface::Surface::stored(&heights)), terrain, refs: Vec::new(), times: LoadTimes::default() }
 }
 
+#[test]
+fn ground_jobs_apply_the_same_sinks_and_lifts_as_the_ordered_pass() {
+    bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+    let run = |batch| {
+        let mut p = PhysState { fake: Some(level_cell), loader: loader::Loader::manual(), ..Default::default() };
+        let (d, sim) = (play_data(), sim());
+        p.load(&LoadCtx { d: &d, sim: &sim, data: None }, PhysCell::Exterior(0, 0));
+        for id in 100..119 {
+            assert!(p.add_npc(id, [1000.0 + (id - 100) as f32 * 80.0, 2000.0, GNG_TERRAIN + 1.0]));
+            let body = p.npcs.get_mut(&id).unwrap();
+            body.ch.swimming = id == 109;
+            body.sink = (id - 100) as f32;
+        }
+        p.player = Some(p.world.add_character(FormId::PLAYER_REF.0, CharacterParams::default(), [1000.0, 2000.0, GNG_TERRAIN + 2.0]));
+        p.drawn_sinks(batch);
+        let actors: Vec<_> = p.npcs.values().map(|b| (b.sink.to_bits(), b.lift)).collect();
+        (p.player_sink.to_bits(), p.player_lift, actors)
+    };
+    assert_eq!(run(true), run(false));
+}
+
 /// [`level_cell`] (0, 0) loaded, with a road deck at [`GNG_DECK`] over x, y 1000..3000: a
 /// zero-thickness triangle mesh whose two triangles face up and down (as
 /// HighwayEndCap01's do, #6651).

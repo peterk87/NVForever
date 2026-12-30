@@ -652,10 +652,9 @@ Examples [observed: `fnvtool combat sim`, 2026-12-29, FalloutNV.esm alone, seed 
     walks through it [design].
   - Setting an unchanged volume does nothing; the shape is rebuilt only when its size
     changes.
-  - Since 2026-11-03 the capsules are colliders of no body, placed beside the kinematic
-    body (not attached to it), which avoids the forced re-insertion and full refit an
-    attached write caused; `NVF_PHYS_HITVOL_ATTACHED=1`
-    attaches them again (physics.md §5.1) [design].
+  - The capsules are kept beside the physics world, where only its queries meet them, not
+    as colliders in it; `NVF_PHYS_HITVOL_ATTACHED=1` makes them colliders attached to the
+    kinematic body again (physics.md §5.1) [design].
 - **In play** (`engine/nvf-play/src/hitvol.rs`): every drawn, present ACHR/ACRE gets a
   volume each frame from its render bounds [design]:
   - the union of its drawn parts' world boxes;

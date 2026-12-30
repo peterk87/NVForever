@@ -988,7 +988,7 @@ fn with_ray_and_p2b_dyn(
     p2b_regions: Option<&std::collections::HashMap<FormId, fnv_game::data::RegionDef>>,
     f: &mut dyn FnMut(),
 ) {
-    let filter = fnv_phys::world::Filter { exclude: phys.player.as_ref().map(|c| vec![c.key()]).unwrap_or_default(), no_terrain: true, ..Default::default() };
+    let filter = fnv_phys::world::Filter { exclude: phys.player.as_ref().map(|c| c.key()).into_iter().collect(), no_terrain: true, ..Default::default() };
     let phys_cell = std::sync::Mutex::new(phys);
     let caster = |a: [f32; 3], b: [f32; 3], kind: fnv_game::ray::CastKind| {
         let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];

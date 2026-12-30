@@ -281,7 +281,7 @@ fn sees_opening(phys: &mut PhysState, eye: [f32; 3], f: &DoorFrame, door: u32) -
     if len <= RAY_SLACK {
         return true;
     }
-    let filter = Filter { exclude: vec![Key::Ref(door)], no_actors: true, no_dynamic: true, ..Default::default() };
+    let filter = Filter { exclude: [Key::Ref(door)].into(), no_actors: true, no_dynamic: true, ..Default::default() };
     !blocked(phys.ray(eye, [to[0] / len, to[1] / len, to[2] / len], len, filter).map(|h| h.distance), len)
 }
 

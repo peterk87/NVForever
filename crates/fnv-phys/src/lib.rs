@@ -58,6 +58,7 @@ mod tapered_cylinder;
 pub mod terrain;
 pub mod trap_zones;
 pub mod vehicles;
+mod volumes;
 pub mod water;
 pub mod world;
 
@@ -78,6 +79,9 @@ pub use ragdoll::{BodyMode, ContactTally, MotorTarget, RagdollContacts, RagdollR
 pub use placed::{ref_collision, ref_collision_with, ModelCollision, RefCollision, RefCollisionOptions};
 pub use quarantine::{QuarantineReport, Remedy};
 pub use sides::SidesCounts;
+/// Who helps the stepping thread with a step's contacts (`vendor/rapier3d/src/nvf_share.rs`):
+/// the results are the same with helpers and without.
+pub use rapier3d::nvf_share::{set_share, Share};
 pub use swim::Stroke;
 pub use vehicles::{
     DriveKind, VehicleAiArrived, VehicleAiDrive, VehicleControls, VehicleImpact,
