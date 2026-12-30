@@ -332,6 +332,23 @@ uniform-buffer lookups without panicking.
 
 ## bevy_pbr 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
+Unseen decal pixels, marked `NVForever unseen decal pixels` in `src/render/pbr.wesl`: a
+forward decal that blends by alpha discards the pixels its fade or its texture leaves clear
+before they are lit. A forward decal is drawn with the depth test `Always`, so every pixel
+of its square was lit, those behind walls too.
+
+Unlit for good ([design], 2026-12-25): with the shader def `NVF_UNLIT`, which nvf-assets
+nif_material.rs (`UNLIT_DEF`) gives the main pass of a material that is never lit (dust,
+smoke, glows, beams, particles), `src/render/pbr_fragment.wesl` leaves out the block that
+runs only without the unlit flag, and `src/render/shadows.wesl` has a
+`fetch_directional_shadow` that returns 1. An unlit shape calls that function in one place,
+`apply_fog` in `pbr_functions.wesl` (itself untouched), for the glow round the sun, and only
+where the fog's directional light colour has an alpha above 0; the game's has none
+(nvforever haze.rs). Whoever gives the fog such a colour must take this second part out, or
+the glow round the sun shows through hills on these shapes. Without the def the composed
+text is what it was. Test: `nvf-shader-tests/tests/unlit_pipeline.rs`. Drop the first part if
+upstream keys the unlit flag into the pipeline.
+
 Mirrored-camera depth prepass culling fix: `src/prepass/mod.rs`
 `check_prepass_views_need_specialization` now sets
 `MeshPipelineKey::INVERT_CULLING` when `view.invert_culling` is true, matching
@@ -2567,6 +2584,10 @@ with it and 48.3 ms without, 1080p 4x MSAA [observed]. `nvf-assets/tests/sample_
 checks the declaration. The copy is the crates.io package as published; its own
 `.gitignore` lists `Cargo.lock`, which is kept here all the same, as for the other copies.
 Drop it when a naga release declares `SampleMask` as an array (gfx-rs/wgpu#7311 fixed).
+
+**`@early_depth_test` without an argument** (`src/front/wgsl/parse/mod.rs`) means `force`: the
+WESL parser knows no `force` and passes the bare attribute on. For the water (nvforever
+`water.wesl`), whose counter of seen pixels turns the GPU's early depth test off.
 
 **On Metal, for FSR 3.1's port (#4936).** The port's SPIR-V goes through naga's SPIR-V front
 end and MSL back end there (docs/design/fsr-upscaling.md, "On Metal (macOS) and MetalFX"):

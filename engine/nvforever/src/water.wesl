@@ -107,7 +107,7 @@ struct WaterVisibility {
 // Whether opaque surfaces (depth prepass) lie in front of this fragment in every sample
 // of its pixel: the depth test would throw the whole pixel away. Reverse z: nearer is
 // larger. False without a prepass.
-@if(NVF_WATER_SEEN_BUFFER)
+@if(NVF_WATER_SEEN_BUFFER && !NVF_WATER_EARLY_DEPTH)
 fn hidden_by_scene(fc: vec4<f32>) -> bool {
     @if(DEPTH_PREPASS && MULTISAMPLED) if true {
         let n = textureNumSamples(depth_prepass_texture);
@@ -660,8 +660,19 @@ fn seen_from_below(behind: vec3<f32>, dist: f32) -> vec4<f32> {
     return vec4(0.0);
 }
 
-@fragment
+// The counter's writes turn off the GPU's own early depth test. Where the device can be told
+// to test early all the same (NVF_WATER_EARLY_DEPTH, water.rs), water behind the scene never
+// comes to the shader, and only seen water counts.
+@if(NVF_WATER_EARLY_DEPTH) @early_depth_test() @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    return water_fragment(in);
+}
+@if(!NVF_WATER_EARLY_DEPTH) @fragment
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    return water_fragment(in);
+}
+
+fn water_fragment(in: VertexOutput) -> vec4<f32> {
     let pos = in.world_position.xyz;
     var hidden = false;
     @if(NVF_WATER_SEEN_BUFFER) if true {
@@ -671,13 +682,15 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         //
         // Keep the texture sampling below in helper functions (layer_slope and the rest):
         // naga checks uniform control flow per function, and a textureSample written
-        // directly in fragment() after this discard would fail validation, so water would
-        // stop drawing.
+        // directly in water_fragment() after this discard would fail validation, so water
+        // would stop drawing.
         // On Android, NVF_WATER_SEEN_BUFFER is omitted so hardware TBDR Early-Z discards
         // occluded fragments with zero OpKill (#7983).
-        hidden = hidden_by_scene(in.position);
-        if hidden {
-            discard;
+        @if(!NVF_WATER_EARLY_DEPTH) if true {
+            hidden = hidden_by_scene(in.position);
+            if hidden {
+                discard;
+            }
         }
         // Keep the cost at one candidate pixel in 16 per frame. Rotate the grid so a
         // thin strip of water cannot stay between the same four columns or rows forever.
@@ -917,10 +930,22 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if above {
         let schlick = 0.02 + 0.98 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
         fr = clamp(water.surface.x * mix(1.0, schlick, water.surface.y), 0.0, 1.0);
-        let world_reflection = sample_world_reflection(refl_uv, uv_anchor, variance, refl_footprint);
         let in_texture = here.w > 1e-4 && all(refl_uv >= vec2(0.0)) && all(refl_uv <= vec2(1.0));
         let mirror_here = water.reflection_plane.y > 0.5 && abs(pos.y - water.reflection_plane.x) < 2.0 && (!other_view || in_texture);
-        sky = select(sky_colour(R.y), world_reflection, mirror_here);
+        // A fixed tint uses neither picture. A trace replaces the sky gradient,
+        // so keep that gradient for the fog correction even on a hit. Only the
+        // explicit-level reads branch here, after the footprint derivatives.
+        @if(NVF_WATER_MIRROR_GATE) if water.reflection.a > 0.5 {
+            if mirror_here {
+                sky = sample_world_reflection(refl_uv, uv_anchor, variance, refl_footprint);
+            } else {
+                sky = sky_colour(R.y);
+            }
+        }
+        @if(!NVF_WATER_MIRROR_GATE) {
+            let world_reflection = sample_world_reflection(refl_uv, uv_anchor, variance, refl_footprint);
+            sky = select(sky_colour(R.y), world_reflection, mirror_here);
+        }
         // Discarded lanes can keep running as helpers. They need no reflection ray.
         if !hidden && !mirror_here && water.reflection_plane.z > 0.5 && water.reflection.a > 0.5 {
             traced = ssr(pos, R_level);

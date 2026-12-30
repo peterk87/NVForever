@@ -859,7 +859,7 @@ fn fragment(
             height_dy = dpdy(height_uv);
         }
     }
-    @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
+    @if(VISIBILITY_RANGE_DITHER && !NVF_FADED_IN_PREPASS) visibility_range_dither(in.position, in.visibility_range_dither);
     // The layers' opacities, taken out of the attributes that carried them, which then
     // hold what the standard material expects: an opaque vertex colour and a tangent of
     // handedness +-1.

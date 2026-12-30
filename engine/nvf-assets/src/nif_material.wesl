@@ -76,6 +76,11 @@
 // NIF_MAY_DISCARD (nif_material.rs `NifSurfaceKey::may_discard`): the extension's alpha cut
 // or holes test can discard. Opaque shapes without either compile both tests out, leaving no
 // `discard` in the fragment shader so hidden fragments retain hardware Early-Z (#5883).
+// NVF_UNLIT (the main pass of a shape that is never lit: dust, smoke, glows, beams,
+// particles; nif_material.rs "Unlit for good"): the lit half of the fragment, and in
+// bevy_pbr the reads of the lit material's textures and the sun's shadow in the fog, are
+// not compiled in. Every other step stays as it is. Never set for a material whose unlit
+// flag can be clear.
 
 import bevy_pbr::{
     render::pbr_fragment::pbr_input_from_standard_material,
@@ -685,6 +690,9 @@ const SOFT_SCALE_UNIFORM: f32 = 0.01;
 // axes that differ by more than SOFT_SCALE_UNIFORM (a stretched beam) or a volume short of
 // the longest axis cubed (a sheared one), `soft.x` as it is.
 @if(!PREPASS_PIPELINE && NVF_SOFT_FADE) fn placed_soft_distance(soft: vec4<f32>, ii: u32) -> f32 {
+    // A shape without a stored side or scale (all but billboard glow cards) keeps `soft.x`,
+    // as the last line gives too: here before the instance's matrix is read.
+    @if(NVF_UNLIT) if !(soft.x > 0.0 && soft.y > 0.0 && soft.z > 0.0) { return soft.x; }
     let m = get_world_from_local(ii);
     let axes = vec3(length(m[0].xyz), length(m[1].xyz), length(m[2].xyz));
     let scale = max(axes.x, max(axes.y, axes.z));
@@ -1250,7 +1258,8 @@ fn nif_fragment(
     @if((NVF_SKIN_SSS || NVF_OUTFIT) && VERTEX_UVS_A && !PREPASS_PIPELINE) let detail_duv_dx = dpdx(in.uv);
     @if((NVF_SKIN_SSS || NVF_OUTFIT) && VERTEX_UVS_A && !PREPASS_PIPELINE) let detail_duv_dy = dpdy(in.uv);
     @if((NVF_SKIN_SSS || NVF_OUTFIT) && VERTEX_UVS_A && !PREPASS_PIPELINE) let detail_uv_fw = length(fwidth(in.uv));
-    @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
+    // NVF_FADED_IN_PREPASS: the depth prepass has left the faded pixels out (nif_material.rs).
+    @if(VISIBILITY_RANGE_DITHER && !NVF_FADED_IN_PREPASS) visibility_range_dither(in.position, in.visibility_range_dither);
     let surface = nif_surface(in.instance_index);
     // NifSurface::pipboy_screen: the picture's texture coordinates and their change across a
     // view pixel, taken here, before anything can discard (pipboy_picture).
@@ -1493,8 +1502,9 @@ fn nif_fragment(
     // masks into higher roughness, caps dielectric reflectance at 0.38 (F0 <= 0.023), and
     // filters sub-pixel normal variance so rocky ridges and cracked roads do not sparkle wet
     // at low grazing sun angles. Authored PBR sets, env-mapped metals, glass, outfits, skin,
-    // eyes, hair, and display-value lighting are untouched.
-    @if(NVF_PHYSICAL_PBR && !PREPASS_PIPELINE && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !NVF_OUTFIT && !BLEND_MULTIPLY) {
+    // eyes, hair, and display-value lighting are untouched, unlit shapes too (the flag below;
+    // with NVF_UNLIT without the read of the normal map).
+    @if(NVF_PHYSICAL_PBR && !PREPASS_PIPELINE && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !NVF_OUTFIT && !BLEND_MULTIPLY && !NVF_UNLIT) {
         let desert_dndx = dpdx(pbr_input.N);
         let desert_dndy = dpdy(pbr_input.N);
         let desert_n_var = dot(desert_dndx, desert_dndx) + dot(desert_dndy, desert_dndy);
@@ -1887,7 +1897,7 @@ fn nif_fragment(
 
     @if(PREPASS_PIPELINE) let out = deferred_output(in, pbr_input);
     @if(!PREPASS_PIPELINE) var out: FragmentOutput;
-    @if(!PREPASS_PIPELINE) if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
+    @if(!PREPASS_PIPELINE && !NVF_UNLIT) if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
         // Hot light source (hot_light): the emitted light is added after the lighting.
         @if(!PREPASS_PIPELINE && !TONEMAP_IN_SHADER && !BLEND_MULTIPLY) let hot_e = pbr_input.material.emissive.rgb;
         @if(!PREPASS_PIPELINE && !TONEMAP_IN_SHADER && !BLEND_MULTIPLY) pbr_input.material.emissive = vec4(vec3(0.0), pbr_input.material.emissive.a);
@@ -2081,6 +2091,24 @@ fn nif_fragment(
             // are pictures, and cut-out signs"];
             // glows and beams that blend or add over the frame stay soft (hot_light), or a
             // lamp's glow card burns into a hard disc on the wall behind it.
+            @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && !TONEMAP_IN_SHADER) let unlit_blend = pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
+            @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && !TONEMAP_IN_SHADER) if surface.emissive_rule.y > 0.0 || unlit_blend == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD || unlit_blend == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND || unlit_blend == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_PREMULTIPLIED {
+                out.color = vec4(unlit_e, out.color.a);
+            } else {
+                out.color = vec4(hot_light(vec3(0.0), unlit_e), out.color.a);
+            }
+        }
+    }
+    // NVF_UNLIT: the unlit branch above alone, statement by statement (nif_material.rs holds
+    // the two to each other). The lit one is left out when the shader is compiled, not
+    // stepped over as it runs: sheets of dust lie over the whole screen many layers deep, and
+    // each layer carried the lamps', the shadow maps' and the reflections' code and registers
+    // for nothing.
+    @if(!PREPASS_PIPELINE && NVF_UNLIT) {
+        out.color = pbr_input.material.base_color;
+        @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY) let unlit_e = pbr_input.material.emissive.rgb;
+        @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY) if any(unlit_e > vec3(0.0)) {
+            @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && TONEMAP_IN_SHADER) out.color = vec4(min(unlit_e, out.color.rgb), out.color.a);
             @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && !TONEMAP_IN_SHADER) let unlit_blend = pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
             @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && !TONEMAP_IN_SHADER) if surface.emissive_rule.y > 0.0 || unlit_blend == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD || unlit_blend == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND || unlit_blend == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_PREMULTIPLIED {
                 out.color = vec4(unlit_e, out.color.a);

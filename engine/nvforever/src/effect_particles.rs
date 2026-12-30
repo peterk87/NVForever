@@ -44,7 +44,7 @@ use fnv_combat::rng::SplitMix;
 use fnv_sim::FormId;
 use fnv_world::effect_shader::{blend, ParticleShader};
 use nvf_assets::model::ModelCtx;
-use nvf_assets::nif_material::nif_material;
+use nvf_assets::nif_material::{mark_unlit_for_good, nif_material};
 use nvf_assets::particles::particle_mesh;
 use nvf_play::script::ScriptState;
 use std::collections::HashMap;
@@ -142,6 +142,22 @@ fn display_colour(c: [f32; 4]) -> [f32; 4] {
     [l.red, l.green, l.blue, c[3]]
 }
 
+/// The material of a play's particles: unlit from its making to its end, so its shader
+/// leaves the lighting out (nvf-assets `nif_material.rs`, "Unlit for good").
+fn particle_material(def: &ParticleShader, texture: Option<Handle<Image>>) -> nvf_assets::NifMaterial {
+    let mut m = nif_material(StandardMaterial {
+        base_color: Color::WHITE,
+        base_color_texture: texture,
+        unlit: true,
+        alpha_mode: alpha_mode(def.dest_blend),
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+    mark_unlit_for_good(&mut m);
+    m
+}
+
 /// Births and motion of every play's particles, then the camera basis [`build`] draws
 /// them with this frame.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -196,15 +212,7 @@ pub fn draw(
             }
             continue;
         }
-        let material = models.materials.add(nif_material(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: texture,
-            unlit: true,
-            alpha_mode: alpha_mode(def.dest_blend),
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        }));
+        let material = models.materials.add(particle_material(def, texture));
         let mesh = models.meshes.add(particle_mesh());
         let entity = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, crate::fsr::FsrReactive, ChildOf(root))).id();
         st.plays += 1;
@@ -450,6 +458,16 @@ mod tests {
             sum += d;
         }
         assert!(sum.length() / 2000.0 < 0.1, "{sum:?}");
+    }
+
+    /// Every blend a record can ask for is drawn by the shader without the lighting.
+    #[test]
+    fn effect_particles_are_marked_as_never_lit() {
+        for (dest_blend, mode) in [(blend::SOURCE_INVERTED_ALPHA, AlphaMode::Blend), (blend::DEST_COLOR, AlphaMode::Multiply), (blend::ONE, AlphaMode::Add)] {
+            let m = particle_material(&ParticleShader { dest_blend, ..default() }, None);
+            assert!(m.base.unlit && m.extension.unlit_for_good, "{mode:?}");
+            assert_eq!(m.base.alpha_mode, mode);
+        }
     }
 
     /// A burst of `n` particles ahead of a camera with no turn (game +y is Bevy -z), growing

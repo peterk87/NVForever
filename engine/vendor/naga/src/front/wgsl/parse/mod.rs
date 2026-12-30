@@ -2013,6 +2013,11 @@ impl Parser {
                     }
                     workgroup_size.set(new_workgroup_size, name_span)?;
                 }
+                // NVForever: without an argument it is forced. The WESL parser before this one
+                // knows no `force`, but passes the bare attribute on.
+                "early_depth_test" if lexer.peek().0 != Token::Paren('(') => {
+                    early_depth_test.set(crate::EarlyDepthTest::Force, name_span)?;
+                }
                 "early_depth_test" => {
                     lexer.expect(Token::Paren('('))?;
                     let (ident, ident_span) = lexer.next_ident_with_span()?;

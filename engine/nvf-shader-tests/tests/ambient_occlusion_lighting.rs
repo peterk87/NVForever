@@ -106,3 +106,36 @@ fn environment_map_with_reflection_gate_and_ambient_occlusion_compiles() {
         }
     }
 }
+
+#[test]
+fn display_ao_omits_physical_taps_and_denoise() {
+    let mut compiler = Compiler::with_ambient_occlusion_hook();
+    // bevy_core_pipeline is not vendored: its fullscreen vertex output, as Bevy declares it.
+    compiler.register(
+        "bevy_core_pipeline/fullscreen_vertex_shader.wesl",
+        "struct FullscreenVertexOutput {\n    @builtin(position) position: vec4<f32>,\n    @location(0) uv: vec2<f32>,\n};\n".into(),
+    );
+    for multi in [false, true] {
+        for display in [false, true] {
+            let mut defs = Vec::new();
+            if multi {
+                defs.push("MULTISAMPLED");
+            }
+            if display {
+                defs.push("NVF_AO_DISPLAY");
+            }
+            let ao = compiler.compile("nvforever/ssao.wesl", &defs);
+            for (name, call) in [
+                ("horizon_sample", "pyramid_depth_checked("),
+                ("thin_horizon", "ao.up_view.w"),
+                ("occlusion", "macro_sky_visibility("),
+                ("occlusion", "sun_contact_shadow("),
+                ("denoise", "denoise_physical_channels("),
+            ] {
+                let start = format!("fn {name}(");
+                let body = ao.wgsl.split_once(start.as_str()).unwrap().1.split_once("\n}").unwrap().0;
+                assert_eq!(body.contains(call), !display, "{defs:?} {name} {call}");
+            }
+        }
+    }
+}

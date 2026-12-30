@@ -421,6 +421,7 @@ fn which_surfaces_read() {
             eye: false,
             hair: false,
             outfit: false,
+            unlit: false,
         };
         let may = !(0..6).any(on);
         for n in 0..8 {

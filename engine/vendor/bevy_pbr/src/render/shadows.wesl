@@ -337,6 +337,23 @@ fn sample_directional_cascade(
     );
 }
 
+// NVForever unlit for good (nvf-assets nif_material.rs `UNLIT_DEF`): a material that is never
+// lit asks for the sun's shadow in one place alone, the glow round the sun in Bevy's distance
+// fog (pbr_functions.wesl `apply_fog`), which runs only with a fog whose directional light
+// colour has an alpha above 0. The game's fog has none (nvforever haze.rs), so the cascades'
+// code was compiled into every dust and smoke shader and never ran.
+@if(NVF_UNLIT)
+fn fetch_directional_shadow(
+    light_id: u32,
+    frag_position: vec4<f32>,
+    surface_normal: vec3<f32>,
+    view_z: f32,
+    frag_coord_xy: vec2<f32>,
+) -> f32 {
+    return 1.0;
+}
+
+@if(!NVF_UNLIT)
 fn fetch_directional_shadow(
     light_id: u32,
     frag_position: vec4<f32>,

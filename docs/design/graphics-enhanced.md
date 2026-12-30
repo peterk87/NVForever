@@ -164,6 +164,11 @@ after tonemapping (a developer aid since #5170, §3.23).
 
 #### 3.1.1 Ground-truth estimate (#2897 stage a)
 
+[design] The two-channel display estimate and denoise omit the Physical
+lighting branches. Both view strengths stay zero in that mode
+(`ssao.rs`, `physical_occlusion_vectors`). `NVF_AO_DISPLAY=0` restores
+the uniform tests, including the ones inside the horizon loop.
+
 An engineering choice for the enhanced look, like the rest of this page: the original draws
 no ambient occlusion, and this is never a parity item nor an explanation of a difference
 from the original's frames.
@@ -1987,6 +1992,10 @@ the log and the row decides. Omitted parts take the row's look.
 | resolution | `512`, `1024`, `2048` | `512` (round 10b; `1024` before) |
 | shading | `albedo` (colour only), `full` | `full` |
 | flat,steep | hybrid's widths, `flat <= band <= steep`; only with `hybrid` | `band / 16`, `6 band` |
+
+[design] The mesh terrain blend keeps the bilinear taps it validated at each
+contributing mip level. It still reads colour only for positive weight and
+a nonzero cache share. `NVF_MTBLEND_KEEP_TAPS=0` recomputes the taps on read.
 
 Old short forms keep working with these defaults (`24:status` is band 24, `height`, 512,
 full). `NVF_PLAY_TEST_MESH_BLEND_DETAIL=colour` (round 10a) keeps the colour cache alone for
@@ -8152,3 +8161,11 @@ comparison, is #7061.
 - Irradiated storms (#6874, part c): gameplay, not graphics. The renderer needs nothing new
   for it (storm colours already follow the weather's own); nothing is built before the
   maintainer answers there.
+
+### Sampling the water mirror
+
+[design] In `water.wesl`, reflective water samples the mirror only on the plane
+and inside the view where its image is used. Elsewhere it keeps the sky gradient
+that the screen-space hit replaces after fog. A fixed reflection colour needs
+neither. The footprint derivatives still run before the branch. Set
+`NVF_WATER_MIRROR_GATE=0` before starting for the unconditional lookup from above.

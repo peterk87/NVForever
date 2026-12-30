@@ -718,6 +718,10 @@ struct NifSurface {
 // between the centres of valid neighbouring cells).
 @if(MESH_TERRAIN_BLEND) fn terrain_colour_level(instance_index: u32, slot: vec2<i32>, uv: vec2<f32>, resolution: i32, level: i32) -> vec3<f32> {
     let t = terrain_colour_taps(instance_index, slot, uv, resolution >> u32(level));
+    return terrain_colour_from_taps(instance_index, t, level);
+}
+
+@if(MESH_TERRAIN_BLEND) fn terrain_colour_from_taps(instance_index: u32, t: TerrainColourTaps, level: i32) -> vec3<f32> {
     var colour = vec3(0.0);
     for (var i = 0; i < 4; i++) {
         if t.weights[i] > 0.0 { colour += t.weights[i] * terrain_colour_load(instance_index, t.first + vec2(i % 2, i / 2), level); }
@@ -907,12 +911,27 @@ struct NifSurface {
     var resolution = 0;
     var uv = vec2(0.0);
     var levels = TerrainColourLevels(0, 0, 0.0);
+    // Validation already works out the valid neighbours and their weights.
+    // Keep those taps until we know that the colour contributes.
+    @if(NVF_MTBLEND_KEEP_TAPS) var low_taps: TerrainColourTaps;
+    @if(NVF_MTBLEND_KEEP_TAPS) var high_taps: TerrainColourTaps;
+    @if(NVF_MTBLEND_KEEP_TAPS) var use_high = false;
     if colour_quadrant && !detail_alone {
         resolution = terrain_resolution(instance_index);
         let atlas = (game.xy / CELL_SIZE - s.mesh_terrain_origin.xy) / 3.0;
         uv = vec2(atlas.x, 1.0 - atlas.y);
         levels = terrain_colour_levels(resolution, terrain_colour_lod(resolution, inputs));
+        @if(!NVF_MTBLEND_KEEP_TAPS)
         colour_valid = terrain_colour_footprint(instance_index, slot, uv, resolution, levels);
+        @if(NVF_MTBLEND_KEEP_TAPS) {
+            low_taps = terrain_colour_taps(instance_index, slot, uv, resolution >> u32(levels.low));
+            colour_valid = low_taps.valid;
+            use_high = !(levels.share <= 0.0 || levels.high == levels.low);
+            if colour_valid && use_high {
+                high_taps = terrain_colour_taps(instance_index, slot, uv, resolution >> u32(levels.high));
+                colour_valid = high_taps.valid;
+            }
+        }
     }
     if !colour_valid && !detail_valid { r.status = LOOKUP_REJECTED_FOOTPRINT; return r; }
     r.status = LOOKUP_SUCCESS;
@@ -927,7 +946,15 @@ struct NifSurface {
         // [design] #2661 review: at `r.detail == 1` the target colour is the layers' alone
         // (`mesh_terrain_target_colour`: mix by 1), and no diagnostic view reads `r.colour`,
         // so the cache is read only where it has a share.
+        @if(!NVF_MTBLEND_KEEP_TAPS)
         if colour_valid && r.detail < 1.0 { r.colour = terrain_colour_mips(instance_index, slot, uv, resolution, levels); }
+        @if(NVF_MTBLEND_KEEP_TAPS) if colour_valid && r.detail < 1.0 {
+            let low = terrain_colour_from_taps(instance_index, low_taps, levels.low);
+            r.colour = low;
+            if use_high {
+                r.colour = mix(low, terrain_colour_from_taps(instance_index, high_taps, levels.high), levels.share);
+            }
+        }
         @if(BINDLESS) if r.detail > 0.0 {
             let entry = u32(slot.y * 3 + slot.x) * 4u + quadrant;
             let d = mesh_terrain_detail(instance_index, entry, terrain_triangle(entry, quadrant, square, f, triangle), game.xy, cell, inputs);
