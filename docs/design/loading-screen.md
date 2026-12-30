@@ -38,7 +38,10 @@ behind the screen).
    screen), the pipelines they are drawn with are ready (`pipeline_gate.rs`, reported
    through `Loading::pipelines_busy`, #1520), and that has been so
    for 0.25 s and 3 frames (`SETTLE_SECS`, `SETTLE_FRAMES`: time for textures and meshes
-   to reach the graphics card). With Volumetric clouds on, a screen that has settled stays up
+   to reach the graphics card). If the renderer lifted its upload limit, give it
+   two final frames under the limit of play before uncovering. The extra readers finish
+   their jobs as settling starts [design]. `NVF_SCREEN_LANDS=0` skips these frames and
+   keeps those readers to the end. With Volumetric clouds on, a screen that has settled stays up
    until every texel of their picture has been cast (`Loading::clouds_busy`, nvforever `medium.rs`
    `clouds_wait`: drawn from nine casts since the last history cut, three frames in a row), but never
    past 1 s from when all else was in (`CLOUDS_HOLD_SECS`, the settle time counted) [design]:
@@ -107,6 +110,10 @@ behind the screen).
 The player arrives standing: physics puts the character on the support the arrival rule
 found and counts it as on the ground until its first step, so the body does not play the
 jump loop behind the screen and a landing when it comes down (`PhysState::arrive_player`).
+
+[design] The compass builds its graph of placed doors once while the picture
+settles. The first poll still checks live locks, exits and targets.
+`NVF_LOAD_COMPASS_DOORS=0` builds the graph on first demand.
 
 ## 1a. The start (owner 2026-10-24)
 
@@ -266,6 +273,10 @@ cancellation and a cold New Game gift at 16:9 and 4:3 after this review revision
 
 ## 2. What is on hold
 
+[design] While a screen settles, scripts refresh the transient reference index.
+The first combat frame still applies burning damage and consumes requests.
+`NVF_LOAD_EXTRA_INDEX=0` leaves the index to its usual readers.
+
 - Everything that runs only in `PlayState::Playing`: the player's input, movement and
   physics steps, activation, combat, the game clock, opening menus and the pause menu.
 - Scripts: `run_scripts` returns while a loading screen is up, as it does under the
@@ -284,6 +295,10 @@ cancellation and a cold New Game gift at 16:9 and 4:3 after this review revision
   already playing (as under the pause menu; voice.rs).
 
 ## 3. The screen
+
+[design] Build the hidden HUD bars and their tick entities during settling.
+Their values and first visible frame still follow play. `NVF_LOAD_HUD_BARS=0`
+defers construction until the HUD is requested.
 
 - The record: `fnv_world::loadscreen::choose` over every LSCR of the load order. Screens
   that belong to the destination (its interior cell, or a grid square within 2 of the
@@ -307,6 +322,10 @@ cancellation and a cold New Game gift at 16:9 and 4:3 after this review revision
   with one that does not read) no emblem and one log line; nothing waits for it.
 - Read once and kept (`loading_look::Look`): the emblem, its textures, the band and the font.
 - The original's picture stage, objective, stats and level bar are not built (spec note §4).
+
+[design] While settling, the player's current rig reads the equipped weapon's
+timing clips. `NVF_LOAD_WEAPON_TIMING=0` leaves them to normal playback and
+background reads.
 
 ## 4. Scope and open points
 

@@ -1604,6 +1604,12 @@ pub fn sight_alpha(at: f32) -> f32 {
     ENEMY_SIGHT_ALPHA + (1.0 - ENEMY_SIGHT_ALPHA) * wave
 }
 
+fn prepare_bars(loading: Option<&crate::loading::Loading>) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    loading.is_some_and(crate::loading::Loading::settling)
+        && *ON.get_or_init(|| !std::env::var("NVF_LOAD_HUD_BARS").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// [design] Dead Eye's enemy piece top, in interface units; classic uses the bottom.
 const ENEMY_VATS_TOP: f32 = 40.0;
 
@@ -1615,7 +1621,7 @@ fn draw(
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
-    mut art: Local<Option<Art>>,
+    (mut art, mut prepared, loading): (Local<Option<Art>>, Local<bool>, Option<Res<crate::loading::Loading>>),
     (mut root, all_roots): (Query<&mut Visibility, (With<HudRoot>, Without<ConditionRow>, Without<EnemyPiece>)>, Query<Entity, Or<(With<HudRoot>, With<EnemyRoot>)>>),
     mut condition: Query<&mut Visibility, (With<ConditionRow>, Without<HudRoot>, Without<EnemyPiece>)>,
     mut enemy: Query<(&mut Visibility, &mut Node), (With<EnemyPiece>, Without<HudRoot>, Without<ConditionRow>, Without<ConditionBar>, Without<Strip>)>,
@@ -1635,12 +1641,20 @@ fn draw(
         return;
     }
     if art.is_none() {
-        // The first frame the HUD is wanted: read the game's pictures and set it up.
-        if view.shown {
+        // Both the corner root and the enemy piece start hidden. Building
+        // them under cover lets pips populate the rows in the same update.
+        if view.shown || prepare_bars(loading.as_deref()) {
+            *prepared = !view.shown;
             let mut loaded = load_art(data.as_deref(), &mut images, bc_supported(formats.as_deref()));
             spawn_hud(&mut commands, &mut loaded, &mut images, view.heading);
             *art = Some(loaded);
         }
+        return;
+    }
+    if *prepared {
+        // Keep the usual first requested frame hidden while the other HUD
+        // systems fill in the labels and paint the ticks with live values.
+        *prepared = !view.shown;
         return;
     }
     let show = |on: bool| if on { Visibility::Inherited } else { Visibility::Hidden };
@@ -1707,7 +1721,7 @@ fn pips(
     mut ticks: Query<(&Pip, &mut Visibility, Option<&mut ImageNode>, Option<&mut BackgroundColor>)>,
     real: Res<Time<Real>>,
     mut set_for: Local<Option<((f32, f32, u32), [u32; 3])>>,
-    mut tick: Local<Option<Option<Handle<Image>>>>,
+    (mut tick, loading): (Local<Option<Option<Handle<Image>>>>, Option<Res<crate::loading::Loading>>),
     (tweaks, mut rebuild, mut vector_ticks): (Option<Res<crate::tweaks::TweakSettings>>, crate::interface::HudRebuild, Local<std::collections::HashMap<[u32; 4], Handle<Image>>>),
     (row_places, holders, parts): (Query<(&Node, &ChildOf), With<PipRow>>, Query<&SharpPips>, crate::hud_readability::PartScales),
 ) {
@@ -1716,7 +1730,7 @@ fn pips(
         *set_for = None;
         return;
     }
-    if !view.shown && !view.enemy_shown {
+    if !view.shown && !view.enemy_shown && (set_for.is_some() || !prepare_bars(loading.as_deref())) {
         return;
     }
     let Ok(window) = windows.single() else { return };
@@ -2035,6 +2049,35 @@ fn enemy_colours(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_builds_hidden_ticks_and_keeps_the_first_requested_frame_hidden() {
+        use crate::loading::Loading;
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Time<Real>>()
+            .init_resource::<HudView>()
+            .init_resource::<HudTarget>()
+            .insert_resource(Loading::starting_for_test(false))
+            .add_systems(Update, (draw, pips).chain());
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        let ticks = |world: &mut World| world.query_filtered::<Entity, With<Pip>>().iter(world).collect::<Vec<_>>();
+        let root = |world: &mut World| *world.query_filtered::<&Visibility, With<HudRoot>>().single(world).unwrap();
+        app.update();
+        assert!(ticks(app.world_mut()).is_empty());
+        app.insert_resource(Loading::starting_for_test(true));
+        app.update();
+        let made = ticks(app.world_mut());
+        assert!(!made.is_empty());
+        assert_eq!(root(app.world_mut()), Visibility::Hidden);
+        app.insert_resource(Loading::default());
+        app.world_mut().resource_mut::<HudView>().shown = true;
+        app.update();
+        assert_eq!(root(app.world_mut()), Visibility::Hidden);
+        app.update();
+        assert_eq!(root(app.world_mut()), Visibility::Inherited);
+        assert_eq!(ticks(app.world_mut()), made);
+    }
 
     #[test]
     fn the_enemy_bar_stays_at_the_bottom_when_playback_hides_the_corners() {

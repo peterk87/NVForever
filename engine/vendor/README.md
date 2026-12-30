@@ -1758,6 +1758,11 @@ envelope (`build_active_ortho_envelope`) when they support it.
 
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
+[design] `src/render_asset.rs` charges successful sized preparations against the shared
+byte limit by bytes or elapsed time, whichever consumes more of the frame budget.
+NVForever sets 1.5 ms during play (`NVF_UPLOAD_MS=0` restores bytes alone). This measures
+asset preparation, excluding the mesh allocator itself. Tests in `nvf_upload_time_tests`.
+
 [design] DX12 shader compiler (#10259), marked `NVForever patch (#10259)` in
 `src/settings.rs`: `WgpuSettings::default` takes `dxcompiler.dll` from the folder of the
 running exe (`std::env::current_exe`) and gives wgpu its full path, through the public

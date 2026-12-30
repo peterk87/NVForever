@@ -3352,6 +3352,17 @@ fn run_start_files(rt: &mut Runtime, covered: bool) {
     run_pending_script_runner_files(rt, !crate::benchmark_run(), covered);
 }
 
+/// A restore keeps the reference records but drops their lookup tables. Even an
+/// empty projectile frame asks for burning references. Build the tables while
+/// covered, without ticking destruction or taking any pending requests.
+fn prepare_extra_index(game: &mut Game, screen: &crate::loading::Loading, enabled: bool) -> bool {
+    let prepare = enabled && screen.settling();
+    if prepare {
+        game.extra.refresh_index();
+    }
+    prepare
+}
+
 /// [design] Run the one-shot startup hooks while the loading cover settles.
 /// Ordinary game ticks, input and gameplay time remain held by the screen.
 fn settle_startup(rt: &mut Runtime) {
@@ -3892,6 +3903,9 @@ pub fn run_scripts(
                         settle_startup(rt);
                     });
                 }
+                static PREPARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let enabled = *PREPARE.get_or_init(|| !std::env::var("NVF_LOAD_EXTRA_INDEX").is_ok_and(|v| v.trim() == "0"));
+                prepare_extra_index(&mut rt.game, &screen, enabled);
             }
         } else if tiles.main_menu_open() {
             if let Some(rt) = st.rt.as_mut() {
@@ -5620,6 +5634,25 @@ End
         run_start_files(rt, true);
         assert!(!rt.new_game_files && !rt.load_files);
         assert_eq!(rt.new_game_files_waited, 0);
+    }
+
+    #[test]
+    fn settling_indexes_restored_references_without_running_the_game() {
+        use crate::loading::Loading;
+
+        let mut state = ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.extra = Default::default();
+        let r = FormId(42);
+        game.extra.entry(r).or_default().destroyed = true;
+        let before = game.time;
+        assert!(!prepare_extra_index(game, &Loading::starting_for_test(false), true));
+        assert!(!prepare_extra_index(game, &Loading::starting_for_test(true), false));
+        assert!(prepare_extra_index(game, &Loading::starting_for_test(true), true));
+        assert!(game.destroyed_refs().contains(&r));
+        assert_eq!(game.time, before);
+        game.extra.get_mut(&r).unwrap().destroyed = false;
+        assert!(!game.destroyed_refs().contains(&r));
     }
 
     #[test]
