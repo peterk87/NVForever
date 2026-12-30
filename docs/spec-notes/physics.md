@@ -1537,7 +1537,8 @@ rules for this are not known; what is seen of it is that items at rest stay at r
   a mod takes hold of it, or a fixed thing it touches is removed (`ref_held_in_place`);
   when that is only disabled, it sleeps on in the air (§4.3.1).
 - **After every step** (`keep_sides`) the way of the middle of each convex part of every
-  awake loose body is tested against the fixed surfaces it collides with. One that went
+  awake loose body is tested against the fixed surfaces it collides with (`stops`: not the
+  bodies of a corpse held at rest that it is set to pass, as an ash pile is). One that went
   through is put back where it was before the step, over the surface, without the speed into
   it and without its spin; from the third time within 30 steps it is moved out whole, and held
   after the 24th or where there is no room. Ways under 0.1 units add up, and are tested every
