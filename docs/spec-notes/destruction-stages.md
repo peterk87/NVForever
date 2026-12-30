@@ -80,9 +80,10 @@ self-damage) is in `combat-rules.md` (step C7); this note is about the model.
     drawn only at the node's stages (`StagedShape`), as the add-on nodes are.
   - **Debris**: each stage reached that names a DEBR throws its count of pieces, each
     model picked by its DEBR percentage, from the object's middle as gore pieces are
-    thrown (`dismember.rs` `throw_object_debris`) [design: speeds and spin]. In the
-    masters 18 activator and 12 container stages name debris [observed: `fnvtool esm
-    fields`]; not yet seen in a game run.
+    thrown (`dismember.rs` `throw_object_debris`) [design: speeds and spin]. The pieces
+    belong to nobody [design] and lie until their cell unloads or the limit takes them
+    (dismemberment.md §2.3, §6). In the masters 18 activator and 12 container stages name
+    debris [observed: `fnvtool esm fields`]; smoke `egg-case-debris-stays`.
 - Since 2026-11-02 (issue #1410, `engine/nvforever/src/wrecks.rs`):
   - **A hulk's loose parts.** A player blew up a car and its doors, hood and debris hung
     in the air. `vehicles\carhulk01.nif` (DMDL of `Car01` `00014E78`, last stage 65 %,

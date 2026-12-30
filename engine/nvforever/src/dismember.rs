@@ -122,8 +122,8 @@ struct GorePiece {
     settled: bool,
     /// Where it started (game units), to tell its own flight from the corpse's travel.
     start: Vec3,
-    /// It goes when its actor's body is no longer drawn; false for debris that outlives
-    /// its reference (a blown-up turret's, `nvf_play::combat::ObjectDebris::outlives`).
+    /// It goes when its actor's body is no longer drawn; false for a destroyed object's or a
+    /// blown-up turret's debris, which has none ([`throw_object_debris`]).
     bound: bool,
     /// Laid by an OnLoad block ([`Dismembered::dressing`]), not thrown, or a severed part:
     /// `PhysWorld::steps`
@@ -1357,13 +1357,14 @@ fn throw_object_debris(
             continue;
         }
         let at = Vec3::from(d.at);
-        // Debris that outlives its reference (a blown-up turret's, which is removed) belongs
-        // to nobody: the crosshair names no piece of it and it opens no inventory [design].
-        let owner = if d.outlives { 0 } else { d.reference.0 };
-        let (thrown, farthest, _) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, owner, at, Mat3::IDENTITY, 1.0, &wanted, &loaded, Some(Vec3::ZERO), !d.outlives);
+        // It belongs to nobody: the crosshair names no piece of it and it opens no inventory
+        // [design]. Nor does it go with a body ([`GorePiece::bound`]): an object never has one,
+        // a turret that blew up has none left.
+        let owner = 0;
+        let (thrown, farthest, _) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, owner, at, Mat3::IDENTITY, 1.0, &wanted, &loaded, Some(Vec3::ZERO), false);
         gore.thrown += thrown;
         gore.make_room(&mut commands, &mut phys);
-        let who = if d.outlives { "turret death" } else { "destroyed" };
+        let who = if d.turret { "turret death" } else { "destroyed" };
         info!("{who}: {} throws {thrown} debris pieces of {} (within {farthest:.0} units of ({:.0}, {:.0}, {:.0}))", d.reference, d.debris, at.x, at.y, at.z);
     }
 }
@@ -2235,6 +2236,33 @@ mod tests {
         }
         world.run_system_cached(move_pieces).unwrap();
         assert!(world.get_entity(holder).is_err() && world.resource::<Gore>().parts.is_empty() && !world.resource::<PhysState>().world.gore_pieces().any(|p| p == id));
+    }
+
+    /// A destroyed object's debris lies where it fell, though no body carries the object's
+    /// reference, as a blown-up turret's does. It goes with its cells.
+    #[test]
+    fn debris_of_a_destroyed_object_lies_on() {
+        for turret in [false, true] {
+            let (mut app, _files) = crate::outfits::tests::asset_fixture();
+            let (reference, debris) = (FormId(0x3000), FormId(0x950));
+            let mut combat = Combat::for_test_sighted_gun(FormId(0x99), 0.0);
+            combat.forms.debris.insert(debris, vec![fnv_combat::data::DebrisModel { percent: 100, model: "pack.nif".into(), collision: true }]);
+            combat.debris.push(nvf_play::combat::ObjectDebris { reference, at: [0.0, 0.0, 100.0], debris, count: 3, turret });
+            app.insert_resource(combat).insert_resource(on_loaded_ground(true)).init_resource::<Gore>().add_systems(Update, (throw_object_debris, move_pieces).chain());
+            app.world_mut().spawn(WorldRoot);
+            let after_a_few_frames = |app: &mut App| {
+                for _ in 0..5 {
+                    app.update();
+                }
+                let world = app.world_mut();
+                let owners: Vec<u32> = world.query::<&GorePiece>().iter(world).map(|p| p.actor).collect();
+                assert_eq!(world.resource::<Gore>().pieces.len(), owners.len());
+                owners
+            };
+            assert_eq!(after_a_few_frames(&mut app), [0; 3], "turret {turret}");
+            app.world_mut().resource_mut::<PhysState>().cells.clear();
+            assert!(after_a_few_frames(&mut app).is_empty(), "turret {turret}");
+        }
     }
 
     /// What was left out is drawn again: with a new ragdoll to fall away with, and when the
