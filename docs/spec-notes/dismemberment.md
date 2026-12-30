@@ -664,9 +664,10 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
 - **Lootable**: a piece belongs to its actor. Its collider is owned by the actor
   (`Owner::Actor`, layer of the corpse), so the crosshair names the dead actor and
   activating a piece opens its inventory (Search) [observed: owner].
-- Pieces stay while their actor is loaded. At most 64 gore pieces have physics bodies at once
-  [hypothesis: `iDebrisMaxCount` is not in the masters]; the oldest go first [documented:
-  GECK wiki Debris, for debris].
+- Pieces stay while their actor is loaded, also while it is only drawn anew: a travel takes
+  every body away, and draws those near its arrival again some frames later. At most 64 gore
+  pieces have physics bodies at once [hypothesis: `iDebrisMaxCount` is not in the masters]; the
+  oldest go first [documented: GECK wiki Debris, for debris].
 - Where no physics is loaded (outdoors past the player's square and one ring; actors are drawn,
   and shot, farther out) a piece has no body: it falls by itself, down to the land or to the
   height its actor stood at, and lies there while its square is drawn. It has a body once the

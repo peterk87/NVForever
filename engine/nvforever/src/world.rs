@@ -348,6 +348,14 @@ impl Streamer {
         }
     }
 
+    /// Whether the outdoor square `c` is drawn, or is about to be with nobody taking a step: a
+    /// travel lets go of every cell, of those around its arrival too, and these come back over
+    /// the next frames ([`travel`]).
+    pub fn draws(&self, c: (i32, i32)) -> bool {
+        let near = |m: (i32, i32)| (c.0 - m.0).abs().max((c.1 - m.1).abs()) <= self.radius;
+        self.loaded.contains_key(&c) || self.interior.is_none() && self.arrival.is_some_and(near)
+    }
+
     /// Cells around the camera, or a door's arrival outdoors, still to draw: 0 once settled;
     /// an interior not loaded yet is 1.
     pub fn cells_to_draw(&self) -> u32 {

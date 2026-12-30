@@ -130,8 +130,9 @@ struct GorePiece {
     settled: bool,
     /// Where it started (game units), to tell its own flight from the corpse's travel.
     start: Vec3,
-    /// It goes when its actor's body is no longer drawn; false for debris that outlives
-    /// its reference (a blown-up turret's, `nvf_play::combat::ObjectDebris::outlives`).
+    /// It goes when its actor's body is no longer drawn, nor about to be drawn again
+    /// ([`move_pieces`]); false for debris that outlives its reference (a blown-up turret's,
+    /// `nvf_play::combat::ObjectDebris::outlives`).
     bound: bool,
     /// Laid by an OnLoad block ([`Dismembered::dressing`]), not thrown, or a severed part:
     /// `PhysWorld::steps`
@@ -1492,7 +1493,9 @@ fn piece_box(meshes: &Assets<Mesh>, pm: &PreparedModel, shapes: &[(Affine3A, usi
     (((hi - lo) * 0.5).max(Vec3::splat(0.5)).to_array(), ((hi + lo) * 0.5).to_array())
 }
 
-/// Pieces follow their bodies; a piece whose actor is no longer loaded goes.
+/// Pieces follow their bodies; a piece whose actor is no longer loaded goes. One whose actor
+/// has no body only until it is drawn again waits for it: a travel takes every body away, also
+/// of those lying near its arrival (`Residents::to_be_drawn`).
 /// When all of an actor's pieces have come to rest, one log line tells how far from its
 /// corpse (the mass centre of its ragdoll's trunk) they lie.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1505,6 +1508,7 @@ fn move_pieces(
     mut despawned: RemovedComponents<GorePiece>,
     roots: Query<(), With<WorldRoot>>,
     (time, streamer, world): (Option<Res<Time>>, Option<Res<crate::world::Streamer>>, Option<Res<crate::world::WorldData>>),
+    (residents, script): (Option<Res<crate::residents::Residents>>, Option<Res<ScriptState>>),
     heights: Local<fnv_world::land::HeightCache>,
 ) {
     // Gone with the root of its place: its body too.
@@ -1519,12 +1523,19 @@ fn move_pieces(
     // Per actor, whether it is there to see (not disabled by a script).
     let loaded: HashMap<u32, bool> = rigs.iter().map(|(r, vis)| (r.reference, vis.is_none_or(|v| v.get()))).collect();
     let land = |x: f32, y: f32| world.as_deref().and_then(|w| crate::actor_feet::land_height_in(&heights, w, w.world, x, y));
-    let drawn = |at: Vec3| streamer.as_deref().is_some_and(|s| s.loaded.contains_key(&fnv_world::cell_of(at.x, at.y)));
+    let drawn = |at: Vec3| streamer.as_deref().is_some_and(|s| s.draws(fnv_world::cell_of(at.x, at.y)));
+    // An actor without a body is drawn again, still without its gone parts: not one that is
+    // whole again (raised, its cell reset).
+    let waits = |actor: u32| {
+        let (Some(residents), Some(world), Some(streamer)) = (residents.as_deref(), world.as_deref(), streamer.as_deref()) else { return false };
+        let torn = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.limbs_gone(FormId(actor)).is_empty());
+        torn && residents.to_be_drawn(actor, world, streamer)
+    };
     let mut gone = Vec::new();
     // Pieces given a body, and pieces whose body went.
     let (mut given, mut let_go) = (0, 0);
     for (e, mut p, mut t, parent) in &mut pieces {
-        if p.bound && !loaded.get(&p.actor).is_some_and(|seen| *seen || p.part.is_none()) {
+        if p.bound && !loaded.get(&p.actor).map_or_else(|| waits(p.actor), |seen| *seen || p.part.is_none()) {
             gone.push((p.id, e));
             continue;
         }
@@ -2410,6 +2421,84 @@ mod tests {
         step(&mut world);
         let gore = world.resource::<Gore>();
         assert!(world.get_entity(e).is_err() && gore.pieces.is_empty() && gore.afar.is_empty() && gore.astray.is_empty());
+    }
+
+    /// A travel takes the body of a corpse away that lies near its arrival, and draws it anew once
+    /// its square is back: the gore waits for it. It goes with a corpse that is not drawn again.
+    #[test]
+    fn gore_waits_for_a_corpse_that_is_drawn_again() {
+        use crate::outfits::tests::{empty_world_data, game, placed_ref};
+        use crate::world::Streamer;
+        // What becomes of the corpse without a body: the square a travel arrives in, whether it is
+        // in the world and enabled, whether its torso is still gone; and whether its gore waits.
+        for (arrival, present, torn, waits) in [
+            (Some((2, 1)), true, true, true),
+            (Some((3, 0)), true, true, false),
+            (None, true, true, false),
+            (Some((2, 1)), false, true, false),
+            (Some((2, 1)), true, false, false),
+        ] {
+            let what = format!("arrival {arrival:?}, present {present}, torn {torn}");
+            let start = Vec3::new(10.0, 10.0, 100.0);
+            let mut table = fnv_sim::RefTable::default();
+            let mut placed = placed_ref(CHET, *b"ACHR");
+            placed.cell = Some(FormId(0x720));
+            table.refs.insert(FormId(CHET), placed);
+            let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(table));
+            let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+            let mut script = nvf_play::script::fixtures::over_plugins(&[]);
+            let played = &mut script.rt.as_mut().unwrap().game;
+            *played = game(fnv_sim::World::new(forms, refs, default()));
+            let data = empty_world_data();
+            let residents = crate::residents::tests::undrawn_outdoors(&data, played, FormId(CHET), start.to_array(), present);
+            let extra = played.extra.entry(FormId(CHET)).or_default();
+            extra.dead = true;
+            extra.limbs_gone = torn.then_some((0, true)).into_iter().collect();
+            let mut world = World::new();
+            world.insert_resource(script);
+            world.insert_resource(residents);
+            world.insert_resource(data);
+            world.insert_resource(PhysState::default());
+            world.init_resource::<Gore>();
+            world.init_resource::<Time>();
+            let mut streamer = crate::sky::cartographer_live_tests::test_streamer(None);
+            streamer.loaded.insert((0, 0), Entity::PLACEHOLDER);
+            world.insert_resource(streamer);
+            let root = world.spawn(WorldRoot).id();
+            let rig = || ActorRig { reference: CHET, base: 1, body: 1, skeleton: "skeleton.nif".into(), skel: Arc::default(), nodes: vec![], base_scale: 1.0 };
+            let actor = world.spawn(rig()).id();
+            let body = PieceBody { half: Vec3::splat(2.0), center: Vec3::ZERO, mass: 0.5 };
+            let lying = Afar { linvel: Vec3::ZERO, angvel: Vec3::ZERO, lying: true };
+            let piece = GorePiece { id: 7, actor: CHET, settled: true, start, bound: true, laid: None, part: None, dressing: false, body, afar: Some(lying), feet: None };
+            let e = world.spawn((Transform::from_translation(start), piece, ChildOf(root))).id();
+            let mut gore = world.resource_mut::<Gore>();
+            gore.pieces.push((7, e));
+            gore.afar.insert(7);
+            let there = |world: &mut World| {
+                world.run_system_cached(move_pieces).unwrap();
+                world.get_entity(e).is_ok()
+            };
+            assert!(there(&mut world), "{what}: with its body");
+            // The travel (`world::travel`), or the player walking away.
+            world.entity_mut(actor).despawn();
+            let mut streamer = world.resource_mut::<Streamer>();
+            streamer.loaded.clear();
+            (streamer.settled, streamer.arrival) = (arrival.is_none(), arrival);
+            for _ in 0..3 {
+                assert_eq!(there(&mut world), waits, "{what}: without a body");
+            }
+            assert_eq!(world.resource::<Gore>().pieces.len(), usize::from(waits), "{what}");
+            if !waits {
+                continue;
+            }
+            // Its square is back, then its body.
+            let mut streamer = world.resource_mut::<Streamer>();
+            streamer.loaded.insert((0, 0), Entity::PLACEHOLDER);
+            (streamer.settled, streamer.arrival) = (true, None);
+            assert!(there(&mut world), "{what}: its square is back");
+            world.spawn(rig());
+            assert!(there(&mut world) && world.resource::<Gore>().lost == 0, "{what}: drawn again");
+        }
     }
 
     /// Those lying about far off do not take the room of the pieces near by.
