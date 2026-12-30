@@ -1,0 +1,13 @@
+[[scenario]]
+name = "egg-case-debris-stays"
+source = "The debris of a destroyed object was gone within a frame of being thrown: its pieces were counted to a body by the object's reference, and an object has none (engine/nvforever/src/dismember.rs `move_pieces`; before, #8154 for turrets alone)"
+note = "mantis-egg-spawn's place: at 10 s DamageObject breaks the ootheca 0x0010AC54 (V22MantisOotheca) in the Goodsprings schoolhouse; its last destruction stage throws 5 pieces of 0x000B5B9E [observed: FalloutNV.esm]. They still lie there at the end, 8 s later and before any of the nymphs reaches the player and dies, so nothing else throws a piece"
+areas = ["combat", "physics"]
+paths = ["engine/nvforever/src/dismember.rs", "engine/nvf-play/src/combat.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "10:call:0x0010AC54:DamageObject:5" }
+args = ["--cell", "GSSchoolHouse", "--pos", "700,-900,3340", "--play", "--no-voice", "--no-messages"]
+run_seconds = 18
+order = [[
+  { re = 'destroyed: 0x0010AC54 throws 5 debris pieces of 0x000B5B9E', label = "the broken egg case throws its debris" },
+  { re = 'dismember summary: .* 5 gore pieces thrown, 0 lost .* 5 still out', label = "all of it still lies there" },
+]]

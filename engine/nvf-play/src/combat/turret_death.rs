@@ -43,7 +43,7 @@ pub(super) fn blow_up(c: &mut Combat, parts: &ActorParts, sim: &mut SimState, rt
     match at {
         Some(at) => {
             c.boom.extend(ch.explosions.iter().map(|&x| QueuedBlast { id: x, at, cause: None, normal: None, source: Some(actor), emitter: None, placed: None, turn: None }));
-            c.debris.extend(ch.debris.iter().filter(|&&(_, n)| n > 0).map(|&(d, n)| ObjectDebris { reference: actor, at, debris: d, count: n, outlives: true }));
+            c.debris.extend(ch.debris.iter().filter(|&&(_, n)| n > 0).map(|&(d, n)| ObjectDebris { reference: actor, at, debris: d, count: n, turret: true }));
         }
         None => info!("turret death: {name} {actor}: nowhere in the world to explode"),
     }
