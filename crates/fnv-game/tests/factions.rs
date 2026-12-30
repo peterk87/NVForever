@@ -74,6 +74,8 @@ const NAMELESS: u32 = 0x872;
 const HOUND: u32 = 0x873;
 const HOUND_REF: u32 = 0x331;
 const PELT: u32 = 0x880;
+/// A leveled list that gives a pelt or nothing; nobody of the fixture carries it.
+const POCKETS: u32 = 0x881;
 
 const CELL: u32 = 0x200;
 const OTHER_CELL: u32 = 0x201;
@@ -260,6 +262,20 @@ fn plugin_bytes() -> Vec<u8> {
         tes4(),
         top(b"FACT", &factions),
         top(b"MISC", &record(b"MISC", 0, PELT, &[sub(b"EDID", z("Pelt")), sub(b"DATA", [1i32.to_le_bytes(), 1f32.to_le_bytes()].concat())])),
+        top(
+            b"LVLI",
+            &record(
+                b"LVLI",
+                0,
+                POCKETS,
+                &[
+                    sub(b"EDID", z("Pockets")),
+                    sub(b"LVLD", vec![50]),
+                    sub(b"LVLF", vec![0]),
+                    sub(b"LVLO", [1i16.to_le_bytes().to_vec(), vec![0; 2], PELT.to_le_bytes().to_vec(), 1i16.to_le_bytes().to_vec(), vec![0; 2]].concat()),
+                ],
+            ),
+        ),
         top(b"NPC_", &npcs),
         top(
             b"PACK",
@@ -696,21 +712,265 @@ fn an_ally_that_sees_a_fight_helps() {
     assert!(!g.would_attack(helper, FormId(SPAWN_HIGH_REF)));
 }
 
-/// A detection round keeps each actor's Aggression and kinship facts while allies take up
-/// fights (`Game::call_allies`); outside a round each is read afresh. Random fights among
-/// the fixture's actors, with grudges, teammates, cowards and frenzied actors among them:
-/// who joins, in what order, and everything noted is the same.
+/// A detection round works out once how two lists of factions stand towards each other
+/// (`awareness::FactionLists`). Scripts at random change who is in which faction between
+/// rounds, and in the middle of one how factions stand and whom the player is an enemy of:
+/// before and after, a round's answers are those worked out without one.
 #[test]
-fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
+fn a_rounds_faction_lists_answer_as_the_factions_do() {
+    use fnv_game::functions::actor::faction_relation;
+    const ACTORS: [u32; 12] = [LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF, HOUND_REF, PLAYER];
     const SET_AV: u16 = 0x100F;
-    const ACTORS: [u32; 16] = [
-        LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, SPAWN_REF, SPAWN_HIGH_REF, LIST_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF, COWARD_REF, LURKER_REF,
-        HOUND_REF,
-    ];
+    const SET_ALLY: u16 = 0x1079;
+    const SET_PC_ENEMY: u16 = 0x10C6;
     let f = fixture();
-    let (mut joins, mut cowards, mut dangers) = (0, 0, 0);
+    let everybody = ACTORS.map(FormId);
+    let pairs: Vec<(FormId, FormId)> = everybody.iter().flat_map(|&a| everybody.map(|b| (a, b))).collect();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) % n
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for game_nr in 0..12 {
+        let mut g = game(&f);
+        for r in ACTORS {
+            call(&mut g, SET_AV, r, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(below(4) as f64))]);
+        }
+        for step in 0..20 {
+            let faction = |i: u64| form([RAIDERS, PLAYER_FACTION, RATS, IDLERS, GANG_A, GANG_B, HOUNDS][i as usize]);
+            let number = |v: u64| ArgValue::Value(Value::Num(v as f64));
+            let (who, joined) = (ACTORS[below(12) as usize], faction(below(7)));
+            call(&mut g, ADD_TO_FACTION, who, &[joined, number(0)]);
+            let in_round = |g: &Game| -> Vec<(bool, bool)> { pairs.iter().map(|&(a, b)| (g.round_hostility(a, b).unwrap(), g.bark_mates(a, b))).collect() };
+            let without = |g: &mut Game| -> Vec<(bool, bool)> { pairs.iter().map(|&(a, b)| (g.would_attack(a, b), g.bark_mates(a, b))).collect() };
+            let before = without(&mut g);
+            g.begin_detection_round();
+            g.prepare_round_hostility(&everybody);
+            assert_eq!(in_round(&g), before, "game {game_nr}, step {step}, before the script");
+            let (one, other) = (faction(below(7)), faction(below(7)));
+            match below(3) {
+                0 => call(&mut g, SET_ENEMY, PLAYER, &[one, other, number(below(2)), number(below(2))]),
+                1 => call(&mut g, SET_ALLY, PLAYER, &[one, other, number(below(2)), number(below(2))]),
+                _ => call(&mut g, SET_PC_ENEMY, PLAYER, &[one, number(below(2))]),
+            };
+            let after = in_round(&g);
+            g.end_detection_round();
+            assert_eq!(after, without(&mut g), "game {game_nr}, step {step}, after the script");
+            seen.extend(pairs.iter().map(|&(a, b)| faction_relation(&g, a, b)));
+        }
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "neutral, enemy, ally and friend all came up");
+}
+
+/// The NPCs of the fixture, no creature among them.
+const PEOPLE: [u32; 10] = [LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF];
+
+/// Random fights among `actors` and with the player, with grudges, teammates, the dead,
+/// cowards and frenzied actors among them, and who detects whom.
+fn random_battle<'f>(f: &'f Fixture, seed: u64, actors: &[u32]) -> Game<'f> {
+    const SET_AV: u16 = 0x100F;
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) % n
+    };
+    let mut g = game(f);
+    for &r in actors {
+        // Mostly aggressive, now and then frenzied; every Assistance; cowards too.
+        let aggression = [0, 1, 1, 2, 2, 3][below(6) as usize];
+        for (code, v) in [(av::AGGRESSION, aggression), (av::ASSISTANCE, below(3)), (av::CONFIDENCE, below(4))] {
+            call(&mut g, SET_AV, r, &[ArgValue::Enum(code), ArgValue::Value(Value::Num(v as f64))]);
+        }
+        match below(16) {
+            0 => g.extra.entry(FormId(r)).or_default().teammate = true,
+            1 => g.extra.entry(FormId(r)).or_default().dead = true,
+            _ => {}
+        }
+    }
+    let n = actors.len() as u64;
+    let any = |i: u64| actors.get(i as usize).copied().unwrap_or(PLAYER);
+    for _ in 0..8 {
+        let (a, b) = (any(below(n)), any(below(n + 1)));
+        if a != b {
+            fighting(&mut g, a, b);
+        }
+    }
+    for _ in 0..3 {
+        let (a, b) = (any(below(n)), any(below(n + 1)));
+        g.provocations.grudges.insert((FormId(a), FormId(b)), Grudge { why: Why::Assault, since: g.time });
+    }
+    for &a in actors {
+        for b in actors.iter().copied().chain([PLAYER]) {
+            if a != b && below(3) > 0 {
+                g.detection.pairs.insert((FormId(a), FormId(b)), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+            }
+        }
+    }
+    g.provocations.take_notes();
+    g
+}
+
+/// The rule by which allies take up fights (Assistance), asked in full: every victim,
+/// everybody who detects it, each of its foes. For [`random_battle`]s of people: it leaves
+/// out what only creatures, scripts and wounds bring in. Returns how many joined.
+fn allies_by_the_plain_rule(g: &mut Game) -> usize {
+    use fnv_game::functions::actor::actor_value;
+    use fnv_game::provocation::{helps, ALLY, FRIEND};
+    let player = FormId::PLAYER_REF;
+    let mut fights: Vec<(FormId, Vec<FormId>)> = g.awareness.actors.iter().map(|(id, a)| (*id, a.targets.keys().copied().collect())).collect();
+    let on_the_player = fights.iter().filter(|(id, foes)| foes.contains(&player) && !g.is_teammate(*id)).map(|f| f.0).collect();
+    fights.push((player, on_the_player));
+    let mut joined = 0;
+    for (victim, foes) in fights {
+        let watchers: Vec<FormId> = g.detection.pairs.keys().filter(|(_, seen)| *seen == victim).map(|pair| pair.0).collect();
+        for helper in watchers {
+            if g.is_dead(helper) {
+                continue;
+            }
+            let after_the_player = g.would_attack(helper, player) || g.awareness.get(helper).is_some_and(|a| a.targets.contains_key(&player));
+            if victim == player && (g.is_teammate(helper) || after_the_player) {
+                continue;
+            }
+            let assistance = actor_value(g, helper, av::ASSISTANCE).unwrap() as i64;
+            if !helps(assistance, g.help_reaction(helper, victim)) {
+                continue;
+            }
+            if actor_value(g, helper, av::CONFIDENCE).unwrap() == 0.0 {
+                if g.provocations.stayed_out.insert((helper, victim)) {
+                    g.provocations.notes.push(Note::StaysOut { helper, victim });
+                }
+                continue;
+            }
+            for &attacker in &foes {
+                if attacker == helper
+                    || !g.present_in_loaded_space(attacker, g.space_of(helper))
+                    || g.would_attack(helper, attacker)
+                    || g.provocations.holds(helper, attacker)
+                    || matches!(g.reaction_to(helper, attacker), ALLY | FRIEND)
+                {
+                    continue;
+                }
+                let now = g.time;
+                g.provocations.grudges.insert((helper, attacker), Grudge { why: Why::Assist { victim }, since: now });
+                g.provocations.notes.push(Note::Assists { helper, victim, attacker });
+                g.awareness.actors.entry(helper).or_default().alarm(attacker, [0.0; 3], 0.0, Cause::Ally, now, &Timers::default());
+                joined += 1;
+            }
+        }
+    }
+    joined
+}
+
+/// `Game::call_allies` leaves out early whoever fights every foe there is already. Who
+/// joins whom, in what order, and who is noted as staying out must be what the rule asked
+/// in full says; run after that, the step finds nobody more by this rule.
+#[test]
+fn a_hostility_batch_agrees_with_individual_questions_and_ends_before_a_write() {
+    use fnv_game::awareness::HostilityBatch;
+    let f = fixture();
+    let mut g = game(&f);
+    let (a, b) = (FormId(OWN_REF), FormId(HELPER_REF));
+    let actors = [a, b, FormId(LEADER_REF), FormId(MEMBER_REF), FormId::PLAYER_REF];
+    g.begin_detection_round();
+    g.prepare_round_hostility(&actors);
+    g.provocations.grudges.insert((a, b), Grudge { why: Why::Assault, since: g.time });
+    for restrained in [false, true] {
+        g.extra.entry(a).or_default().restrained = restrained;
+        let batch = HostilityBatch::new(&g);
+        assert_eq!(batch.answer(a, b), Some(!restrained));
+        for actor in actors {
+            for other in actors.into_iter().chain([FormId(HOUND_REF)]) {
+                assert_eq!(batch.answer(actor, other), g.round_hostility(actor, other));
+            }
+        }
+    }
+    g.end_detection_round();
+}
+
+#[test]
+fn allies_join_as_the_rule_asked_of_every_foe_says() {
+    // People alone: the relay rule for creatures (#3459) is not in the plain rule above.
+    let f = fixture();
+    let (mut joins, mut stayed_out) = (0, 0);
     for seed in 0..300u64 {
-        let run = |in_round: bool| {
+        let (mut stepped, mut plain) = (random_battle(&f, seed, &PEOPLE), random_battle(&f, seed, &PEOPLE));
+        let joined = stepped.call_allies();
+        let by_rule = allies_by_the_plain_rule(&mut plain);
+        // Then the step's other rules (a danger to itself, the player's teammates), which
+        // go by what has been taken up.
+        assert_eq!(joined, by_rule + plain.call_allies(), "seed {seed}");
+        let after = |g: &mut Game| (g.provocations.take_notes(), g.provocations.grudges.clone(), g.awareness.actors.clone());
+        assert_eq!(after(&mut stepped), after(&mut plain), "seed {seed}");
+        joins += by_rule;
+        stayed_out += plain.provocations.stayed_out.len();
+    }
+    assert!(joins > 100 && stayed_out > 20, "too little happened: {joins} joins, {stayed_out} stayed out");
+}
+
+/// The engine casts a ray only for whoever [`Game::may_act_on_event`] says may act on a
+/// noise, all of them asked before the first is alarmed. Whom that leaves out would have
+/// done nothing: random noises alarm the same actors, and leave everybody as they would.
+#[test]
+fn whoever_is_not_asked_about_a_noise_would_not_have_acted_on_it() {
+    use fnv_game::awareness::{DetectionEvent, EventType};
+    let f = fixture();
+    let (mut heard, mut left_out) = (0, 0);
+    for seed in 0..60u64 {
+        let run = |ask_first: bool| {
+            let mut g = random_battle(&f, seed, &PEOPLE);
+            for (k, a) in g.awareness.actors.values_mut().enumerate() {
+                a.state = [State::Combat, State::Alert, State::Lost][k % 3];
+            }
+            g.begin_detection_round();
+            // Everybody made a noise, and everybody is near it.
+            let mut asked: Vec<(FormId, FormId)> = [PLAYER].into_iter().chain(PEOPLE).flat_map(|owner| PEOPLE.map(|d| (FormId(owner), FormId(d)))).filter(|(owner, d)| owner != d).collect();
+            let all = asked.len();
+            if ask_first {
+                asked.retain(|&(owner, d)| g.may_act_on_event(d, owner));
+            }
+            let mut alarmed = Vec::new();
+            for &(owner, d) in &asked {
+                let noise = DetectionEvent { owner, at: [100.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet, scripted: false };
+                if g.hear_event(d, &noise, &Detection { value: 5.0, band: Band::Detected, ..Default::default() }) {
+                    alarmed.push((owner, d));
+                }
+            }
+            g.end_detection_round();
+            (alarmed, g.awareness.actors.clone(), all - asked.len())
+        };
+        let (some, everybody) = (run(true), run(false));
+        assert_eq!((&some.0, &some.1), (&everybody.0, &everybody.1), "seed {seed}");
+        heard += some.0.len();
+        left_out += some.2;
+    }
+    assert!(heard > 100 && left_out > 100, "too little happened: {heard} heard, {left_out} left out");
+}
+
+/// The engine reads the detection inputs of everybody near a noise, and asks who may act on
+/// it, before the first is alarmed; before, it read each pair just before that one heard the
+/// noise. An actor read for the first time rolls what it carries. Loud and silent noises in
+/// turn, among people nobody has read yet: the same ones hear them, everybody carries the
+/// same, and the random numbers go on from the same place.
+#[test]
+fn reading_every_hearer_before_the_first_is_alarmed_rolls_the_same() {
+    use fnv_game::awareness::{DetectionEvent, EventType};
+    use fnv_game::detection::{Pair, Settings, Situation};
+    const BASES: [u32; 10] = [LEADER, MEMBER, SECOND, OWN, HELPER, BANDIT, WATCHMAN, LOAFER, GANGER_A, GANGER_B];
+    struct Near {
+        noise: DetectionEvent,
+        hearer: FormId,
+        distance: f64,
+        clear: bool,
+    }
+    let f = fixture();
+    let (mut heard, mut hidden, mut left_out) = (0, 0, 0);
+    for seed in 0..60u64 {
+        let run = |all_first: bool| {
             let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
             let mut below = |n: u64| {
                 state ^= state << 13;
@@ -718,38 +978,87 @@ fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
                 state ^= state << 17;
                 (state >> 16) % n
             };
-            let mut g = game(&f);
-            for r in ACTORS {
-                // Mostly aggressive, now and then frenzied; every Assistance; cowards too.
-                let aggression = [0, 1, 1, 2, 2, 3][below(6) as usize];
-                for (code, v) in [(av::AGGRESSION, aggression), (av::ASSISTANCE, below(3)), (av::CONFIDENCE, below(4))] {
-                    call(&mut g, SET_AV, r, &[ArgValue::Enum(code), ArgValue::Value(Value::Num(v as f64))]);
-                }
-                match below(16) {
-                    0 => g.extra.entry(FormId(r)).or_default().teammate = true,
-                    1 => g.extra.entry(FormId(r)).or_default().dead = true,
-                    _ => {}
-                }
+            // Not `game`: the player entering the cell dresses its actors, which reads them.
+            let world = World::new(&f.forms, &f.refs, SimConfig::default());
+            let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+            for (r, base) in PEOPLE.into_iter().zip(BASES) {
+                assert!(g.world.edit_base_entries(FormId(base), |e| e.push(fnv_sim::forms::Entry::new(FormId(POCKETS), 1))));
+                g.extra.entry(FormId(r)).or_default().actor_values.insert(av::AGGRESSION, below(4) as f64);
+                g.awareness.actors.entry(FormId(r)).or_default().state = [State::Normal, State::Alert, State::Combat, State::Lost][below(4) as usize];
             }
-            let any = |n: u64| if n == 16 { PLAYER } else { ACTORS[n as usize] };
-            for _ in 0..8 {
-                let (a, b) = (any(below(16)), any(below(17)));
-                if a != b {
-                    fighting(&mut g, a, b);
-                }
-            }
-            for _ in 0..3 {
-                let (a, b) = (any(below(16)), any(below(17)));
-                g.provocations.grudges.insert((FormId(a), FormId(b)), Grudge { why: Why::Assault, since: g.time });
-            }
-            for a in ACTORS {
-                for b in ACTORS.into_iter().chain([PLAYER]) {
-                    if a != b && below(3) > 0 {
-                        g.detection.pairs.insert((FormId(a), FormId(b)), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+            // Six noises, the first loud, the next silent and so on, each near some of them.
+            let mut near = Vec::new();
+            for k in 0..6 {
+                let owner = FormId(PEOPLE.get(below(11) as usize).copied().unwrap_or(PLAYER));
+                let noise = DetectionEvent { owner, at: [0.0; 3], level: if k % 2 == 0 { 100.0 } else { 0.0 }, kind: EventType::Bullet, scripted: false };
+                for hearer in PEOPLE.map(FormId) {
+                    if hearer != owner && below(3) > 0 {
+                        near.push(Near { noise, hearer, distance: 200.0 * (1 + below(10)) as f64, clear: below(2) == 0 });
                     }
                 }
             }
-            g.provocations.take_notes();
+            assert!(PEOPLE.iter().all(|&r| g.world.peek(FormId(r)).is_none()), "somebody was read already");
+            let start = g.world.simulation_rng_state();
+            let settings = Settings::read(&g);
+            g.begin_detection_round();
+            let mut asked: Vec<(&Near, Option<Pair>)> = Vec::new();
+            for n in &near {
+                if all_first {
+                    let pair = g.detection_pair(n.hearer, n.noise.owner);
+                    if g.may_act_on_event(n.hearer, n.noise.owner) {
+                        asked.push((n, Some(pair)));
+                    }
+                } else {
+                    asked.push((n, None));
+                }
+            }
+            let (mut alarmed, mut unheard) = (Vec::new(), 0);
+            for &(n, read) in &asked {
+                let sit = Situation {
+                    distance: n.distance,
+                    line_of_sight: n.clear,
+                    action_sound: n.noise.level,
+                    detector_alert: g.awareness.state(n.hearer).in_combat(),
+                    ..Default::default()
+                };
+                let pair = read.unwrap_or_else(|| g.detection_pair(n.hearer, n.noise.owner));
+                let det = settings.evaluate(&pair, &sit);
+                unheard += usize::from(det.band == Band::Hidden);
+                if g.hear_event(n.hearer, &n.noise, &det) {
+                    alarmed.push((n.noise.owner, n.hearer, det.value));
+                }
+            }
+            g.end_detection_round();
+            let end = g.world.simulation_rng_state();
+            assert_ne!(end, start, "seed {seed}: nobody rolled anything");
+            let carried = PEOPLE.map(|r| g.world.peek(FormId(r)).and_then(|s| s.inventory.clone()));
+            ((alarmed, g.awareness.actors.clone(), carried, end), unheard, near.len() - asked.len())
+        };
+        let ((all_first, unheard, not_asked), (one_by_one, ..)) = (run(true), run(false));
+        assert_eq!(all_first, one_by_one, "seed {seed}");
+        heard += all_first.0.len();
+        hidden += unheard;
+        left_out += not_asked;
+    }
+    assert!(heard > 50 && hidden > 50 && left_out > 50, "too little happened: {heard} heard, {hidden} hidden, {left_out} left out");
+}
+
+/// A detection round keeps each actor's Aggression and kinship facts while allies take up
+/// fights (`Game::call_allies`); outside a round each is read afresh. Random fights among
+/// the fixture's actors, with grudges, teammates, cowards and frenzied actors among them:
+/// who joins, in what order, and everything noted is the same.
+#[test]
+fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
+    const ACTORS: [u32; 16] = [
+        LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, SPAWN_REF, SPAWN_HIGH_REF, LIST_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF, COWARD_REF, LURKER_REF,
+        HOUND_REF,
+    ];
+    let f = fixture();
+    let (mut joins, mut cowards, mut dangers) = (0, 0, 0);
+    let asked = std::cell::Cell::new(0);
+    for seed in 0..300u64 {
+        let run = |in_round: bool, at_once: bool| {
+            let mut g = random_battle(&f, seed, &ACTORS);
             let mut joined = Vec::new();
             // The second time finds the grudges of the first.
             for _ in 0..2 {
@@ -757,7 +1066,9 @@ fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
                     g.begin_detection_round();
                     g.end_detection_hostility();
                 }
-                joined.push(g.call_allies());
+                // As the engine does it: answered on other threads before they are needed.
+                let ask = |g: &Game, pairs: &[(FormId, FormId)]| pairs.iter().filter_map(|&(a, b)| Some(((a, b), g.round_hostility(a, b)?))).collect::<Vec<_>>();
+                joined.push(if at_once { g.call_allies_asking(|g, pairs| { asked.set(asked.get() + pairs.len()); ask(g, pairs) }) } else { g.call_allies() });
                 // Nothing kept outlasts the step: the rest of the round reads afresh.
                 let kept: Vec<bool> = ACTORS.iter().flat_map(|&a| ACTORS.map(|b| (a, b))).map(|(a, b)| g.would_attack(FormId(a), FormId(b))).collect();
                 g.end_detection_round();
@@ -766,12 +1077,14 @@ fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
             }
             (joined, g.provocations.grudges.clone(), g.provocations.stayed_out.clone(), g.provocations.take_notes(), g.awareness.actors.clone())
         };
-        let (kept, afresh) = (run(true), run(false));
+        let (kept, afresh) = (run(true, false), run(false, false));
         assert_eq!(kept, afresh, "seed {seed}");
+        assert_eq!(kept, run(true, true), "seed {seed}, asked at once");
         joins += kept.0.iter().sum::<usize>();
         cowards += kept.2.len();
         dangers += kept.1.values().filter(|g| matches!(g.why, Why::Assault)).count().saturating_sub(3);
     }
+    assert!(asked.get() > 10_000, "{} pairs asked at once", asked.get());
     assert!(joins > 1000 && cowards > 100 && dangers > 10, "too little happened: {joins} joins, {cowards} cowards, {dangers} dangers");
 }
 

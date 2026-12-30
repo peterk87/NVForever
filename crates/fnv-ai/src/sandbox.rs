@@ -933,7 +933,7 @@ impl Sandbox {
 
 #[cfg(test)]
 #[path = "floors_tests.rs"]
-mod floors_tests;
+pub(crate) mod floors_tests;
 
 #[cfg(test)]
 #[path = "bed_ownership_tests.rs"]

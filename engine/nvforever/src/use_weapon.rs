@@ -455,6 +455,8 @@ pub struct Shooters {
     origin_told: BTreeSet<(u32, FormId)>,
     stats: Stats,
     rng: u64,
+    /// Frames in which [`shoot`] gathered who stands where.
+    gathered: usize,
 }
 
 impl Shooters {
@@ -463,6 +465,21 @@ impl Shooters {
     pub fn landing(&self, actor: u32, seq: u64) -> bool {
         self.swingers.get(&actor).is_some_and(|x| x.spent && x.seq == seq)
     }
+
+    /// A frame in which no actor has a weapon use and no throw is under way: what [`shoot`]
+    /// does at its end is all there is to do. The guns' cycles run on, and are forgotten
+    /// after [`KEEP_IDLE`]; nobody swings.
+    fn none_in_use(&mut self, t: &CombatTuning, dt: f32) {
+        self.by.retain(|_, x| x.rest(t, dt));
+        self.swingers.clear();
+    }
+}
+
+/// `NVF_USE_WEAPON_IDLE=0`: [`shoot`] gathers who stands where in every frame, with or
+/// without a weapon use in the game, as before [`Shooters::none_in_use`], to compare.
+fn idle_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_USE_WEAPON_IDLE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether [`shoot`] acts on the weapon use `w` this frame: the actor is in place
@@ -549,6 +566,16 @@ pub(crate) fn shoot(
         return;
     }
     let c = &*combat;
+    // Most of the time nobody has a use: then the places, chests and weapons of everyone
+    // drawn, gathered below, would be looked at by no one.
+    if rt.game.weapon_uses.is_empty() && shooters.throws.is_empty() && idle_kept() {
+        shooters.none_in_use(&c.tuning, dt);
+        if let Some(f) = fighters.as_deref_mut() {
+            f.set_users(std::iter::empty());
+        }
+        return;
+    }
+    shooters.gathered += 1;
     let weapons: HashMap<u32, FormId> = held.iter().map(|h| (h.reference, h.weapon)).collect();
     let muzzle_at: HashMap<u32, V3> = muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())).collect();
     // Feet and eyes (game space) of everyone standing, and where each one's chest is as

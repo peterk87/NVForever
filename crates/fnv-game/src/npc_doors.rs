@@ -552,6 +552,69 @@ impl AdmitRead<'_, '_> {
     }
 }
 
+/// Whom the conditions round an `Activate` in a script's OnActivate blocks may name
+/// ([`Guard::named`]), whatever the variables are when they are asked: what
+/// [`Game::door_script_admits`] can say for every actor without a walk through the blocks.
+/// A way is planned past every locked door of the game, and nearly none of their scripts
+/// names anybody [design].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MayName {
+    /// These, by the forms the script itself gives; none: nobody.
+    These(Vec<FormId>),
+    /// Left to the walk: a variable, `GetActionRef` or the block's own parameter names.
+    Anyone,
+}
+
+impl MayName {
+    fn of(c: &crate::data::Compiled) -> MayName {
+        use fnv_script::ir::{Arg, Stmt, Token};
+        use fnv_script::unit::RefSlot;
+        /// The conditions [`AdmitRead::walk`] may read in `body`, and whether it may come
+        /// to an `Activate`.
+        fn scan<'p>(body: &'p [Stmt], conds: &mut Vec<&'p fnv_script::ir::Expr>) -> bool {
+            let mut activates = false;
+            for st in body {
+                match st {
+                    Stmt::Call { call } => activates |= call.opcode == ACTIVATE,
+                    Stmt::If { arms, otherwise } => {
+                        for arm in arms {
+                            conds.push(&arm.cond);
+                            activates |= scan(&arm.body, conds);
+                        }
+                        activates |= otherwise.as_deref().is_some_and(|o| scan(o, conds));
+                    }
+                    Stmt::While { body, .. } | Stmt::ForEach { body, .. } => activates |= scan(body, conds),
+                    _ => {}
+                }
+            }
+            activates
+        }
+        let mut these = Vec::new();
+        for b in c.program.blocks.iter().filter(|b| b.event == event::ON_ACTIVATE) {
+            let mut conds = Vec::new();
+            if !scan(&b.body, &mut conds) {
+                continue;
+            }
+            if matches!(b.params.as_deref(), Some([Arg::Ref(_), ..])) {
+                return MayName::Anyone;
+            }
+            for t in conds.iter().flat_map(|e| &e.0) {
+                let Token::Call { call } = t else { continue };
+                match (call.opcode, call.args.first()) {
+                    (GET_ACTION_REF, _) | (IS_ACTION_REF, Some(Arg::Var(_))) => return MayName::Anyone,
+                    (IS_ACTION_REF, Some(Arg::Ref(r))) => match c.unit.slot(*r) {
+                        Some(RefSlot::Form(f)) => these.push(FormId(f)),
+                        Some(RefSlot::Local(_)) => return MayName::Anyone,
+                        Some(RefSlot::Unmapped(_)) | None => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        MayName::These(these)
+    }
+}
+
 impl Game<'_> {
     /// Whether `door`'s own OnActivate block lets `actor` through by name, read from the
     /// script without running it (docs/spec-notes/doors.md §5.3, #8055): a call of
@@ -567,9 +630,58 @@ impl Game<'_> {
         if self.activation_refused(door) {
             return false;
         }
-        let Some(unit) = self.ref_script(door).and_then(|s| self.data.enabled_script(s)) else { return false };
+        let Some(script) = self.ref_script(door) else { return false };
+        // None: a script with no OnActivate block, or one that is not enabled.
+        if self.may_name().get(&script).is_none_or(|m| matches!(m, MayName::These(t) if !t.contains(&actor))) {
+            return false;
+        }
+        self.door_script_admits_walked(actor, door, script)
+    }
+
+    /// The answer of [`Game::door_script_admits`], by a walk through `script`'s blocks.
+    fn door_script_admits_walked(&self, actor: FormId, door: FormId, script: FormId) -> bool {
+        let Some(unit) = self.data.enabled_script(script) else { return false };
         let read = AdmitRead { game: self, unit, subject: door, actor, want: Want::Activate, named_only: true, set_in_block: Vec::new(), holds_actor: Vec::new() };
         unit.program.blocks.iter().filter(|b| b.event == event::ON_ACTIVATE).any(|b| read.walk(&b.body, read.block_param(b)).0)
+    }
+
+    /// [`MayName`] of every enabled script with an OnActivate block, read once: the load
+    /// order's scripts do not change while the game holds them.
+    fn may_name(&self) -> &std::collections::HashMap<FormId, MayName> {
+        self.door_names.get_or_init(|| {
+            let scripts = self.data.scripts.keys();
+            let units = scripts.filter_map(|&s| Some((s, self.data.enabled_script(s)?)));
+            units.filter(|(_, c)| c.has_block(event::ON_ACTIVATE)).map(|(s, c)| (s, MayName::of(c))).collect()
+        })
+    }
+
+    /// Whether locked `door`, as the plugins place it, is open to nobody's paths but a
+    /// key's carrier: no owner of its own ([`Game::own_ownership`]), no script that names
+    /// anybody ([`Game::door_script_admits`]), no trigger that opens it
+    /// ([`Game::trigger_opens_door_for`]), and not placed open. It stays so while nothing
+    /// has touched the reference and [`Game::doors_as_placed`] holds [design].
+    pub fn door_opens_to_nobody(&self, door: FormId) -> bool {
+        let Some(p) = self.world.placed.get(door).filter(|_| self.forms_as_authored()) else { return false };
+        let named = |script| self.may_name().get(&script).is_some_and(|m| *m != MayName::These(Vec::new()));
+        p.owner.is_none() && !p.open_by_default && !self.door_openers().contains_key(&door) && !self.data.script_of_base(p.base).is_some_and(named)
+    }
+
+    /// A placed base with no script of its own or through a template, and
+    /// whether the trigger index already rules out any opener. Do not build
+    /// that index earlier: it reads the trigger scripts at first use.
+    pub fn door_script_exclusions(&self, door: FormId) -> (Option<FormId>, bool) {
+        let plain = self.world.placed.get(door).map(|p| p.base).filter(|b| {
+            self.forms_as_authored() && !self.data.actors.contains_key(b) && !self.data.leveled_actors.contains_key(b)
+                && self.data.script_of_base(*b).is_none()
+        });
+        (plain, self.door_openers.get().is_some_and(|index| !index.contains_key(&door)))
+    }
+
+    /// Whether no form a door's answer rests on is other than the plugins say: no script
+    /// put on a base form or taken off one, no default-open state changed, no form of a
+    /// Code Mod's.
+    pub fn doors_as_placed(&self) -> bool {
+        self.other.scripts.is_empty() && self.world.default_open_as_placed() && self.forms_as_authored()
     }
 
     /// Whether `furniture`'s own OnActivate block keeps `actor` (an NPC or creature the

@@ -98,6 +98,12 @@ fists (the default draws it holstered).
 
 ## 5. Where it stands
 
+[design] The lock list records which placed bases have no script and
+which doors have no trigger in the existing index. A changed base or script
+override brings back the activation check. Ownership and open state still
+come from the current world. `NVF_PATH_DOOR_SCRIPTS=0` checks both scripts
+as before.
+
 `fnv_ai::alert` moves actors run on their packages (`--npc-packages`); the combat AI tells
 it, each frame, how near the actor wants to be and how far its target may be before it
 closes in again (`Awarenesses::engage`):
@@ -290,6 +296,10 @@ does not hold yields off [documented: GECK wiki SetYieldTimer] (#7066).
 
 ### 10.3 Assistance
 
+[design] With at least 16 foes, both the hostility requests and the local
+foes of a helper walk its grudges in FormID order. Each walk starts afresh,
+including after an ally joins. `NVF_ASSIST_GRUDGES=0` asks the tree per pair.
+
 An actor in a combat state that another detects (band Detected: seen or heard) makes
 that other take up its fight against each actor on its target list (and whoever hurt
 it) when the other's Assistance helps it: 1 Helps Allies for an ally, 2 Helps Friends and
@@ -468,6 +478,10 @@ NPC is no murder, so no witness turns (spec-notes/crime-karma.md). Karma is unch
 person stays good karma). Smoke `fiends-area-alert`.
 
 ### 10.4 Combat styles (`fnv_game::combat_style`, schema `ai.json` CSTY)
+
+[design] The style check borrows the equipped list. When the weapon
+stays in hand, it skips the second Traits lookup for re-arming eligibility.
+`NVF_STYLE_HELD_FIRST=0` checks eligibility first and copies the list.
 
 CSTY is read (CSTD, CSAD, CSSD) [documented: layout xEdit wbDefinitionsFNV.pas CSTY;
 meanings GECK wiki Combat Style]; FalloutNV.esm has 84 [observed]. An actor's style is
@@ -2728,6 +2742,11 @@ heal; companions are treated as any NPC (the wheel's Use Stimpak gives the playe
 
 ## 22. NPCs re-arm: better weapons, their own dropped one, fists last (owner request 2026-10-25)
 
+[design] The created reference scan uses each live position to reject
+distant items before looking up their kind. The same horizontal and height
+checks apply at selection, in the same order of candidates.
+`NVF_REARM_CREATED=0` leaves the distance check until selection.
+
 The owner's report: a Viper Gunslinger fought with her fists. The audit found the records
 and both leveled-list resolutions sound (every Viper rolls a weapon from
 `LL2WastelanderVipersWeaponNV`; half of its level-1 entries are a tire iron or a knife
@@ -3062,3 +3081,9 @@ fighter or a creature had no answer at all.
   store: a gecko finds the player out of reach, hides, and attacks once the player is back
   on the ground) and `combat-out-of-reach-roof-gunman` (a nightkin's rifle reaches the roof:
   it keeps shooting and never hides).
+
+[design] With NVF_FIGHT_INDEX enabled, each target has a chain of gunmen in
+fighter table order. Changing arms or targets rebuilds those links. Flight
+and the first shot are checked on the current turn. The lookup tables keep
+their storage, except for places whose iteration order breaks ties. Each
+line of fire needs only one direction. Set NVF_FIGHT_INDEX=0 for the scans.

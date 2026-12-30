@@ -133,7 +133,7 @@ impl Changed {
 
 /// Every actor's face morphs the game holds now, for the resolver.
 fn all_faces(g: &Game) -> std::collections::HashMap<u32, Vec<crate::actors::FaceMorph>> {
-    g.extra.iter().filter(|(_, e)| !e.face_matches.is_empty()).map(|(r, _)| (r.0, face_morphs(g, *r))).collect()
+    g.extra.looking_different().filter(|(_, e)| !e.face_matches.is_empty()).map(|(r, _)| (r.0, face_morphs(g, r))).collect()
 }
 
 /// Frames between rebuilds of `ActorWorld::changes` from the game [design: cheap, and
@@ -142,7 +142,7 @@ const RESYNC_FRAMES: u32 = 120;
 
 /// Every change the game holds now, for the resolver.
 fn all_changes(g: &Game) -> std::collections::HashMap<u32, Change> {
-    let refs = g.extra.keys().copied().chain(std::iter::once(FormId::PLAYER_REF));
+    let refs = g.extra.looking_different().map(|(r, _)| r).chain(std::iter::once(FormId::PLAYER_REF));
     refs.map(|r| (r.0, change_of(g, r))).filter(|(_, c)| !c.is_none()).collect()
 }
 

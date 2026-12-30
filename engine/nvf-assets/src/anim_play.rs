@@ -1041,6 +1041,9 @@ pub struct BlendPlayer {
     /// None selects every track; masks index BoundClip::tracks and ::unbound.
     pub pose_only_mask: Option<Arc<PoseMask>>,
     contribs: Vec<([Contrib; MAX_POSE_LAYERS], u8)>,
+    /// For each skeleton node, the highest priority guaranteed to use all
+    /// remaining weight, and how many contributions have been admitted.
+    cover: Vec<(i32, u8)>,
     touched: Vec<usize>,
     /// Nodes posed in the previous call, and a per-node flag for this call's.
     posed: Vec<usize>,
@@ -1165,6 +1168,7 @@ impl BlendPlayer {
             pose_only: None,
             pose_only_mask: None,
             contribs: vec![([CONTRIB_NONE; MAX_POSE_LAYERS], 0); n],
+            cover: Vec::new(),
             touched: Vec::with_capacity(n),
             posed: Vec::with_capacity(n),
             driven: vec![false; n],
@@ -1263,11 +1267,47 @@ impl BlendPlayer {
     /// and the bind transforms of the nodes the layers stopped driving; returns the number
     /// of tracks sampled. `out` is cleared first.
     pub fn sample(&mut self, out: &mut Vec<(usize, Transform)>) -> usize {
+        self.sample_layers(out, false)
+    }
+
+    // The regular layers precede the masked fallback. Only they can cover
+    // another sample here. Part nodes may also take unbound tracks by name,
+    // so leave them alone. Count even the identity an undriven root takes:
+    // on a clip with duplicate tracks, add() may run out of slots.
+    fn find_cover(&mut self, layers: &[Option<Layer>]) {
+        let n = self.part_nodes.first().map_or(self.contribs.len(), |(_, i)| *i);
+        self.cover.clear();
+        self.cover.resize(n, (i32::MIN, 0));
+        for layer in layers.iter().flatten().filter(|l| l.weight > 0.0 && l.weight.is_finite()) {
+            let mut admit = |i: usize, p: i32| {
+                let Some((top, count)) = self.cover.get_mut(i) else { return };
+                if usize::from(*count) < MAX_POSE_LAYERS {
+                    *count += 1;
+                    if layer.weight >= 1.0 {
+                        *top = (*top).max(p);
+                    }
+                }
+            };
+            for &(i, _, p) in &layer.clip.tracks {
+                admit(i, p);
+            }
+            if let (Some(root), None) = (layer.clip.root, layer.clip.root_track) {
+                admit(root, UNDRIVEN_ROOT_PRIORITY);
+            }
+        }
+    }
+
+    fn sample_layers(&mut self, out: &mut Vec<(usize, Transform)>, skip_covered: bool) -> usize {
         out.clear();
         self.posed_from = None;
         let mut sampled = 0;
         let layers: [Option<Layer>; MAX_POSE_LAYERS] = std::array::from_fn(|k| if k < MAX_LAYERS { self.layers[k].take() } else { self.pose_only.take() });
         Loops::follow_all(&mut self.loops, &layers);
+        // Priority lifting depends on the whole set of contributions.
+        let skip_covered = skip_covered && self.over_movement == 0 && layers.iter().flatten().nth(1).is_some();
+        if skip_covered {
+            self.find_cover(&layers[..MAX_LAYERS]);
+        }
         // A weight or phase that is not a finite number (a clip of no length divided by)
         // gives no layer or the cycle's start, never NaN bones.
         for (k, layer) in layers.iter().enumerate().filter_map(|(k, l)| Some((k, l.as_ref()?))).filter(|(_, l)| l.weight > 0.0 && l.weight.is_finite()) {
@@ -1280,6 +1320,11 @@ impl BlendPlayer {
             let drift = bc.drifts.is_some().then(|| bc.drift_parts(time - bc.clip.start));
             for (j, (i, track, p)) in bc.tracks.iter().enumerate() {
                 if k == MAX_LAYERS && self.pose_only_mask.as_ref().is_some_and(|m| m.tracks.get(j) != Some(&true)) {
+                    continue;
+                }
+                if skip_covered && self.cover.get(*i).is_some_and(|(top, _)| top > p) {
+                    // Keep the slot so input order and group arithmetic stay the same.
+                    self.add(*i, Contrib { w, p: *p, k: k as u8, ..CONTRIB_NONE });
                     continue;
                 }
                 let b = self.rest_of(*i);
@@ -1551,7 +1596,9 @@ impl BlendPlayer {
     /// on the compute pool, the writes made afterwards in a fixed order): the sampled
     /// transforms are added to `out` by node entity, nothing is written.
     pub fn sample_into(&mut self, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>) -> usize {
-        let n = self.sample(scratch);
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip = *SKIP.get_or_init(|| std::env::var_os("NVF_SKIP_COVERED_TRACKS").is_none_or(|v| v != "0"));
+        let n = self.sample_layers(scratch, skip);
         out.extend(scratch.iter().filter_map(|(i, tr)| self.nodes.get(*i).map(|e| (*e, *tr))));
         n
     }
@@ -1983,6 +2030,44 @@ mod tests {
         let bind = vec![Transform::IDENTITY, Transform::from_xyz(0.0, 0.657, 67.771), Transform::IDENTITY, Transform::from_xyz(5.0, 0.0, 0.0)];
         let ix = |n: &str| ["Bip01", "Bip01 NonAccum", "Other"].iter().position(|x| *x == n).map(|i| i + 1);
         (BlendPlayer::new(nodes, Arc::new(bind)), ix)
+    }
+
+    #[test]
+    fn a_full_shot_covers_only_lower_priorities_and_the_walk_catches_up() {
+        let (mut fast, ix) = player();
+        let (mut all, _) = player();
+        let step = |time| key3(time, [time, 0.0, 0.0]);
+        let walk = track(Channel::Keys(Keys { kind: KeyKind::Linear, keys: (0..=4).map(|i| step(i as f32 / 4.0)).collect() }), Channel::Static(None));
+        let shot = track(Channel::Static(Some([3.0; 3])), Channel::Static(Some([0.8, 0.6, 0.0, 0.0])));
+        let low = Arc::new(BoundClip::bind(prio_clip(1.0, vec![("Other", walk.clone(), 30), ("Bip01 NonAccum", walk, 55)]), &ix));
+        let high = Arc::new(BoundClip::bind(prio_clip(1.0, vec![("Other", shot.clone(), 55), ("Bip01 NonAccum", shot, 55)]), &ix));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (phase, weight, count) in [(0.0, 1.0, 3), (0.68, 1.0, 3), (0.88, 0.5, 4), (0.1, 0.0, 2)] {
+            for player in [&mut fast, &mut all] {
+                player.layers[0] = Some(Layer { clip: low.clone(), phase, weight: 1.0 });
+                player.layers[2] = Some(Layer { clip: high.clone(), phase, weight });
+            }
+            assert_eq!(fast.sample_layers(&mut a, true), count);
+            all.sample(&mut b);
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn a_shot_that_does_not_fit_cannot_cover_the_walk() {
+        let (mut fast, ix) = player();
+        let (mut all, _) = player();
+        let walk = track(Channel::Static(Some([1.0; 3])), Channel::Static(None));
+        let shot = track(Channel::Static(Some([2.0; 3])), Channel::Static(None));
+        let low = Arc::new(BoundClip::bind(prio_clip(1.0, vec![("Other", walk, 30); MAX_POSE_LAYERS]), &ix));
+        let high = Arc::new(BoundClip::bind(prio_clip(1.0, vec![("Other", shot, 55)]), &ix));
+        for player in [&mut fast, &mut all] {
+            player.layers[0] = Some(Layer { clip: low.clone(), phase: 0.0, weight: 1.0 });
+            player.layers[2] = Some(Layer { clip: high.clone(), phase: 0.0, weight: 1.0 });
+        }
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        assert_eq!(fast.sample_layers(&mut a, true), all.sample(&mut b));
+        assert_eq!(a, b);
     }
 
     #[test]

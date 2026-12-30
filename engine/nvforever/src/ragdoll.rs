@@ -467,7 +467,13 @@ impl Ragdolls {
         for (b, &n) in bones.iter().enumerate() {
             body_of[n] = Some(b);
         }
-        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, measured: false, lifts: 0, part_lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, past: calm::Past::default(), awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None, put_back: false, laid_at: None })
+        static SHORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let short = *SHORT.get_or_init(|| std::env::var_os("NVF_RAGDOLL_PATHS").is_none_or(|v| v != "0"));
+        let paths = short.then(|| BonePaths {
+            skeleton: Arc::downgrade(&rig.skel),
+            steps: bone_paths(&rig.skel.parents, &body_of),
+        });
+        Some(Corpse { data: rag, bones, body_of, paths, live: false, velocity: [0.0; 3], settled: false, measured: false, lifts: 0, part_lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, past: calm::Past::default(), awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None, put_back: false, laid_at: None })
     }
 }
 
@@ -504,6 +510,7 @@ pub struct Corpse {
     bones: Vec<usize>,
     /// Per skeleton node, the ragdoll body on it.
     pub(crate) body_of: Vec<Option<usize>>,
+    paths: Option<BonePaths>,
     /// The ragdoll is in the physics world.
     pub live: bool,
     /// It died in sight here (`deaths.rs`): a co-op guest moves it to where the host's lies
@@ -1770,6 +1777,37 @@ fn probe(phys: &PhysState, ragdolls: &mut Ragdolls, c: &Corpse, id: u32, how: &'
     }
 }
 
+struct BonePaths {
+    skeleton: std::sync::Weak<nvf_assets::actor::PreparedSkeleton>,
+    /// Skeleton node and its parent's slot in the compact list of globals.
+    steps: Vec<(usize, usize)>,
+}
+
+// Only body nodes write a local transform. The other globals matter here
+// only on the way to such a node. Keep every ancestor, even a body whose
+// physics shape may be missing from a particular pose.
+fn bone_paths(parents: &[Option<usize>], body_of: &[Option<usize>]) -> Vec<(usize, usize)> {
+    let parent = |i: usize| parents[i].filter(|&p| p < i).unwrap_or(0);
+    let mut slots = vec![0; parents.len()];
+    for i in (1..parents.len()).rev() {
+        if body_of[i].is_some() || slots[i] != 0 {
+            slots[i] = 1;
+            slots[parent(i)] = 1;
+        }
+    }
+    let mut steps = Vec::new();
+    if let Some(root) = slots.first_mut() {
+        *root = 0;
+    }
+    for i in 1..parents.len() {
+        if slots[i] != 0 {
+            steps.push((i, slots[parent(i)]));
+            slots[i] = steps.len();
+        }
+    }
+    steps
+}
+
 /// Set the local transforms of the bones that have a body so that they stand where their
 /// bodies are. Nodes are in parent-first order; a node without a body keeps its local
 /// transform under its parent.
@@ -1783,10 +1821,11 @@ pub(crate) fn write_bones(rig: &ActorRig, c: &Corpse, bodies: &[Option<BodyState
 fn write_bones_under(root: Affine3A, rig: &ActorRig, c: &Corpse, body: impl Fn(usize) -> Option<Iso>, transforms: &mut Query<&mut Transform>) {
     let scale = root.matrix3.x_axis.length();
     let n = rig.nodes.len().min(rig.skel.parents.len());
-    let mut global: Vec<Affine3A> = Vec::with_capacity(n);
+    let paths = c.paths.as_ref().filter(|p| p.skeleton.as_ptr() == Arc::as_ptr(&rig.skel));
+    let mut global: Vec<Affine3A> = Vec::with_capacity(paths.map_or(n, |p| p.steps.len() + 1));
     global.push(root);
-    for i in 1..n {
-        let parent = global[rig.skel.parents[i].filter(|&p| p < i).unwrap_or(0)];
+    let mut place = |i: usize, parent_slot: usize| {
+        let parent = global[parent_slot];
         let body = c.body_of[i].and_then(&body);
         let g = match body {
             Some(b) => {
@@ -1805,6 +1844,18 @@ fn write_bones_under(root: Affine3A, rig: &ActorRig, c: &Corpse, body: impl Fn(u
             None => parent * transforms.get(rig.nodes[i]).map_or(Affine3A::IDENTITY, |t| t.compute_affine()),
         };
         global.push(g);
+    };
+    if let Some(paths) = paths {
+        for &(i, slot) in &paths.steps {
+            if i >= n {
+                break;
+            }
+            place(i, slot);
+        }
+    } else {
+        for (i, parent) in rig.skel.parents.iter().enumerate().take(n).skip(1) {
+            place(i, parent.filter(|&p| p < i).unwrap_or(0));
+        }
     }
 }
 
@@ -1907,6 +1958,15 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_falling_body_needs_its_parents_but_not_a_finger_or_sibling() {
+        // Root, unused sibling, spine, arm, finger, hand, another body
+        // with an invalid forward parent (falls back to the root).
+        let parents = [None, Some(0), Some(0), Some(2), Some(3), Some(3), Some(7)];
+        let bodies = [None, None, Some(0), None, None, Some(1), Some(2)];
+        assert_eq!(bone_paths(&parents, &bodies), [(2, 0), (3, 1), (5, 2), (6, 0)]);
+    }
 
     #[test]
     fn a_ragdoll_built_in_another_place_is_not_here() {

@@ -38,7 +38,8 @@ use crate::package::flags;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const AGGRESSION: u16 = crate::actor_values::AGGRESSION;
 
@@ -1139,6 +1140,58 @@ impl Hostile {
     }
 }
 
+/// The part of a hostility check that the other actor cannot affect.
+/// A batch borrows the game until its last reader has finished. Even a
+/// change between two batches in the same round therefore takes effect.
+struct Fighter {
+    enabled: bool,
+    can_attack: bool,
+    teammate: bool,
+    defensive: bool,
+}
+
+/// Read-only answers for a group of pairs after [`Game::prepare_round_hostility`].
+pub struct HostilityBatch<'g, 'w> {
+    game: &'g Game<'w>,
+    fighters: HashMap<FormId, Fighter>,
+}
+
+impl<'g, 'w> HostilityBatch<'g, 'w> {
+    pub fn new(game: &'g Game<'w>) -> Self {
+        let mut fighters = HashMap::new();
+        if let Some(round) = game.detection_round.as_ref().filter(|r| r.hostile.is_some()) {
+            fighters.reserve(round.kin.len());
+            for &actor in round.kin.keys() {
+                let enabled = game.world.is_enabled(actor).unwrap_or(false);
+                fighters.insert(actor, Fighter {
+                    enabled,
+                    can_attack: game.can_start_attack(actor, enabled),
+                    teammate: game.is_teammate(actor),
+                    defensive: game.package_has(actor, flags::DEFENSIVE_COMBAT),
+                });
+            }
+        }
+        Self { game, fighters }
+    }
+
+    /// The same question as [`Game::round_hostility`], including a missing
+    /// answer for the caller to work out later.
+    pub fn answer(&self, actor: FormId, other: FormId) -> Option<bool> {
+        let Some(pair) = self.fighters.get(&actor).zip(self.fighters.get(&other)) else {
+            return self.game.round_hostility(actor, other);
+        };
+        let round = self.game.detection_round.as_ref()?;
+        if let Some(&h) = round.hostile.as_ref()?.get(&(actor, other)) {
+            return Some(h);
+        }
+        if self.game.is_dead(other) {
+            return Some(false);
+        }
+        let aggression = |r| round.aggression.get(&r).copied();
+        self.game.hostility_wearing(actor, other, &aggression, true, None, Some(pair)).map(Hostile::is)
+    }
+}
+
 /// What [`Game::kin`] reads of one actor (kept by `detection::Round::kin`).
 #[derive(Debug, Clone)]
 pub(crate) struct KinFacts {
@@ -1146,6 +1199,62 @@ pub(crate) struct KinFacts {
     factions: Vec<FormId>,
     /// One of its factions names reactions (not only utility factions).
     fights: bool,
+    /// Its factions' number in the round's [`FactionLists`]; none outside a round.
+    list: Option<usize>,
+}
+
+/// The different lists of factions among a detection round's actors, and how each stands
+/// towards each other one. The actors of a battle, or of a town, have a handful of lists
+/// between them, and each of its pairs asks several times how two of them stand: it is worked
+/// out once for two lists. The answers are atomic because the pairs ask on several threads
+/// (#1799); two threads that work out the same one at once find the same.
+#[derive(Debug, Default)]
+pub(crate) struct FactionLists {
+    numbers: HashMap<Vec<FormId>, usize>,
+    /// A table of `side` by `side` lists, the asking one's row: a relation (0 to 3), or
+    /// [`UNKNOWN`].
+    stands: Vec<AtomicU8>,
+    side: usize,
+}
+
+const UNKNOWN: u8 = u8::MAX;
+
+impl FactionLists {
+    /// The number of a list, a new one if it is not among them.
+    fn number(&mut self, factions: &[FormId]) -> usize {
+        if let Some(&n) = self.numbers.get(factions) {
+            return n;
+        }
+        let n = self.numbers.len();
+        self.numbers.insert(factions.to_vec(), n);
+        if n >= self.side {
+            // A new table: the lists come before the pairs ask, so little is lost with it.
+            self.side = (2 * self.side).max(16);
+            self.stands.clear();
+            self.stands.resize_with(self.side * self.side, || AtomicU8::new(UNKNOWN));
+        }
+        n
+    }
+
+    /// How list `mine` stands towards list `theirs`, by `work_out` the first time.
+    fn stand(&self, mine: usize, theirs: usize, work_out: impl FnOnce() -> i64) -> i64 {
+        let kept = &self.stands[mine * self.side + theirs];
+        match kept.load(Ordering::Relaxed) {
+            UNKNOWN => {
+                let v = work_out();
+                kept.store(v as u8, Ordering::Relaxed);
+                v
+            }
+            v => i64::from(v),
+        }
+    }
+
+    /// The reactions of factions changed: the answers go, the lists stay.
+    pub(crate) fn forget_stands(&self) {
+        for s in &self.stands {
+            s.store(UNKNOWN, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Game<'_> {
@@ -1285,7 +1394,7 @@ impl Game<'_> {
 
     /// [`Game::would_attack`] without the ghost rule; kept for the rest of a detection
     /// round while one runs ([`Game::begin_detection_round`]).
-    fn hostile_to(&mut self, actor: FormId, other: FormId) -> bool {
+    pub(crate) fn hostile_to(&mut self, actor: FormId, other: FormId) -> bool {
         if let Some(&h) = self.detection_round.as_ref().and_then(|r| r.hostile.as_ref()?.get(&(actor, other))) {
             return h;
         }
@@ -1472,7 +1581,7 @@ impl Game<'_> {
         if self.is_dead(other) {
             return Some(Hostile::No);
         }
-        self.hostility_wearing(actor, other, aggression, forced, None)
+        self.hostility_wearing(actor, other, aggression, forced, None, None)
     }
 
     /// Whether `actor` is hostile to the side `companion` defends. [design] While the host
@@ -1490,22 +1599,25 @@ impl Game<'_> {
         Some(false)
     }
 
+    // A fixture or combat-disabled actor never fights (#2431, SetCombatDisabled).
+    fn can_start_attack(&self, actor: FormId, enabled: bool) -> bool {
+        enabled && actor != FormId::PLAYER_REF && !self.is_coop_actor(actor)
+            && !self.is_fixture(actor) && !self.combat_disabled(actor) && !self.is_dead(actor)
+            && !self.extra.get(&actor).is_some_and(|e| e.out_cold() || e.restrained)
+    }
+
     /// [`Game::hostility_as`]; with `worn`, `other` is the player as another player wearing
     /// those disguises stands (`crate::coop_standing`, shared faction standing): its crimes
     /// and faction reactions read through them.
-    fn hostility_wearing(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>, forced: bool, worn: Option<crate::coop_standing::Worn>) -> Option<Hostile> {
-        if actor == other || actor == FormId::PLAYER_REF || self.is_coop_actor(actor) || !self.world.is_enabled(actor).unwrap_or(false) {
-            return Some(Hostile::No);
-        }
-        // A fixture or combat-disabled actor never fights (issue #2431; SetCombatDisabled).
-        if self.is_fixture(actor) || self.combat_disabled(actor) {
+    fn hostility_wearing(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>, forced: bool, worn: Option<crate::coop_standing::Worn>, pair: Option<(&Fighter, &Fighter)>) -> Option<Hostile> {
+        if actor == other || !pair.map_or_else(|| self.can_start_attack(actor, self.world.is_enabled(actor).unwrap_or(false)), |(a, _)| a.can_attack) {
             return Some(Hostile::No);
         }
         let out = |r| self.extra.get(&r).is_some_and(|e| e.out_cold());
         let restrained = |r| self.extra.get(&r).is_some_and(|e| e.restrained);
         // A knocked-down player stays a target (unconscious.md §5.4) [design].
         let player_down = other == FormId::PLAYER_REF && self.extra.get(&other).is_some_and(|e| e.knocked_out.is_some() && !e.set_unconscious() && !e.restrained);
-        if self.is_dead(actor) || out(actor) || restrained(actor) || (out(other) && !player_down) {
+        if out(other) && !player_down {
             return Some(Hostile::No);
         }
         if forced && self.awareness.forced.contains(&(actor, other)) {
@@ -1521,7 +1633,7 @@ impl Game<'_> {
         // (`crate::coop`) [design]; with shared faction standing, through its own
         // disguises (`crate::coop_standing`).
         if self.is_coop_actor(other) {
-            return self.hostility_wearing(actor, FormId::PLAYER_REF, aggression, forced, self.standing_lens(other));
+            return self.hostility_wearing(actor, FormId::PLAYER_REF, aggression, forced, self.standing_lens(other), None);
         }
         // The player's teammates "act and react as if in the player faction for the
         // purposes of combat. Other actors will treat the actor as if he were in the
@@ -1530,7 +1642,10 @@ impl Game<'_> {
         // attack the player; a teammate attacks whoever would attack the player, and
         // whoever its own records say [design: the companion keeps its own enmities, as
         // Boone's for the Legion] (`crate::followers`).
-        let (mate, other_mate) = (self.is_teammate(actor), self.is_teammate(other));
+        let (mate, other_mate) = match pair {
+            Some((a, b)) => (a.teammate, b.teammate),
+            None => (self.is_teammate(actor), self.is_teammate(other)),
+        };
         if mate && (other_mate || other == FormId::PLAYER_REF) {
             return Some(Hostile::No);
         }
@@ -1567,7 +1682,7 @@ impl Game<'_> {
                 return Some(if self.player.crime_enemies.contains(&actor) { Hostile::CrimeEnemy } else { Hostile::FactionFlag });
             }
         } else {
-            if !self.world.is_enabled(other).unwrap_or(false) {
+            if !pair.map_or_else(|| self.world.is_enabled(other).unwrap_or(false), |(_, b)| b.enabled) {
                 return Some(Hostile::No);
             }
             // A Frenzied actor (Aggression >= 3) attacks members of its own faction too
@@ -1578,7 +1693,7 @@ impl Game<'_> {
             // "Defensive Combat": "The actor will not attack an NPC or creature, unless he
             // is attacked first" [documented: GECK wiki Packages, Flags tab]; being
             // attacked is a grudge, which counts above.
-            if self.package_has(actor, flags::DEFENSIVE_COMBAT) {
+            if pair.map_or_else(|| self.package_has(actor, flags::DEFENSIVE_COMBAT), |(a, _)| a.defensive) {
                 return Some(Hostile::No);
             }
         }
@@ -2059,7 +2174,12 @@ impl Game<'_> {
     /// its loudness and distance [observed: same comment, job det_07b_shots].
     pub fn measure_event(&mut self, settings: &crate::detection::Settings, detector: FormId, ev: &DetectionEvent, s: &crate::detection::Situation) -> Detection {
         let pair = self.detection_pair(detector, ev.owner);
-        let mut det = settings.evaluate(&pair, s);
+        self.measure_event_pair(settings, detector, ev, s, &pair)
+    }
+
+    /// As [`Game::measure_event`], using inputs read in event order before casting hearing rays.
+    pub fn measure_event_pair(&self, settings: &crate::detection::Settings, detector: FormId, ev: &DetectionEvent, s: &crate::detection::Situation, pair: &crate::detection::Pair) -> Detection {
+        let mut det = settings.evaluate(pair, s);
         let sees = self.detection.get(detector, ev.owner).is_some_and(|d| d.seen);
         if ev.scripted && ev.level > 0.0 && det.attenuation > 0.0 && !sees {
             det.value = settings.noticed_min + 1.0;
@@ -2068,19 +2188,28 @@ impl Game<'_> {
         det
     }
 
+    /// Whether `detector` is in a state to act on what it hears.
+    fn heeds_events(&self, detector: FormId) -> bool {
+        // [design] A noise by itself does not interrupt a waiting Ambush.
+        // SetActorsAI 0: it processes no detection [documented: GECK wiki SetActorsAI].
+        !self.ai_off(detector) && self.awareness.state(detector) != State::Combat && !self.waiting_to_ambush(detector)
+    }
+
+    /// Whether `detector` may act on an event of `owner`'s if it hears it
+    /// ([`Game::hear_event`], which asks again): for the engine to ask before it casts the
+    /// ray that hearing takes. The round's other events change the answer for nobody but a
+    /// passive companion, who attacks whoever has come to fight the player's side
+    /// ([`Game::fights_the_players_side`]), as an alarmed searcher may: always true for one.
+    pub fn may_act_on_event(&mut self, detector: FormId, owner: FormId) -> bool {
+        self.heeds_events(detector) && (self.is_passive_teammate(detector) || self.would_attack(detector, owner))
+    }
+
     /// `detector` measured `ev` at `det`: one that would attack the event's owner, is not
     /// in Combat and detects it (above −20) is alarmed [documented: Category:Detection,
     /// "Actors ignore the event if they would not act aggressively toward its owner, or if
     /// they are already in Combat"]. Returns whether it was.
     pub fn hear_event(&mut self, detector: FormId, ev: &DetectionEvent, det: &Detection) -> bool {
-        // [design] A noise by itself does not interrupt a waiting Ambush.
-        // SetActorsAI 0: it processes no detection [documented: GECK wiki SetActorsAI].
-        if det.band == Band::Hidden
-            || self.ai_off(detector)
-            || self.awareness.state(detector) == State::Combat
-            || self.waiting_to_ambush(detector)
-            || !self.would_attack(detector, ev.owner)
-        {
+        if det.band == Band::Hidden || !self.heeds_events(detector) || !self.would_attack(detector, ev.owner) {
             return false;
         }
         if self.neutral_out_of_reach(detector, ev.owner, ev.at) {
@@ -2663,11 +2792,6 @@ impl Game<'_> {
         }
     }
 
-    /// `faction_relation(a, b)` from the factions a detection round keeps with its
-    /// hostility (`detection::Round::kin`), without the kept relations' lock: a round's
-    /// relations are new, so on its threads each pair's first ask took the lock to write
-    /// and they waited on each other (#1799). Worked out as `faction_relation` does
-    /// otherwise.
     /// [`Game::relation_in_round`] of `a` towards the player as another player wearing
     /// `worn` stands (`crate::coop_standing`).
     fn relation_wearing(&self, a: FormId, worn: crate::coop_standing::Worn) -> i64 {
@@ -2677,11 +2801,21 @@ impl Game<'_> {
         crate::coop_standing::relation_wearing(self, &mine, player, worn)
     }
 
+    /// `faction_relation(a, b)` from the factions a detection round keeps with its
+    /// hostility (`detection::Round::kin`), without the kept relations' lock: a round's
+    /// relations are new, so on its threads each pair's first ask took the lock to write
+    /// and they waited on each other (#1799). Kept for the two's lists of factions
+    /// ([`FactionLists`]). Worked out as `faction_relation` does otherwise.
     fn relation_in_round(&self, a: FormId, b: FormId) -> i64 {
-        let kept = self.detection_round.as_ref().filter(|r| r.hostile.is_some()).map(|r| (r.kin.get(&a), r.kin.get(&b)));
-        match kept {
-            Some((Some(fa), Some(fb))) => crate::functions::actor::factions_between(self, &fa.factions, b, &fb.factions),
-            _ => faction_relation(self, a, b),
+        let round = self.detection_round.as_ref().filter(|r| r.hostile.is_some());
+        let Some((round, fa, fb)) = round.and_then(|r| Some((r, r.kin.get(&a)?, r.kin.get(&b)?))) else {
+            return faction_relation(self, a, b);
+        };
+        let work_out = || crate::functions::actor::factions_between(self, &fa.factions, b, &fb.factions);
+        match (fa.list, fb.list) {
+            // Towards the player its crimes count too, not its factions alone.
+            (Some(mine), Some(theirs)) if b != FormId::PLAYER_REF => round.lists.stand(mine, theirs, work_out),
+            _ => work_out(),
         }
     }
 
@@ -2690,8 +2824,9 @@ impl Game<'_> {
     fn keep_kin_facts(&mut self, r: FormId) {
         let wanted = self.detection_round.as_ref().is_some_and(|round| round.hostile.is_some() && !round.kin.contains_key(&r));
         if wanted {
-            let f = self.kin_facts(r);
+            let mut f = self.kin_facts(r);
             if let Some(round) = self.detection_round.as_mut() {
+                f.list = Some(round.lists.number(&f.factions));
                 round.kin.insert(r, f);
             }
         }
@@ -2759,7 +2894,7 @@ impl Game<'_> {
     fn kin_facts(&self, r: FormId) -> KinFacts {
         let factions = factions_of(self, r);
         let fights = factions.iter().any(|f| self.faction_names_reactions(f));
-        KinFacts { base: crate::functions::base_of(self, r), factions, fights }
+        KinFacts { base: crate::functions::base_of(self, r), factions, fights, list: None }
     }
 
     fn faction_names_reactions(&self, f: &FormId) -> bool {

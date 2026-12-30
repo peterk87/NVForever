@@ -943,6 +943,13 @@ pub struct RefExtra {
     pub npc_weapon_mods_rolled: bool,
 }
 
+impl RefExtra {
+    /// Whether a script gave it another race, sex or face than its base's.
+    fn looks_different(&self) -> bool {
+        self.race.is_some() || self.female.is_some() || !self.face_matches.is_empty()
+    }
+}
+
 fn is_zero(v: &u16) -> bool {
     *v == 0
 }
@@ -2420,6 +2427,13 @@ pub(crate) struct ExtraIndex {
     pub(crate) destroyed: BTreeSet<FormId>,
     /// References with a critical stage or a pile source for co-op replication.
     pub(crate) critical: BTreeSet<FormId>,
+    /// `RefExtra::furniture`, for [`ExtraState::on_furniture`]: the AI asks whenever an
+    /// actor looks for a seat.
+    on_furniture: BTreeSet<FormId>,
+    /// `RefExtra::ghost`, for [`ExtraState::ghosts`]: every shot and blow asks.
+    ghosts: BTreeSet<FormId>,
+    /// Another race, sex or face than its base's, for [`ExtraState::looking_different`].
+    looking_different: BTreeSet<FormId>,
     /// The references whose `RefExtra::current_package` is set, by that package, so
     /// `Game::followers_of` (GetFollowers) visits only the actors on a Follow or Accompany
     /// package instead of every `RefExtra` [observed: 2026-12-12, the script profiler on
@@ -2498,6 +2512,41 @@ impl ExtraState {
         &self.dirty
     }
 
+    /// Everyone on furniture (getting on or off it too) and what they are on, in FormID
+    /// order. The index says who was when it was last brought up to date; whoever has been
+    /// written to since is asked itself. Without an index that is everyone.
+    pub fn on_furniture(&self) -> impl Iterator<Item = (FormId, FurnitureUse)> + '_ {
+        self.those_in(&self.index.on_furniture).filter_map(|(r, e)| Some((r, e.furniture?)))
+    }
+
+    /// The references with SetGhost 1, in FormID order ([`ExtraState::on_furniture`]).
+    pub fn ghosts(&self) -> impl Iterator<Item = FormId> + '_ {
+        self.those_in(&self.index.ghosts).filter(|(_, e)| e.ghost).map(|(r, _)| r)
+    }
+
+    /// The references a script gave another race, sex or face, in FormID order
+    /// ([`ExtraState::on_furniture`]).
+    pub fn looking_different(&self) -> impl Iterator<Item = (FormId, &RefExtra)> {
+        self.those_in(&self.index.looking_different).filter(|(_, e)| e.looks_different())
+    }
+
+    /// How many are teammates and alive, the player too if a script made it one.
+    pub(crate) fn living_teammates(&self) -> usize {
+        let one = |e: &RefExtra| e.teammate && !e.dead;
+        // The index leaves the player out.
+        let others = self.those_in(&self.index.teammates).filter(|(r, e)| *r != FormId::PLAYER_REF && one(e)).count();
+        others + usize::from(self.refs.get(&FormId::PLAYER_REF).is_some_and(one))
+    }
+
+    /// Those of `set`, a set of the index, and all written to since; without an index
+    /// everyone. In FormID order.
+    fn those_in<'a>(&'a self, set: &'a BTreeSet<FormId>) -> impl Iterator<Item = (FormId, &'a RefExtra)> {
+        let indexed = self.index.initialized.then(|| set.union(&self.dirty));
+        let everyone = (!self.index.initialized).then(|| self.refs.iter());
+        let indexed = indexed.into_iter().flatten().filter_map(|r| Some((*r, self.refs.get(r)?)));
+        indexed.chain(everyone.into_iter().flatten().map(|(r, e)| (*r, e)))
+    }
+
     pub fn refresh_index(&mut self) {
         if !self.index.initialized {
             self.index = ExtraIndex { initialized: true, ..ExtraIndex::default() };
@@ -2534,6 +2583,9 @@ impl ExtraIndex {
         set(&mut self.damaged, r, e.is_some_and(|e| e.damage.is_some()));
         set(&mut self.destroyed, r, e.is_some_and(|e| e.destroyed));
         set(&mut self.critical, r, e.is_some_and(|e| e.critical_stage != 0 || e.ash_pile_source.is_some()));
+        set(&mut self.on_furniture, r, e.is_some_and(|e| e.furniture.is_some()));
+        set(&mut self.ghosts, r, e.is_some_and(|e| e.ghost));
+        set(&mut self.looking_different, r, e.is_some_and(RefExtra::looks_different));
         let package = e.and_then(|e| e.current_package);
         let filed = self.package_of.get(&r).copied();
         if filed != package {
@@ -3810,6 +3862,9 @@ pub struct Game<'a> {
     /// By door (or any form): the placed references whose OnTriggerEnter blocks unlock it
     /// or set it open, read once from the scripts (`crate::npc_doors`, doors.md §5.5).
     pub(crate) door_openers: std::sync::OnceLock<std::collections::HashMap<FormId, Vec<FormId>>>,
+    /// Whom each script with an OnActivate block may name in it, read once from the
+    /// scripts (`crate::npc_doors`, doors.md §5.3).
+    pub(crate) door_names: std::sync::OnceLock<std::collections::HashMap<FormId, crate::npc_doors::MayName>>,
     /// Reference events the engine reported outside a script run (a container menu
     /// opened or closed: OnOpen, OnClose), run at the start of the next frame with the
     /// world in place ([`Game::queue_ref_event`]).
@@ -5547,6 +5602,7 @@ impl<'a> Game<'a> {
             door_gates: Default::default(),
             door_heard: Default::default(),
             door_openers: std::sync::OnceLock::new(),
+            door_names: std::sync::OnceLock::new(),
             npc_door_run: None,
             queued_ref_events: Vec::new(),
             action_refs: Default::default(),
@@ -6113,6 +6169,11 @@ impl<'a> Game<'a> {
     }
 
     // ---- instances and variables -------------------------------------------------
+
+    /// Whether every form is as the plugins define it: no Code Mod defines or patches one now.
+    pub fn forms_as_authored(&self) -> bool {
+        self.world.forms.as_authored() && self.data.only_authored_actors()
+    }
 
     /// The script a reference runs (its base form's), if any.
     pub fn ref_script(&self, r: FormId) -> Option<FormId> {

@@ -67,6 +67,58 @@ fn extra_index_tracks_sparse_flags_across_cold_build_and_live_mutations() {
     assert!(g.destruction_tick(0.016).is_empty());
 }
 
+/// Who is on what furniture, who is a ghost, who looks different and how many are teammates
+/// is the same from the index, with writes it has not seen yet, and from every record,
+/// through 4,000 steps of actors sitting down, getting up, changing and going.
+#[test]
+fn who_is_on_furniture_is_the_same_from_the_index_and_from_every_record() {
+    use crate::game::FurnitureUse;
+    let (data, forms, refs) = empty_game();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let mut x = 7u32;
+    let mut below = |n: u32| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 16) % n
+    };
+    let (mut seated, mut pending, mut cold, mut others) = (0, 0, 0, 0);
+    for step in 0..4000 {
+        let r = if below(20) == 0 { FormId::PLAYER_REF } else { FormId(0x7000 + below(40)) };
+        match below(16) {
+            12 => g.extra.entry(r).or_default().ghost = below(2) == 0,
+            13 => g.extra.entry(r).or_default().race = (below(2) == 0).then_some(FormId(0x19)),
+            14 => g.extra.entry(r).or_default().female = (below(2) == 0).then_some(true),
+            15 => g.extra.entry(r).or_default().teammate = below(2) == 0,
+            0..=3 => {
+                let seat = FurnitureUse { reference: FormId(0x9000 + below(6)), marker_id: 1, state: 2 + below(3) as u8 };
+                g.set_furniture_use(r, Some(seat));
+            }
+            4 | 5 => g.set_furniture_use(r, None),
+            6 => {
+                g.extra.remove(&r);
+            }
+            7 => g.extra.entry(r).or_default().dead = true,
+            8 if below(8) == 0 => g.extra.values_mut().for_each(|_| {}),
+            9 if below(40) == 0 => g.stand_everyone_up(),
+            10 => g.extra.refresh_index(),
+            _ => {}
+        }
+        let all: Vec<_> = g.extra.iter().filter_map(|(r, e)| Some((*r, e.furniture?))).collect();
+        assert_eq!(g.extra.on_furniture().collect::<Vec<_>>(), all, "step {step}");
+        let of = |one: fn(&crate::game::RefExtra) -> bool| g.extra.iter().filter(|(_, e)| one(e)).map(|(r, _)| *r).collect::<Vec<_>>();
+        assert_eq!(g.extra.ghosts().collect::<Vec<_>>(), of(|e| e.ghost), "step {step}");
+        assert_eq!(g.extra.looking_different().map(|(r, _)| r).collect::<Vec<_>>(), of(|e| e.race.is_some() || e.female.is_some()), "step {step}");
+        let teammates = of(|e| e.teammate && !e.dead).len();
+        assert_eq!(g.extra.living_teammates(), teammates, "step {step}");
+        others += of(|e| e.ghost || e.race.is_some()).len() + teammates;
+        let seat = FormId(0x9000 + below(6));
+        assert_eq!(g.furniture_used_by_other(r, seat), all.iter().any(|(who, u)| *who != r && u.reference == seat), "step {step}");
+        seated += all.len();
+        pending += usize::from(!g.extra.dirty_refs().is_empty() && g.extra.index.initialized);
+        cold += usize::from(!g.extra.index.initialized);
+    }
+    assert!(seated > 4000 && pending > 1000 && cold > 100 && others > 4000, "{seated} seated, {pending} pending, {cold} without an index, {others} ghosts, teammates and the like");
+}
+
 /// `Game::followers_of` with the index cold (the full walk of every `RefExtra`) and with
 /// it up (the actors filed by package plus the references written since the refresh).
 fn followers_both_ways(g: &mut Game, leader: FormId) -> Vec<FormId> {

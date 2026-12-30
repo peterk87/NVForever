@@ -1397,15 +1397,28 @@ impl PhysState {
             }
             self.player_sink = sink;
         }
-        let chars: Vec<(u32, Character)> = self.npcs.iter().map(|(id, b)| (*id, b.ch.clone())).collect();
-        for (id, ch) in chars {
-            let sink = drawn_sink(&ch, self.drawn_ground(&ch));
-            if let Some(b) = self.npcs.get_mut(&id) {
-                if !ch.swimming {
-                    b.lift.ground_moved(b.sink - sink);
-                }
-                b.sink = sink;
+        if self.npcs.is_empty() {
+            return;
+        }
+        // Everybody at once, on several threads: a ray each, past every character.
+        let mut filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+        filter.exclude.extend(self.npcs.values().map(|b| b.ch.key()).chain(self.player.as_ref().map(|c| c.key())));
+        self.world.queries_no_hitvol();
+        use bevy::tasks::{ComputeTaskPool, ParallelSlice};
+        let chars: Vec<&Character> = self.npcs.values().map(|b| &b.ch).collect();
+        let sinks = chars.par_chunk_map(ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default), 8, |_, some| {
+            let q = self.world.queries_refreshed(true);
+            let sink = |c: &&Character| {
+                let hit = q.ray([c.feet[0], c.feet[1], c.feet[2] + 1.0], [0.0, 0.0, -1.0], 1.0 + c.gap + DRAWN_FLOOR_WINDOW, &filter);
+                drawn_sink(c, hit.map(|hit| self.drawn_over(&hit)))
+            };
+            some.iter().map(sink).collect::<Vec<_>>()
+        });
+        for (b, sink) in self.npcs.values_mut().zip(sinks.into_iter().flatten()) {
+            if !b.ch.swimming {
+                b.lift.ground_moved(b.sink - sink);
             }
+            b.sink = sink;
         }
     }
 
@@ -3839,6 +3852,7 @@ impl Plugin for PhysPlugin {
             // The frame's last step, when the player's step left it owed, begins once `Update`
             // is over and runs beside the rest of the frame (`deferred`, `NVF_STEP_BESIDE`).
             .add_systems(bevy::app::SpawnScene, deferred::begin_owed_step)
+            .add_systems(Update, read_held_weapons.after(crate::PlaySet::Physics).run_if(bevy::time::common_conditions::on_timer(std::time::Duration::from_millis(500))))
             .add_systems(PostUpdate, trace::trace);
         // The physics rate, the slow clock's pace and the cost guard (`crate::phys_rate`).
         crate::phys_rate::setup(app);
@@ -4182,6 +4196,36 @@ mod npc_snap_tests {
 /// A worldspace's Editor ID for logs.
 fn world_name(d: &PlayData, world: u32) -> &str {
     d.index.worldspaces.get(&world).and_then(|w| w.edid.as_deref()).unwrap_or("?")
+}
+
+/// The collision of the weapons in the hands of the actors near, read on the task pool before
+/// one of them falls in the frame after its holder's death.
+fn read_held_weapons(d: Res<PlayWorld>, sim: Res<SimState>, data: Option<Res<GameData>>, phys: Res<PhysState>, mut asked: Local<HashSet<FormId>>, mut cache: Local<std::sync::Weak<ModelCache>>) {
+    let Some(data) = data else { return };
+    // A new world may have its own cache and reuse the same item IDs.
+    if !cache.ptr_eq(&Arc::downgrade(&phys.models)) {
+        *cache = Arc::downgrade(&phys.models);
+        asked.clear();
+    }
+    for id in phys.npcs.keys() {
+        let Some(items) = sim.world.peek(FormId(*id)).and_then(|s| s.inventory.as_ref()) else { continue };
+        for item in items.equipped_iter() {
+            if !asked.insert(item) {
+                continue;
+            }
+            if sim.world.resolve_item(item).is_none_or(|i| i.kind != fnv_sim::forms::ItemKind::Weapon) {
+                continue;
+            }
+            let Some(path) = dropped::created_model_path(&d, &sim.world, item, None, 0) else { continue };
+            let (models, data) = (phys.models.clone(), data.clone());
+            bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
+                .spawn(async move {
+                    // One that fails says so when the weapon falls.
+                    let _ = nvf_assets::guard::guarded(|| models.objects(&data, &path, &mut LoadTimes::default()));
+                })
+                .detach();
+        }
+    }
 }
 
 /// References whose collision should follow the simulation: those named by

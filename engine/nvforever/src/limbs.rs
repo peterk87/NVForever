@@ -454,16 +454,22 @@ fn publish_limbs(
         let g = base(entity).unwrap_or(drawn);
         weapons.entry(h.reference).or_insert_with(|| (h.weapon, Vec::new())).1.push((g.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)));
     }
+    use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
+    let mut bodies = Vec::new();
     for (rig, limb, vis, hold) in &rigs {
         if !vis.get() || limb.chains.is_empty() {
             continue;
         }
-        let mut posed = PosedParts { data: limb.data, segments: Vec::new(), weapon: None };
+        let posed = PosedParts { data: limb.data, segments: Vec::new(), weapon: None };
+        bodies.push((rig, limb, hold, posed));
+    }
+    let pose = |pts: &mut Vec<[f32; 3]>, (rig, limb, hold, posed): &mut (&ActorRig, &LimbRig, Option<&WeaponHold>, PosedParts)| {
         for (n, (part, kind, chain, tip)) in limb.chains.iter().enumerate() {
             // The ragdoll shape's width at the actor's scale (its bone's).
             let scale = chain.first().and_then(|&e| node(e)).map_or(1.0, |g| g.affine().matrix3.x_axis.length());
             let radius = limb.radii.get(n).copied().flatten().map(|r| r * scale);
-            let mut pts: Vec<[f32; 3]> = chain.iter().filter_map(|&e| node(e)).map(|g| nvf_play::space::to_game(g.translation())).collect();
+            pts.clear();
+            pts.extend(chain.iter().filter_map(|&e| node(e)).map(|g| nvf_play::space::to_game(g.translation())));
             // A head that stops at the base of the skull ends at its crown instead.
             if let (Some(tip), Some(end)) = (tip, chain.last().and_then(|&e| node(e))) {
                 if pts.len() == chain.len() && pts.len() >= 2 {
@@ -490,8 +496,12 @@ fn publish_limbs(
                 posed.weapon = Some(*weapon);
             }
         }
-        out.by_ref.insert(rig.reference, posed);
-    }
+    };
+    bodies.par_chunk_map_mut(ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default), 4, |_, some| {
+        let mut pts = Vec::new();
+        some.iter_mut().for_each(|body| pose(&mut pts, body));
+    });
+    out.by_ref.extend(bodies.into_iter().map(|(rig, _, _, posed)| (rig.reference, posed)));
 }
 
 #[cfg(test)]

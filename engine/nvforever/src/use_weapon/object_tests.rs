@@ -441,6 +441,57 @@ fn package_weapon_types_select_fists_and_melee_weapons_and_keep_unmapped_fallbac
     assert!(attacks.iter().all(|a| a.melee && a.weapon == Some(MACHETE)), "held melee weapon: {attacks:?}");
 }
 
+/// Who stands where is gathered only while somebody has a weapon use; without one the
+/// last gun's cycle still runs on and is forgotten in its time, its shooter lowers its
+/// aim, and the next use starts in the frame it is given.
+#[test]
+fn nobody_is_looked_at_while_no_actor_has_a_use() {
+    let mut world = fixture(b"STAT", Some([-40, -10, 400, 40, 10, 600]));
+    world.insert_resource(Fighters::default());
+    world.spawn(HeldWeapon { reference: SHOOTER.0, weapon: GUN });
+    world.run_system_once(shoot).unwrap();
+    assert_eq!(world.resource::<Shooters>().gathered, 0, "no use yet");
+
+    start(&mut world, true);
+    world.run_system_once(shoot).unwrap();
+    assert_eq!(world.resource::<Shooters>().gathered, 1);
+    assert!(world.resource::<Fighters>().pitch(SHOOTER.0).is_some());
+    assert!(world.resource::<Shooters>().by.contains_key(&SHOOTER.0));
+
+    world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.drop_weapon_use(SHOOTER);
+    // The fixture's frames are 0.1 s long: one second short of the time a gun is kept.
+    for _ in 0..((KEEP_IDLE - 1.0) / 0.1) as usize {
+        world.run_system_once(shoot).unwrap();
+    }
+    assert!(world.resource::<Fighters>().pitch(SHOOTER.0).is_none());
+    let left = world.resource::<Shooters>().by.get(&SHOOTER.0).expect("the gun's cycle is kept a while");
+    assert!((left.idle - (KEEP_IDLE - 1.0)).abs() < 0.2, "and runs on: {}", left.idle);
+    for _ in 0..20 {
+        world.run_system_once(shoot).unwrap();
+    }
+    assert!(world.resource::<Shooters>().by.is_empty(), "then it is forgotten");
+    assert_eq!(world.resource::<Shooters>().gathered, 1, "nobody was looked at since");
+
+    start(&mut world, true);
+    world.run_system_once(shoot).unwrap();
+    assert_eq!(world.resource::<Shooters>().gathered, 2);
+    assert!(world.resource::<Fighters>().pitch(SHOOTER.0).is_some());
+}
+
+/// A throw on its way out of the hand is carried out although its use is over.
+#[test]
+fn a_throw_under_way_leaves_the_hand_after_its_use() {
+    let mut world = fixture(b"STAT", Some([-40, -10, 400, 40, 10, 600]));
+    let shot = ActorFire { shooter: SHOOTER, weapon: GUN, origin: [0.0; 3], aim: [0.0, 1.0, 0.0], cone: 0.0, muzzle: None, harmless: false, sure: None };
+    world.resource_mut::<Shooters>().throws.push((0.25, shot, None));
+    for frame in 0..4 {
+        world.run_system_once(shoot).unwrap();
+        let thrown = world.resource_mut::<Messages<ActorFire>>().drain().count();
+        assert_eq!(thrown, usize::from(frame == 2), "frame {frame}");
+    }
+    assert!(world.resource::<Shooters>().throws.is_empty());
+}
+
 /// #8274: a shooter outside any fight aims as a combat gunman does, from the frame it is
 /// in place, pauses between volleys included, and stops when its use is over. Without the
 /// pose `attack_anims` drops its shots' clips and never bends it to its target.

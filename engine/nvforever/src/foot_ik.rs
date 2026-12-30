@@ -37,6 +37,7 @@ use crate::locomotion::Dying;
 use crate::player_body::PlayerBody;
 use crate::ragdoll::Corpse;
 use crate::world::WorldData;
+use bevy::tasks::{ComputeTaskPool, ParallelSlice};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_phys::{layers, Filter, Key};
@@ -46,6 +47,7 @@ use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
 use nvf_play::space;
 use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
 
 /// Feet are placed only on actors this near the camera, game units (about 36 m), the
 /// head tracking's reach [design].
@@ -226,6 +228,14 @@ pub fn animated_translation(now: Vec3, written: Option<(Vec3, Vec3)>) -> Vec3 {
 
 // ---- the actors -------------------------------------------------------------------------
 
+/// Bodies are looked at without a copy of their rig, and each bone of a body is read once.
+/// `NVF_FOOT_IK_LEAN=0`: a copy of every rig every frame, and every walk to the root reads
+/// its bones again.
+fn lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_FOOT_IK_LEAN").is_none_or(|v| v != "0"))
+}
+
 fn find(rig: &ActorRig, name: &str) -> Option<usize> {
     rig.skel.names.iter().position(|n| n.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
 }
@@ -325,7 +335,147 @@ type Actor = (Entity, &'static ActorRig, &'static ChildOf, &'static InheritedVis
 
 /// One body whose feet [`place`] sees to this frame: (root, rig, may stand, the
 /// character's key).
-type Todo = (Entity, ActorRig, bool, Option<Key>);
+type Todo<'a> = (Entity, Cow<'a, ActorRig>, bool, Option<Key>);
+
+/// A body as [`place`] finds it this frame, before anything of it is written.
+struct Found {
+    legs: Legs,
+    active: bool,
+    /// May stand, but is too far from the camera.
+    far: bool,
+    /// The animated pose; `None` where a bone of it is missing.
+    pose: Option<FoundPose>,
+}
+
+struct FoundPose {
+    /// Actor space (the root's own frame, z up, skeleton units) to Bevy world.
+    to_world: Affine3A,
+    body_parent: Affine3A,
+    body_local: Transform,
+    /// Per side and bone: the actor-space transform and the local rotation, animated.
+    joints: [[Affine3A; 3]; 2],
+    animated: [[Quat; 3]; 2],
+    /// The ground under each ankle of an active body, from the physics world.
+    ground: [Ground; 2],
+    bent: Option<Bent>,
+}
+
+// Once both rays have returned, the two leg solves need only this
+// actor's previous easing. Leave the actual bone writes in actor order.
+struct Bent {
+    drop: f32,
+    raise: [f32; 2],
+    tilt: [Quat; 2],
+    rotations: [[Quat; 3]; 2],
+    found: u64,
+    inside: u64,
+}
+
+impl FoundPose {
+    fn bend(&self, legs: Legs, before: &FootIk, active: bool, ease: f32) -> Option<Bent> {
+        let Self { to_world, joints, animated, ground, .. } = self;
+        let mut st = FootIk { drop: before.drop, raise: before.raise, tilt: before.tilt, ..default() };
+        let (mut found, mut inside) = (0, 0);
+        // The ground under each ankle, against the root.
+        let mut want_h = [0.0; 2];
+        let mut want_tilt = [Quat::IDENTITY; 2];
+        if active {
+            let from_world = to_world.inverse();
+            for s in 0..2 {
+                let ankle = Vec3::from(joints[s][2].translation);
+                let g = space::to_game(to_world.transform_point3(ankle));
+                let Some((z, n)) = ground[s] else { continue };
+                found += 1;
+                let at = from_world.transform_point3(space::to_bevy([g[0], g[1], z]));
+                if at.z > MAX_RAISE {
+                    inside += 1;
+                    continue;
+                }
+                want_h[s] = at.z;
+                let n_actor = from_world.transform_vector3(space::to_bevy(n.to_array())).normalize_or_zero();
+                want_tilt[s] = tilt_onto(n_actor, planted(ankle.z - legs.ankle_bind[s]));
+            }
+        }
+        let (want_drop, want_raise) = drop_and_raise(want_h);
+        st.drop += (want_drop - st.drop) * ease;
+        for s in 0..2 {
+            st.raise[s] += (want_raise[s] - st.raise[s]) * ease;
+            st.tilt[s] = st.tilt[s].slerp(want_tilt[s], ease).normalize();
+        }
+
+        if !active && st.at_rest() {
+            return None;
+        }
+        let lower = Vec3::Z * st.drop;
+        // Bend each leg and lay its foot on the slope.
+        let rotations = std::array::from_fn(|s| {
+            let [thigh, calf, foot] = joints[s];
+            let rot = |m: &Affine3A| m.to_scale_rotation_translation().1;
+            let (h, k, a) = (Vec3::from(thigh.translation) + lower, Vec3::from(calf.translation) + lower, Vec3::from(foot.translation) + lower);
+            let target = a + Vec3::Z * st.raise[s];
+            let (leg_turn, calf_turn) = two_bone(h, k, a, target, Vec3::Y);
+            let thigh_r = (leg_turn * rot(&thigh)).normalize();
+            let calf_r = (leg_turn * calf_turn * rot(&calf)).normalize();
+            let foot_r = (st.tilt[s] * rot(&foot)).normalize();
+            // The thigh's parent as animated (the body's lowering does not turn it).
+            let thigh_parent = rot(&thigh) * animated[s][0].inverse();
+            [(thigh_parent.inverse() * thigh_r).normalize(), (thigh_r.inverse() * calf_r).normalize(), (calf_r.inverse() * foot_r).normalize()]
+        });
+        Some(Bent { drop: st.drop, raise: st.raise, tilt: st.tilt, rotations, found, inside })
+    }
+}
+
+/// The most bones [`Bones`] keeps: a person's walks meet nine (three down to the pelvis and
+/// two legs of three). A longer chain is right too, only read again.
+const KEPT: usize = 12;
+
+/// The bones of one body as [`place`] walks from seven of them to the root in one frame:
+/// each is read once, though most lie on several of the walks. The products are taken in
+/// the same order for every walk, so they are the same to the bit as if each had read its
+/// bones anew.
+struct Bones<F> {
+    /// A node's local transform, animated.
+    local: F,
+    keep: bool,
+    count: usize,
+    nodes: [usize; KEPT],
+    read: [(Affine3A, Quat); KEPT],
+}
+
+impl<F: Fn(usize) -> Option<Transform>> Bones<F> {
+    fn new(local: F, keep: bool) -> Bones<F> {
+        Bones { local, keep, count: 0, nodes: [0; KEPT], read: [(Affine3A::IDENTITY, Quat::IDENTITY); KEPT] }
+    }
+
+    /// Node `n`'s local transform, and its rotation.
+    fn bone(&mut self, n: usize) -> Option<(Affine3A, Quat)> {
+        if let Some(k) = self.nodes[..self.count].iter().position(|&kept| kept == n) {
+            return Some(self.read[k]);
+        }
+        let t = (self.local)(n)?;
+        let read = (t.compute_affine(), t.rotation);
+        if self.keep && self.count < KEPT {
+            (self.nodes[self.count], self.read[self.count]) = (n, read);
+            self.count += 1;
+        }
+        Some(read)
+    }
+
+    /// Node `i` in actor space. `None` where a bone on the way to the root is missing.
+    fn actor_space(&mut self, parents: &[Option<usize>], i: usize) -> Option<Affine3A> {
+        let mut m = Affine3A::IDENTITY;
+        let mut n = i;
+        while n != 0 {
+            m = self.bone(n)?.0 * m;
+            n = parents[n]?;
+        }
+        Some(m)
+    }
+}
+
+/// How many bodies a thread looks at in one go [design: some microseconds each].
+const BODIES_PER_PIECE: usize = 4;
+const BODIES_WORTH_SHARING: usize = 12;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place(
@@ -343,7 +493,7 @@ pub(crate) fn place(
     mut states: Query<&mut FootIk>,
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
-    (mut land, mut todo): (Local<LandCache>, Local<Vec<Todo>>),
+    mut land: Local<LandCache>,
     bridge: Option<Res<nvf_codemods::codemod_p4a::Phase4aBridge>>,
 ) {
     let t0 = std::time::Instant::now();
@@ -356,14 +506,17 @@ pub(crate) fn place(
     }
 
     // The player's body first, then the NPCs: (root, rig, may stand, the character's key).
-    // Kept across frames; drained below, so it starts empty.
-    todo.clear();
+    let lean = lean();
+    let mut near = 0;
+    let mut todo: Vec<Todo> = Vec::with_capacity(actors.iter().size_hint().0 + 1);
     if let Some((root, rig)) = body.as_deref().and_then(PlayerBody::third_rig) {
         let ch = phys.as_deref().and_then(|p| p.player.as_ref());
         let alive = !is_dead(script.as_deref(), FormId::PLAYER_REF.0);
         let stands = alive && ch.is_none_or(|c| c.grounded && !c.swimming) && !player_use.as_deref().is_some_and(PlayerUse::in_use);
-        todo.push((root, rig, stands, ch.map(|c| c.key())));
+        todo.push((root, Cow::Owned(rig), stands, ch.map(|c| c.key())));
     }
+    // Only the separately supplied player can also occur in the actor query.
+    let player_root = todo.first().map(|t| t.0);
     for (e, rig, _, vis, dying, corpse, seated) in &actors {
         let ch = phys.as_deref().and_then(|p| p.npcs.get(&rig.reference)).map(|b| &b.ch);
         let alive = vis.get() && !dying && !corpse && !is_dead(script.as_deref(), rig.reference);
@@ -372,31 +525,39 @@ pub(crate) fn place(
         if let Some(k) = [!alive, seated, !grounded].iter().position(|&b| b) {
             stats.out[k] += 1;
         }
-        todo.push((e, rig.clone(), stands, ch.map(|c| c.key())));
+        near += usize::from(stands && cam.is_none_or(|c| globals.get(e).is_ok_and(|g| c.distance(g.translation()) <= ACTIVE_RADIUS)));
+        let rig = if lean { Cow::Borrowed(rig) } else { Cow::Owned(rig.clone()) };
+        todo.push((e, rig, stands, ch.map(|c| c.key())));
     }
 
-    for (root, rig, stands, key) in todo.drain(..) {
-        let Ok(mut st) = states.get_mut(root) else { continue };
-        let st = &mut *st;
-        let Some(legs) = st.legs else { continue };
-        let Ok(root_t) = transforms.get(root).copied() else { continue };
-        let parent = parents.get(root).ok().and_then(|p| globals.get(p.parent()).ok()).map_or(Affine3A::IDENTITY, |g| g.affine());
-        // Actor space (the root's own frame, z up, skeleton units) to Bevy world.
+    // What each body's pose is and what its feet stand on, on several threads: all of it reads,
+    // and a battle asks for two rays a body.
+    let ground_under = |g: [f32; 3], root_z: f32, filter: &Filter| -> Ground {
+        let p = phys.as_deref()?;
+        // On a model's drawn floor, not its collision when that lies lower
+        // (`PhysState::drawn_over`, floating-actors.md §7).
+        let q = p.world.queries_refreshed(false);
+        let hit = q.ray([g[0], g[1], root_z + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, filter)?;
+        Some((p.drawn_over(&hit), Vec3::from(hit.normal)))
+    };
+    static SHARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let together = near >= BODIES_WORTH_SHARING && phys.is_some()
+        && *SHARE.get_or_init(|| std::env::var_os("NVF_SHARED_LEGS").is_none_or(|v| v != "0"));
+    let look = |(root, rig, stands, key): &Todo<'_>| -> Option<Found> {
+        let st = states.get(*root).ok()?;
+        let legs = st.legs?;
+        let root_t = *transforms.get(*root).ok()?;
+        let parent = parents.get(*root).ok().and_then(|p| globals.get(p.parent()).ok()).map_or(Affine3A::IDENTITY, |g| g.affine());
         let to_world = parent * root_t.compute_affine();
         let near = cam.is_none_or(|c| c.distance(to_world.translation.into()) <= ACTIVE_RADIUS);
-        let active = settings.enabled && stands && near && !modded.contains(&rig.reference);
-        if stands && !near {
-            stats.out[3] += 1;
-        }
-        if active {
-            stats.active += 1;
-        }
+        let active = settings.enabled && *stands && near && !modded.contains(&rig.reference);
+        let far = *stands && !near;
         if !active && st.at_rest() && st.written_body.is_none() && st.written.iter().flatten().all(Option::is_none) {
-            continue;
+            return Some(Found { legs, active, far, pose: None });
         }
 
         // The animated pose: local transforms with what was written last frame taken out.
-        let local = |i: usize, st: &FootIk| -> Option<Transform> {
+        let local = |i: usize| -> Option<Transform> {
             let mut t = *transforms.get(rig.nodes[i]).ok()?;
             if i == legs.body {
                 t.translation = animated_translation(t.translation, st.written_body);
@@ -408,72 +569,56 @@ pub(crate) fn place(
             }
             Some(t)
         };
-        let actor_space = |i: usize, st: &FootIk| -> Option<Affine3A> {
-            let mut m = Affine3A::IDENTITY;
-            let mut n = i;
-            while n != 0 {
-                m = local(n, st)?.compute_affine() * m;
-                n = rig.skel.parents[n]?;
-            }
-            Some(m)
-        };
-        let Some(body_parent) = rig.skel.parents[legs.body].and_then(|p| actor_space(p, st)) else { continue };
-        let Some(body_local) = local(legs.body, st) else { continue };
-        // Per side and bone: the actor-space transform and the local rotation, animated.
-        let mut joints = [[Affine3A::IDENTITY; 3]; 2];
-        let mut animated = [[Quat::IDENTITY; 3]; 2];
-        let mut ok = true;
-        for s in 0..2 {
-            for b in 0..3 {
-                match (actor_space(legs.legs[s][b], st), local(legs.legs[s][b], st)) {
-                    (Some(m), Some(l)) => (joints[s][b], animated[s][b]) = (m, l.rotation),
-                    _ => ok = false,
-                }
-            }
-        }
-        if !ok {
-            continue;
-        }
-
-        // The ground under each ankle, against the root.
-        let mut want_h = [0.0; 2];
-        let mut want_tilt = [Quat::IDENTITY; 2];
-        if active {
-            let from_world = to_world.inverse();
-            let root_game = space::to_game(to_world.translation.into());
+        let pose = || -> Option<FoundPose> {
+            let parents = &rig.skel.parents;
+            let mut bones = Bones::new(local, lean);
+            let body_parent = bones.actor_space(parents, parents[legs.body]?)?;
+            let body_local = local(legs.body)?;
+            let mut joints = [[Affine3A::IDENTITY; 3]; 2];
+            let mut animated = [[Quat::IDENTITY; 3]; 2];
             for s in 0..2 {
-                let ankle = Vec3::from(joints[s][2].translation);
-                let g = space::to_game(to_world.transform_point3(ankle));
-                let ground: Ground = if let Some(p) = phys.as_deref_mut() {
-                    let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() };
-                    // On a model's drawn floor, not its collision when that lies lower
-                    // (`PhysState::drawn_over`, floating-actors.md §7).
-                    let hit = p.world.queries().ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);
-                    hit.map(|hit| (p.drawn_over(&hit), Vec3::from(hit.normal)))
-                } else {
-                    world.as_deref().and_then(|w| land.ground(w, Vec3::from(g)))
-                };
-                stats.probes += 1;
-                let Some((z, n)) = ground else { continue };
-                stats.found += 1;
-                let at = from_world.transform_point3(space::to_bevy([g[0], g[1], z]));
-                if at.z > MAX_RAISE {
-                    stats.inside += 1;
-                    continue;
+                for b in 0..3 {
+                    let n = legs.legs[s][b];
+                    (joints[s][b], animated[s][b]) = (bones.actor_space(parents, n)?, bones.bone(n)?.1);
                 }
-                want_h[s] = at.z;
-                let n_actor = from_world.transform_vector3(space::to_bevy(n.to_array())).normalize_or_zero();
-                want_tilt[s] = tilt_onto(n_actor, planted(ankle.z - legs.ankle_bind[s]));
+            }
+            let mut ground = [None; 2];
+            if active {
+                let root_z = space::to_game(to_world.translation.into())[2];
+                let filter = Filter { exclude: key.iter().copied().collect(), exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() };
+                for s in 0..2 {
+                    ground[s] = ground_under(space::to_game(to_world.transform_point3(joints[s][2].translation.into())), root_z, &filter);
+                }
+            }
+            let mut pose = FoundPose { to_world, body_parent, body_local, joints, animated, ground, bent: None };
+            if together && active && Some(*root) != player_root && rig.reference != FormId::PLAYER_REF.0 {
+                pose.bent = pose.bend(legs, st, active, ease);
+            }
+            Some(pose)
+        };
+        Some(Found { legs, active, far, pose: pose() })
+    };
+    let found = if near < BODIES_WORTH_SHARING {
+        vec![todo.iter().map(look).collect::<Vec<_>>()]
+    } else {
+        todo.par_chunk_map(ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default), BODIES_PER_PIECE, |_, some| some.iter().map(look).collect::<Vec<_>>())
+    };
+
+    for (&(root, ref rig, ..), found) in todo.iter().zip(found.into_iter().flatten()) {
+        let Some(Found { legs, active, far, pose }) = found else { continue };
+        stats.out[3] += u64::from(far);
+        stats.active += u64::from(active);
+        let (Some(mut pose), Ok(mut st)) = (pose, states.get_mut(root)) else { continue };
+        let st = &mut *st;
+        // Without physics the terrain cache belongs to the calling thread.
+        if active && phys.is_none() {
+            for s in 0..2 {
+                let ankle = Vec3::from(pose.joints[s][2].translation);
+                let g = space::to_game(pose.to_world.transform_point3(ankle));
+                pose.ground[s] = world.as_deref().and_then(|w| land.ground(w, Vec3::from(g)));
             }
         }
-        let (want_drop, want_raise) = drop_and_raise(want_h);
-        st.drop += (want_drop - st.drop) * ease;
-        for s in 0..2 {
-            st.raise[s] += (want_raise[s] - st.raise[s]) * ease;
-            st.tilt[s] = st.tilt[s].slerp(want_tilt[s], ease).normalize();
-        }
-
-        if !active && st.at_rest() {
+        let Some(bent) = pose.bent.take().or_else(|| pose.bend(legs, st, active, ease)) else {
             // Back on the animation: give back what no clip poses.
             if let (Some((base, _)), Ok(mut t)) = (st.written_body, transforms.get_mut(rig.nodes[legs.body])) {
                 t.translation = base;
@@ -487,8 +632,12 @@ pub(crate) fn place(
             }
             *st = FootIk { legs: Some(legs), tilt: [Quat::IDENTITY; 2], ..default() };
             continue;
-        }
-
+        };
+        stats.probes += if active { 2 } else { 0 };
+        stats.found += bent.found;
+        stats.inside += bent.inside;
+        (st.drop, st.raise, st.tilt) = (bent.drop, bent.raise, bent.tilt);
+        let FoundPose { body_local, body_parent, animated, .. } = pose;
         // Lower the body.
         let lower = Vec3::Z * st.drop;
         let body_t = body_local.translation + body_parent.matrix3.inverse() * lower;
@@ -496,19 +645,7 @@ pub(crate) fn place(
             t.translation = body_t;
             st.written_body = Some((body_local.translation, body_t));
         }
-        // Bend each leg and lay its foot on the slope.
-        for s in 0..2 {
-            let [thigh, calf, foot] = joints[s];
-            let rot = |m: &Affine3A| m.to_scale_rotation_translation().1;
-            let (h, k, a) = (Vec3::from(thigh.translation) + lower, Vec3::from(calf.translation) + lower, Vec3::from(foot.translation) + lower);
-            let target = a + Vec3::Z * st.raise[s];
-            let (leg_turn, calf_turn) = two_bone(h, k, a, target, Vec3::Y);
-            let thigh_r = (leg_turn * rot(&thigh)).normalize();
-            let calf_r = (leg_turn * calf_turn * rot(&calf)).normalize();
-            let foot_r = (st.tilt[s] * rot(&foot)).normalize();
-            // The thigh's parent as animated (the body's lowering does not turn it).
-            let thigh_parent = rot(&thigh) * animated[s][0].inverse();
-            let new = [(thigh_parent.inverse() * thigh_r).normalize(), (thigh_r.inverse() * calf_r).normalize(), (calf_r.inverse() * foot_r).normalize()];
+        for (s, new) in bent.rotations.iter().enumerate() {
             for b in 0..3 {
                 if let Ok(mut t) = transforms.get_mut(rig.nodes[legs.legs[s][b]]) {
                     t.rotation = new[b];
@@ -581,6 +718,27 @@ mod tests {
     }
 
     #[test]
+    fn bending_both_legs_leaves_the_previous_pose_for_the_writer() {
+        let (hip, knee, ankle) = leg();
+        let legs = Legs { body: 1, legs: [[2, 3, 4], [5, 6, 7]], ankle_bind: [6.0; 2] };
+        let pose = FoundPose {
+            to_world: Affine3A::IDENTITY,
+            body_parent: Affine3A::IDENTITY,
+            body_local: Transform::IDENTITY,
+            joints: [[hip, knee, ankle].map(Affine3A::from_translation); 2],
+            animated: [[Quat::IDENTITY; 3]; 2],
+            ground: [None; 2],
+            bent: None,
+        };
+        let before = FootIk { drop: -4.0, raise: [8.0, 0.0], tilt: [Quat::IDENTITY; 2], ..default() };
+        let bent = pose.bend(legs, &before, true, 0.5).unwrap();
+        assert_eq!((bent.drop, bent.raise), (-2.0, [4.0, 0.0]));
+        assert_eq!((before.drop, before.raise), (-4.0, [8.0, 0.0]));
+        assert_ne!(bent.rotations[0], bent.rotations[1]);
+        assert!(pose.bend(legs, &before, false, 1.0).is_none());
+    }
+
+    #[test]
     fn broken_legs_and_targets_are_left_alone() {
         let (h, k, a) = leg();
         let id = (Quat::IDENTITY, Quat::IDENTITY);
@@ -647,6 +805,62 @@ mod tests {
         assert_eq!(tilt_onto(slope(20.0), 0.0), Quat::IDENTITY);
         assert_eq!(planted(0.0), 1.0);
         assert_eq!(planted(LIFTED + 1.0), 0.0);
+    }
+
+    /// The walks of [`place`], with each bone read once, against walks that read every time:
+    /// the same bits, also for a chain with more bones than are kept, and nothing where a
+    /// bone is missing.
+    #[test]
+    fn bones_read_once_give_the_same_pose_to_the_bit() {
+        use std::cell::Cell;
+        let walk = |spine: usize, missing: Option<usize>| {
+            // The root, a spine, and two legs of three from its end.
+            let mut parents: Vec<Option<usize>> = (0..=spine).map(|n| n.checked_sub(1)).collect();
+            for leg in 0..2 {
+                parents.extend([Some(spine), Some(spine + 1 + leg * 3), Some(spine + 2 + leg * 3)]);
+            }
+            let reads = Cell::new(0);
+            let local = |n: usize| {
+                reads.set(reads.get() + 1);
+                let x = n as f32;
+                let turn = Quat::from_euler(EulerRot::XYZ, 0.31 * x, 0.7 - 0.13 * x, 0.017 * x * x);
+                (missing != Some(n)).then(|| Transform { translation: Vec3::new(1.3 * x, -0.7, 9.1 / x), rotation: turn, scale: Vec3::splat(1.0 + 0.01 * x) })
+            };
+            let all = |keep: bool| {
+                reads.set(0);
+                let mut bones = Bones::new(local, keep);
+                let mut out = vec![bones.actor_space(&parents, spine - 1)];
+                for n in spine + 1..parents.len() {
+                    out.push(bones.actor_space(&parents, n));
+                    out.push(bones.bone(n).map(|(_, r)| Affine3A::from_quat(r)));
+                }
+                let bits: Vec<Option<[u32; 12]>> = out.iter().map(|m| m.map(|m| m.to_cols_array().map(f32::to_bits))).collect();
+                (bits, reads.get())
+            };
+            // As it was written before: from the bone to the root, each read on the way.
+            let plain = |i: usize| {
+                let (mut m, mut n) = (Affine3A::IDENTITY, i);
+                while n != 0 {
+                    m = local(n)?.compute_affine() * m;
+                    n = parents[n]?;
+                }
+                Some(m.to_cols_array().map(f32::to_bits))
+            };
+            let (once, few) = all(true);
+            let (again, many) = all(false);
+            assert_eq!(once, again);
+            assert_eq!(once[0], plain(spine - 1));
+            for (k, n) in (spine + 1..parents.len()).enumerate() {
+                assert_eq!(once[1 + 2 * k], plain(n));
+            }
+            (few, many)
+        };
+        // Three down to the pelvis: nine bones, each read once.
+        assert_eq!(walk(3, None).0, 9);
+        let (few, many) = walk(20, None);
+        assert!(few < many);
+        walk(3, Some(2));
+        walk(3, Some(5));
     }
 
     #[test]

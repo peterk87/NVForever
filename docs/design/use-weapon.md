@@ -123,6 +123,10 @@ During Combat, read from the use's own package as `Game::package_def` gives it):
   shows its impact and plays its sound. It runs the hit reference's OnHit/OnHitWith
   through `Game::harmless_hit`, without damage or an explosion [design: `nvf-play/src/combat.rs`].
 - **Crouch To Reload**: `WeaponUse::crouched` while the cycle reloads; `Game::sneaks` reads it.
+- **Without a use**: while no actor in the game has a use and no throw is under way, `shoot`
+  only lets the kept guns' cycles run on (`Shooters::none_in_use`); places, chests and held
+  weapons are gathered again from the frame a use is given. `NVF_USE_WEAPON_IDLE=0` gathers
+  them in every frame, to time one build both ways [design].
 - **The end**: all shots fired, or the target dead or gone: `Game::end_weapon_use` removes a
   script's use (the AI sends the actor back to its package) or meets a package's goal (its
   end script runs; the use stays, done, until the package changes). A list package (not

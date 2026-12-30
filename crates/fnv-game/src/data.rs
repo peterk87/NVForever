@@ -3071,6 +3071,12 @@ impl GameData {
         })
     }
 
+    /// Whether every actor is as the plugins define it.
+    #[inline]
+    pub(crate) fn only_authored_actors(&self) -> bool {
+        !self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// The SCPT a base form or quest runs, if it is an enabled compiled script.
     pub fn script_of_base(&self, base: FormId) -> Option<FormId> {
         let s = *self.form_script.get(&base)?;

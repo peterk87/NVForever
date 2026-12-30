@@ -19,7 +19,7 @@ const BED: FormId = FormId(0x810);
 const CHAIR: FormId = FormId(0x811);
 const AT: Place = Place { space: Space::Interior(0x800), pos: [0.0; 3] };
 
-pub(super) fn placed(id: FormId, base: FormId, pos: [f32; 3]) -> PlacedRef {
+pub(crate) fn placed(id: FormId, base: FormId, pos: [f32; 3]) -> PlacedRef {
     PlacedRef {
         id,
         sig: *b"REFR",

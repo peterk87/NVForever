@@ -510,13 +510,16 @@ impl Game<'_> {
     /// attack the player (#6310; `crate::provocation` module notes, "The player's
     /// teammates' stray hits"); never its own foe.
     pub fn holds_fire_for(&mut self, shooter: FormId, other: FormId) -> bool {
-        if shooter == other || self.would_attack(shooter, other) {
+        if shooter == other {
             return false;
         }
-        if other == FormId::PLAYER_REF || self.comrades(shooter, other) {
-            return true;
+        // Most of those in the line of fire in a battle are neither, and whom it would attack
+        // takes longer to say.
+        let friend = other == FormId::PLAYER_REF || self.comrades(shooter, other);
+        if !friend && !self.is_teammate(shooter) || self.would_attack(shooter, other) {
+            return false;
         }
-        self.is_teammate(shooter) && !self.is_frenzied(shooter) && !self.would_attack(other, FormId::PLAYER_REF)
+        friend || !self.is_frenzied(shooter) && !self.would_attack(other, FormId::PLAYER_REF)
     }
 
     /// `actor`'s combat group (module notes), itself first, then the others by FormID:

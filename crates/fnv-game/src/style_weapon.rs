@@ -82,6 +82,15 @@ pub fn pick(carried: &[(FormId, f32, Reach)], restriction: u32) -> Option<FormId
     best.map(|b| b.1)
 }
 
+// Only a possible change needs the actor's Traits template for re-arming.
+// With no restriction even a held grenade stays in hand.
+fn consider_swap(restriction: u32, held: Option<Reach>, rearms: impl FnOnce() -> bool) -> bool {
+    if held.is_some_and(|r| restriction == 0 || allowed(restriction, r)) {
+        return false;
+    }
+    rearms()
+}
+
 impl Game<'_> {
     /// Every fighting NPC takes up the weapon its combat style allows (module notes).
     pub fn arm_by_style(&mut self) {
@@ -100,20 +109,18 @@ impl Game<'_> {
         }
         // An NPC, or a creature that takes up people's weapons (`Game::rearms`: a super
         // mutant such as Lily, #7379).
-        if !self.rearms(actor) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let late = *ON.get_or_init(|| std::env::var("NVF_STYLE_HELD_FIRST").map_or(true, |v| v.trim() != "0"));
+        if !late && !self.rearms(actor) {
             return None;
         }
         let restriction = self.combat_style(actor).map_or(0, |s| s.weapon_restrictions);
         let forms = self.world.forms;
         let inv = self.world.peek(actor)?.inventory.as_ref()?;
         let reach = |w: FormId| reach_of(self.data.weapon_anim_types.get(&w).copied());
-        let held = inv.equipped().into_iter().find(|&i| forms.item(i).is_some_and(|it| it.kind == ItemKind::Weapon));
-        if held.is_some_and(|w| allowed(restriction, reach(w))) {
-            return None;
-        }
-        // An unrestricted actor keeps whatever it holds; only an empty hand looks, by the
-        // re-arming rank.
-        if held.is_some() && restriction == 0 {
+        let weapon = |&i: &FormId| forms.item(i).is_some_and(|it| it.kind == ItemKind::Weapon);
+        let held = if late { inv.equipped_iter().find(weapon) } else { inv.equipped().into_iter().find(weapon) };
+        if !consider_swap(restriction, held.map(reach), || !late || self.rearms(actor)) {
             return None;
         }
         if held.is_none() {
@@ -170,6 +177,17 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeping_a_weapon_needs_no_rearming_check() {
+        for (restriction, reach) in [(0, Reach::Other), (1, Reach::Melee), (2, Reach::Ranged)] {
+            assert!(!consider_swap(restriction, Some(reach), || panic!("already settled")));
+        }
+        for held in [None, Some(Reach::Ranged), Some(Reach::Other)] {
+            assert!(consider_swap(1, held, || true));
+            assert!(!consider_swap(1, held, || false));
+        }
+    }
 
     #[test]
     fn reach_by_anim_type() {

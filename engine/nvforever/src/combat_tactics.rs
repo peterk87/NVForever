@@ -399,20 +399,27 @@ pub fn blind_flank(at: [f32; 3], feet: [f32; 3], sees: bool, clear: impl FnOnce(
 /// segment, between the two ends with a body's room at each, horizontally; and within
 /// 96 units of the line's height there).
 pub fn in_line_of_fire(from: [f32; 3], to: [f32; 3], other: [f32; 3], width: f32) -> bool {
+    fire_lane(from, to, width)(other)
+}
+
+/// One direction and length for every possible obstruction to this shot.
+pub(crate) fn fire_lane(from: [f32; 3], to: [f32; 3], width: f32) -> impl Fn([f32; 3]) -> bool {
     let d = [to[0] - from[0], to[1] - from[1]];
     let len = d[0].hypot(d[1]);
-    if len < 1.0 {
-        return false;
+    let u = if len < 1.0 { [0.0; 2] } else { [d[0] / len, d[1] / len] };
+    move |other| {
+        if len < 1.0 {
+            return false;
+        }
+        let rel = [other[0] - from[0], other[1] - from[1]];
+        let along = rel[0] * u[0] + rel[1] * u[1];
+        if along <= width || along >= len - width {
+            return false;
+        }
+        let across = (rel[0] * u[1] - rel[1] * u[0]).abs();
+        let z = from[2] + (to[2] - from[2]) * along / len;
+        across < width && (other[2] - z).abs() < 96.0
     }
-    let u = [d[0] / len, d[1] / len];
-    let rel = [other[0] - from[0], other[1] - from[1]];
-    let along = rel[0] * u[0] + rel[1] * u[1];
-    if along <= width || along >= len - width {
-        return false;
-    }
-    let across = (rel[0] * u[1] - rel[1] * u[0]).abs();
-    let z = from[2] + (to[2] - from[2]) * along / len;
-    across < width && (other[2] - z).abs() < 96.0
 }
 
 /// A step `step` across the line of fire from `from` to `to`, away from `other`.
@@ -497,13 +504,16 @@ pub struct Room {
 pub fn room(phys: &mut PhysState, at: [f32; 3]) -> Room {
     let mut filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
     filter.exclude.extend(phys.npcs.values().map(|n| n.ch.key()));
+    filter.exclude.extend(phys.player.as_ref().map(|c| c.key()));
+    let world = phys.world.queries_no_hitvol();
     let mut nearest = ROOM_REACH;
     let mut way = [0.0f32; 2];
     for h in ROOM_HEIGHTS {
         for i in 0..ROOM_RAYS {
             let a = i as f32 * std::f32::consts::TAU / ROOM_RAYS as f32;
             let dir = [a.cos(), a.sin(), 0.0];
-            let Some(hit) = phys.ray([at[0], at[1], at[2] + h], dir, ROOM_REACH, filter.clone()) else { continue };
+            // A hair farther than the nearest found: what is behind that changes nothing.
+            let Some(hit) = world.ray([at[0], at[1], at[2] + h], dir, nearest * 1.0001, &filter) else { continue };
             if matches!(hit.owner, fnv_phys::Owner::Terrain { .. } | fnv_phys::Owner::Character { .. } | fnv_phys::Owner::Actor { .. }) {
                 continue;
             }

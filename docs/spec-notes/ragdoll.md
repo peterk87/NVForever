@@ -131,6 +131,12 @@ missing or collinear with `sliding`, `plane × sliding` supplies it [design].
 
 ## 4. What NVForever does [design unless tagged]
 
+[design] When writing the pose from physics, work out intermediate world
+transforms only for body bones and their ancestors, in skeleton order.
+A missing shape still takes its animated local transform. The usual scene
+walk then places every child, including attachments and fingers.
+`NVF_RAGDOLL_PATHS=0` restores the full intermediate walk.
+
 **When.** An actor that dies becomes a ragdoll at once when its skeleton has at least
 two bodies and a joint and the physics cell under it is loaded: its animation stops and
 the bodies start at the bones' current poses. A dead actor whose ground is not loaded, or

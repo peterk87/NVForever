@@ -1185,8 +1185,10 @@ type ActorAnimParts = (
     Has<crate::coop::Remote>,
 );
 
-/// Actors posed in one task of [`drive`] on the compute pool.
+/// Actors posed locally before [`drive`] shares the work.
 const DRIVE_CHUNK: usize = 8;
+// Short pieces keep the last worker from holding up the caller.
+const DRIVE_PIECE: usize = 2;
 
 /// Choose, blend and pose every actor with a [`Locomotion`], with its weapon clips
 /// (`weapons.rs`) and the idles it plays (`idles.rs`) layered on top.
@@ -1218,7 +1220,7 @@ pub fn drive(
         }
         (c, out)
     };
-    let parts = if jobs.len() <= DRIVE_CHUNK { vec![one_chunk(&mut jobs)] } else { jobs.par_chunk_map_mut(ComputeTaskPool::get(), DRIVE_CHUNK, |_, chunk| one_chunk(chunk)) };
+    let parts = if jobs.len() <= DRIVE_CHUNK { vec![one_chunk(&mut jobs)] } else { jobs.par_chunk_map_mut(ComputeTaskPool::get(), DRIVE_PIECE, |_, chunk| one_chunk(chunk)) };
     let mut n = 0;
     for (c, out) in parts {
         for (e, tr) in out {

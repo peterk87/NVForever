@@ -3038,6 +3038,12 @@ Screenshots kept privately (`C:\fnv-private\references\partg\weapons\`), Goodspr
 
 ### 9.7 Performance
 
+[design] In parallel actor posing, a track of weight at least one consumes any
+weight left at its priority. Lower priorities on the same bone keep their slots
+but need no interpolation. Ties still blend. Loop counts advance, and when the
+upper layer fades the lower one samples at the current time. The track counter
+counts actual samples. `NVF_SKIP_COVERED_TRACKS=0` samples them all.
+
 Owner's machine, 2026-10-09, release build [observed].
 
 - Per pose (`blend_bench`, which binds every track name, weapon parts included, so it
@@ -3731,6 +3737,11 @@ tests are in the same file).
 - **Switch**: `--no-foot-ik`, and the settings page's "Feet follow the ground".
 
 ### 13.3 Engine
+
+[design] In a crowd the same worker that probes both feet can solve both
+legs of an active NPC. The main thread still applies easing results and
+writes bones in order. The player and terrain-only fallback stay on the
+original path. `NVF_SHARED_LEGS=0` solves all legs on the calling thread.
 
 `foot_ik.rs` runs in `Update` after `locomotion::drive` and the player's body
 (`BodySet`), before transforms are propagated, on top of the animated pose: it writes

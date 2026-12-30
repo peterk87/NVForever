@@ -301,10 +301,31 @@ impl LandCache {
     }
 }
 
+/// What the log calls an actor, written out only for a line that is logged: "the player", or
+/// its editor id, if it has one, and its reference.
+#[derive(Clone, Copy)]
+enum Label<'a> {
+    Player,
+    Actor(Option<&'a Name>, u32),
+}
+
+impl std::fmt::Display for Label<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Label::Player => f.write_str("the player"),
+            // "Actor 0010634A EasyPete" → "EasyPete 0010634A".
+            Label::Actor(name, id) => match name.and_then(|n| n.as_str().split_whitespace().nth(2)) {
+                Some(edid) => write!(f, "{edid} {id:08X}"),
+                None => write!(f, "{id:08X}"),
+            },
+        }
+    }
+}
+
 /// An actor taking part in a measurement.
-struct Person {
+struct Person<'a> {
     id: u32,
-    label: String,
+    label: Label<'a>,
     feet: [f32; 3],
     eyes: [f32; 3],
     /// Where it looks, horizontal unit vector (game space): the body's facing.
@@ -335,7 +356,7 @@ fn puppet_light(
     pip.filter(|_| lit.is_some_and(|l| l.contains(&id))).map(|(radius, lum)| (chest, radius, lum))
 }
 
-impl Person {
+impl Person<'_> {
     fn chest(&self) -> [f32; 3] {
         let h = self.eyes[2] - self.feet[2];
         [self.feet[0], self.feet[1], self.feet[2] + h * CHEST]
@@ -344,6 +365,63 @@ impl Person {
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+// Read only positions, headings and eligibility here. Keep the order of
+// pairs_within (lower index first, then the reverse) even across workers.
+// The player's distant targets still come last, for GetLineOfSight
+// [observed: 6,682 units, capture detection-1 det2].
+fn phase_pairs(
+    feet: &[[f32; 3]],
+    active: &[bool],
+    spaces: &[Option<FormId>],
+    reach: f32,
+    player_unseen: bool,
+    in_cone: impl Fn(usize, usize) -> bool + Sync,
+    shared: bool,
+) -> Vec<(usize, usize, f32, bool)> {
+    let apart = |i: usize, j: usize| matches!((spaces[i], spaces[j]), (Some(a), Some(b)) if a != b);
+    let near = |j: usize| distance(feet[0], feet[j]) <= reach;
+    let far = (1..feet.len()).filter(|&j| !near(j)).map(|j| (0, j));
+    if !shared {
+        return fnv_game::sight::pairs_within(feet, reach).into_iter()
+            .flat_map(|(a, b)| [(a, b), (b, a)])
+            .chain(far)
+            .filter(|&(i, j)| (j != 0 || !player_unseen) && active[i] && !apart(i, j))
+            .map(|(i, j)| (i, j, distance(feet[i], feet[j]), in_cone(i, j)))
+            .collect();
+    }
+
+    let rows: Vec<usize> = (0..feet.len()).collect();
+    let parts = rows.par_chunk_map(ComputeTaskPool::get(), 16, |_, rows| {
+        let mut pairs = Vec::new();
+        for &i in rows {
+            for j in i + 1..feet.len() {
+                let reverse = active[j] && (i != 0 || !player_unseen);
+                if (!active[i] && !reverse) || apart(i, j) {
+                    continue;
+                }
+                let d = distance(feet[i], feet[j]);
+                if d <= reach {
+                    if active[i] {
+                        pairs.push((i, j, d, in_cone(i, j)));
+                    }
+                    if reverse {
+                        pairs.push((j, i, d, in_cone(j, i)));
+                    }
+                }
+            }
+        }
+        pairs
+    });
+    let mut ordered = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for part in parts {
+        ordered.extend(part);
+    }
+    if active.first() == Some(&true) {
+        ordered.extend(far.filter(|&(i, j)| !apart(i, j)).map(|(i, j)| (i, j, distance(feet[i], feet[j]), in_cone(i, j))));
+    }
+    ordered
 }
 
 /// A light's strength for the light level: its brightest channel, 0–1 (the original's
@@ -617,6 +695,35 @@ fn sight_check() -> bool {
 /// [`RAY_CHUNK`] [engineering choice: fewer are cheaper on this thread].
 const PARALLEL_RAYS: usize = 32;
 const RAY_CHUNK: usize = 16;
+/// [design] Cast up to `MAIN_RAYS` locally if recent costs put the group within this time.
+const SMALL_GROUP: std::time::Duration = std::time::Duration::from_micros(250);
+const MAIN_RAYS: usize = 128;
+
+/// Whether groups past [`PARALLEL_RAYS`] may be cast on this thread (`NVF_SIGHT_ON_MAIN=0`: no).
+fn sight_on_main() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_SIGHT_ON_MAIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether `rays` qualify for local casting before the three-way split, one taking `line_ns`
+/// nanoseconds here lately (0: not known yet).
+fn cast_here(rays: usize, line_ns: f32) -> bool {
+    rays < PARALLEL_RAYS || (rays <= MAIN_RAYS && line_ns > 0.0 && rays as f32 * line_ns <= SMALL_GROUP.as_nanos() as f32)
+}
+
+// For a substantial group that would stay here, give two helpers a
+// chance to join. Three pieces keep each near a third of the estimate
+// (about 32–83 microseconds). Leave the large groups' finer split alone.
+fn sight_chunk(rays: usize, line_ns: f32, share_medium: bool) -> Option<usize> {
+    if !cast_here(rays, line_ns) {
+        Some(RAY_CHUNK)
+    } else if share_medium && rays >= 64 && rays as f32 * line_ns >= 96_000.0 {
+        Some(rays.div_ceil(3))
+    } else {
+        None
+    }
+}
+
 /// Pairs whose hostility is worked out on the compute pool before a measurement's pairs
 /// (`Game::round_hostility`): from this many, in chunks of [`HOSTILITY_CHUNK`]
 /// [engineering choice: the first hostility check of ~11,000 pairs was 10-14 ms of a
@@ -624,10 +731,34 @@ const RAY_CHUNK: usize = 16;
 const PARALLEL_HOSTILITY: usize = 256;
 const HOSTILITY_CHUNK: usize = 256;
 
+/// `Game::round_hostility` of every pair of `asks` it can say it for.
+fn hostilities(g: &fnv_game::game::Game, asks: &[(FormId, FormId)]) -> Vec<((FormId, FormId), bool)> {
+    static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let batch = (asks.len() >= PARALLEL_HOSTILITY && *BATCH.get_or_init(|| std::env::var("NVF_DETECTION_FIGHTERS").map_or(true, |v| v.trim() != "0")))
+        .then(|| fnv_game::awareness::HostilityBatch::new(g));
+    let answer = |chunk: &[(FormId, FormId)]| {
+        chunk.iter().filter_map(|&(a, b)| {
+            let h = match &batch {
+                Some(batch) => batch.answer(a, b),
+                None => g.round_hostility(a, b),
+            };
+            h.map(|h| ((a, b), h))
+        }).collect::<Vec<_>>()
+    };
+    if asks.len() < PARALLEL_HOSTILITY {
+        return answer(asks);
+    }
+    asks.par_chunk_map(ComputeTaskPool::get(), HOSTILITY_CHUNK, |_, chunk| answer(chunk)).into_iter().flatten().collect()
+}
+
 /// [`clear_sight`] for every (from, to) of `rays`, in order; the rays are cast on the
 /// compute pool at once (the queries are read-only). A 50-a-side battle asked some
 /// 20,000 lines of sight a measurement [observed: CPU profile, 2026-10-23].
 fn clear_sights(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mut SightCounts) -> Vec<bool> {
+    clear_sights_with(phys, rays, counts, sight_on_main())
+}
+
+fn clear_sights_with(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mut SightCounts, local: bool) -> Vec<bool> {
     let filters = SightFilters::of(phys);
     let q = phys.world.queries();
     let check = sight_check();
@@ -645,7 +776,28 @@ fn clear_sights(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mu
             .collect();
         (out, cast, old_cast, differ)
     };
-    let parts = if rays.len() < PARALLEL_RAYS { vec![one(rays)] } else { rays.par_chunk_map(ComputeTaskPool::get(), RAY_CHUNK, |_, chunk| one(chunk)) };
+    if rays.is_empty() {
+        return Vec::new();
+    }
+    static MEDIUM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let line_ns = if local { counts.line_ns } else { 0.0 };
+    let chunk = sight_chunk(rays.len(), line_ns, *MEDIUM.get_or_init(|| std::env::var("NVF_SIGHT_THIRDS").map_or(true, |v| v.trim() != "0")));
+    let began = std::time::Instant::now();
+    let parts = match chunk {
+        Some(len) => rays.par_chunk_map(ComputeTaskPool::get(), len, |_, chunk| one(chunk)),
+        None => vec![one(rays)],
+    };
+    let took = began.elapsed();
+    if chunk.is_none() {
+        // Lately: an eighth of each new group's cost a line, so that one interrupted by
+        // another program does not send the next ones to the pool.
+        let line = took.as_nanos() as f32 / rays.len() as f32;
+        counts.line_ns = if counts.line_ns > 0.0 { counts.line_ns + (line - counts.line_ns) / 8.0 } else { line };
+        counts.here[usize::from(rays.len() >= PARALLEL_RAYS)] += 1;
+    } else {
+        counts.pooled += 1;
+        counts.pooled_longest = counts.pooled_longest.max(took);
+    }
     let mut out = Vec::with_capacity(rays.len());
     for (o, cast, old_cast, differ) in parts {
         out.extend(o);
@@ -680,6 +832,12 @@ struct SightCounts {
     deferred: usize,
     deferred_new: usize,
     over_budget: usize,
+    /// Nanoseconds a line takes on this thread lately; groups cast here, those under
+    /// [`PARALLEL_RAYS`] and the larger ones, and on the pool, and the longest of those.
+    line_ns: f32,
+    here: [usize; 2],
+    pooled: usize,
+    pooled_longest: std::time::Duration,
 }
 
 /// Two points as bits, the same whichever comes first: the key of a line of sight that
@@ -826,6 +984,19 @@ impl KeptSight {
 struct KeptSights {
     at: f32,
     sights: HashMap<(u32, u32, bool), KeptSight>,
+}
+
+fn phase_budget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_DETECTION_PHASE_BUDGET").map_or(true, |v| v.trim() != "0"))
+}
+
+// Only the prefix is cast. Break ties by the original pair index so even
+// opposite rays sharing an answer have the same first asker as a stable sort.
+// The rest just copy their own old answer, independently of each other.
+fn order_casts<T, K: Ord>(cast: &mut [T], limit: usize, key: impl Fn(&T) -> K) {
+    let (chosen, _, _) = cast.select_nth_unstable_by_key(limit, &key);
+    chosen.sort_unstable_by_key(key);
 }
 
 /// A band change: detector and target (indices into the people), distance, the band
@@ -1047,7 +1218,7 @@ fn measure(
     });
     people.push(Person {
         id: FormId::PLAYER_REF.0,
-        label: "the player".into(),
+        label: Label::Player,
         feet: player.feet,
         eyes: player.eye(),
         forward: [player.heading.sin(), player.heading.cos()],
@@ -1077,13 +1248,10 @@ fn measure(
         let flat = Vec2::new(ahead.x, ahead.y).normalize_or_zero();
         let scale = g.affine().transform_vector3(Vec3::Z).length().max(0.1);
         let speed = motion(rig.reference, feet, &mut state.last);
-        // "Actor 0010634A EasyPete" → "EasyPete 0010634A".
-        let edid = name.and_then(|n| n.as_str().split_whitespace().nth(2)).unwrap_or("");
-        let label = format!("{edid} {:08X}", rig.reference).trim().to_string();
         let eyes = eyes_of(phys.as_deref(), rig.reference, feet, EYE_HEIGHT * scale);
         people.push(Person {
             id: rig.reference,
-            label,
+            label: Label::Actor(name, rig.reference),
             feet,
             eyes,
             forward: [flat.x, flat.y],
@@ -1201,8 +1369,6 @@ fn measure(
     // after a slow frame every pair would read as never measured and be out of sight.
     let fresh = now - kept_all.at <= INTERVAL * 1.5;
     let last_answers = kept_all.sights;
-    let empty = HashMap::new();
-    let kept_before = if fresh { &last_answers } else { &empty };
     let mut kept_now: HashMap<(u32, u32, bool), KeptSight> = HashMap::new();
     let check = sight_check();
     let world = world.as_deref();
@@ -1213,7 +1379,7 @@ fn measure(
     let mut raised = [0usize; 3];
     let hits = std::mem::take(&mut state.hits);
     let (mut events, mut hurt) = (0, 0);
-    let mut heard: Vec<(String, DetectionEvent, f64, f32)> = Vec::new();
+    let mut heard: Vec<Heard> = Vec::new();
     let player_shot = shots.get(&FormId::PLAYER_REF.0).copied().unwrap_or(0.0);
     let mut player_noise = 0.0;
     let mut player_cover = 0.0;
@@ -1239,12 +1405,6 @@ fn measure(
         // Every two within reach of each other, both ways; the player detects too.
         let feet: Vec<[f32; 3]> = people.iter().map(|p| p.feet).collect();
         let near_player: Vec<bool> = feet.iter().map(|f| distance(*f, player.feet) <= reach).collect();
-        let within = fnv_game::sight::pairs_within(&feet, reach);
-        // The player sees every drawn actor, whatever the distance (out of reach it is
-        // hidden): player.GetLineOfSight Ringo read 1 at 6,682 units [observed: capture
-        // detection-1 det2, 2026-10-17].
-        let beyond: Vec<(usize, usize)> = (1..people.len()).filter(|&j| !near_player[j]).map(|j| (0, j)).collect();
-        let ordered = within.into_iter().flat_map(|(a, b)| [(a, b), (b, a)]).chain(beyond);
         // SetAllVisible this frame: NPCs skip the line-of-sight rays and see what they
         // look at [documented: GECK wiki SetAllVisible]; the player's sight is the
         // camera's and keeps its rays [hypothesis].
@@ -1254,12 +1414,14 @@ fn measure(
         // (`Game::begin_detection_round`).
         g.begin_detection_round();
         let player_unseen = unseen() || g.toggles.detection_off;
-        let ai_off: Vec<bool> = people.iter().enumerate().map(|(i, p)| i != 0 && g.ai_off(FormId(p.id))).collect();
+        let active: Vec<_> = people.iter().enumerate().map(|(i, p)| i == 0 || !g.ai_off(FormId(p.id))).collect();
         // Two in different spaces are in no pair: one was moved this frame and its body is
         // still drawn where it was (`Game::apart`, #8204).
         let spaces: Vec<Option<FormId>> = people.iter().map(|p| g.space_of(FormId(p.id))).collect();
-        let apart = |i: usize, j: usize| matches!((spaces[i], spaces[j]), (Some(a), Some(b)) if a != b);
-        let ordered: Vec<(usize, usize)> = ordered.filter(|&(i, j)| !(j == 0 && player_unseen) && !ai_off[i] && !apart(i, j)).collect();
+        static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let shared = people.len() >= 96 && *SHARED.get_or_init(|| std::env::var("NVF_DETECTION_ROWS").map_or(true, |v| v.trim() != "0"));
+        let in_cone = |i: usize, j: usize| in_view(people[i].view, people[i].forward, people[j].chest(), half_field);
+        let ordered = phase_pairs(&feet, &active, &spaces, reach, player_unseen, in_cone, shared);
         // Who would attack whom, for every pair an NPC measures, worked out at once on the
         // compute pool and kept for the round (`Game::round_hostility`): nothing the pairs
         // do below changes what it reads, so each pair gets the answer it would have
@@ -1268,11 +1430,8 @@ fn measure(
             let _span = info_span!("detection::hostility").entered();
             let ids: Vec<FormId> = people.iter().map(|p| FormId(p.id)).collect();
             g.prepare_round_hostility(&ids);
-            let asks: Vec<(FormId, FormId)> = ordered.iter().filter(|&&(i, _)| i != 0).map(|&(i, j)| (FormId(people[i].id), FormId(people[j].id))).collect();
-            let shared: &fnv_game::game::Game = g;
-            let answer = |chunk: &[(FormId, FormId)]| chunk.iter().filter_map(|&(a, b)| shared.round_hostility(a, b).map(|h| ((a, b), h))).collect::<Vec<_>>();
-            let answers: Vec<((FormId, FormId), bool)> =
-                if asks.len() < PARALLEL_HOSTILITY { answer(&asks) } else { asks.par_chunk_map(ComputeTaskPool::get(), HOSTILITY_CHUNK, |_, chunk| answer(chunk)).into_iter().flatten().collect() };
+            let asks: Vec<(FormId, FormId)> = ordered.iter().filter(|&&(i, ..)| i != 0).map(|&(i, j, ..)| (FormId(people[i].id), FormId(people[j].id))).collect();
+            let answers = hostilities(g, &asks);
             g.keep_round_hostility(answers);
         }
         // The lines of sight, cast at once (`sights`): the detector's eyes to the target's
@@ -1289,7 +1448,7 @@ fn measure(
                 None => [None, None],
             })
             .collect();
-        let first: Vec<bool> = ordered.iter().map(|&(i, j)| uncapped(i, j, &ids, &fights)).collect();
+        let first: Vec<bool> = ordered.iter().map(|&(i, j, ..)| uncapped(i, j, &ids, &fights)).collect();
         let mut budget = SIGHT_BUDGET;
         let mut look = |asked: Vec<(usize, [f32; 3], bool)>, answers: &mut Vec<bool>| {
             let mut cast = Vec::new();
@@ -1298,7 +1457,8 @@ fn measure(
                 let (d, t) = (&people[ordered[k].0], &people[ordered[k].1]);
                 let key = (d.id, t.id, camera);
                 let (chest, eyes) = (t.chest(), t.eyes);
-                match kept_before.get(&key).filter(|s| s.still(from, chest, eyes)) {
+                let previous = last_answers.get(&key);
+                match previous.filter(|_| fresh).filter(|s| s.still(from, chest, eyes)) {
                     Some(s) if !check => {
                         answers[k] = s.clear;
                         counts.kept += 1;
@@ -1308,7 +1468,7 @@ fn measure(
                         if let Some(s) = kept {
                             would.push((k, s.clear));
                         }
-                        cast.push((k, from, key, chest, eyes));
+                        cast.push((k, from, key, chest, eyes, previous));
                     }
                 }
             }
@@ -1318,10 +1478,17 @@ fn measure(
             let firsts = cast.iter().filter(|c| first[c.0]).count();
             if cast.len() > budget.max(firsts) {
                 counts.over_budget += 1;
-                let age = |key: &(u32, u32, bool)| last_answers.get(key).map_or(u32::MAX, |s| s.age);
-                cast.sort_by_key(|&(k, _, key, ..)| (!first[k], std::cmp::Reverse(age(&key))));
-                for (k, _, key, ..) in cast.split_off(budget.max(firsts)) {
-                    match last_answers.get(&key) {
+                let limit = budget.max(firsts);
+                if phase_budget() {
+                    order_casts(&mut cast, limit, |&(k, _, _, _, _, old)| {
+                        (!first[k], std::cmp::Reverse(old.map_or(u32::MAX, |s| s.age)), k)
+                    });
+                } else {
+                    let age = |key: &(u32, u32, bool)| last_answers.get(key).map_or(u32::MAX, |s| s.age);
+                    cast.sort_by_cached_key(|&(k, _, key, ..)| (!first[k], std::cmp::Reverse(age(&key))));
+                }
+                for (k, _, key, _, _, old) in cast.drain(limit..) {
+                    match old {
                         Some(s) => {
                             answers[k] = s.clear;
                             kept_now.insert(key, KeptSight { cast: false, age: s.age.saturating_add(1), ..*s });
@@ -1335,8 +1502,8 @@ fn measure(
                 }
             }
             budget = budget.saturating_sub(cast.len());
-            let asks: Vec<_> = cast.iter().map(|&(_, from, _, chest, eyes)| (from, [chest, eyes])).collect();
-            for (&(k, from, key, chest, eyes), clear) in cast.iter().zip(sights(phys.as_deref_mut(), land, world, exterior, &asks, &mut counts)) {
+            let asks: Vec<_> = cast.iter().map(|&(_, from, _, chest, eyes, _)| (from, [chest, eyes])).collect();
+            for (&(k, from, key, chest, eyes, _), clear) in cast.iter().zip(sights(phys.as_deref_mut(), land, world, exterior, &asks, &mut counts)) {
                 answers[k] = clear;
                 kept_now.insert(key, KeptSight { from, chest, eyes, clear, cast: true, age: 0 });
             }
@@ -1357,19 +1524,17 @@ fn measure(
         // The bodies the camera sees: player.GetLineOfSight on a dead actor (#3232).
         let seen = bodies_seen(people[0].camera, half_field, &bodies, |asks| sights(phys.as_deref_mut(), land, world, exterior, asks, &mut counts));
         g.set_camera_sights(seen);
-        for (k, &(i, j)) in ordered.iter().enumerate() {
+        for (k, &(i, j, dist, in_view)) in ordered.iter().enumerate() {
             let (d, t) = (&people[i], &people[j]);
             let by_player = i == 0;
             let aware = g.awareness.get(FormId(d.id));
             let alert = aware.is_some_and(|a| a.state.in_combat());
             let in_combat_with_someone_else = in_combat_with_someone_else(aware, FormId(t.id));
-            let dist = distance(d.feet, t.feet);
-            let target = t.chest();
             let sit = Situation {
                 distance: dist as f64,
                 exterior,
                 line_of_sight: eye_sight[k],
-                in_view: in_view(d.view, d.forward, target, half_field),
+                in_view,
                 light: light[j],
                 moving: t.moving,
                 running: t.running,
@@ -1431,12 +1596,19 @@ fn measure(
         let evs: Vec<DetectionEvent> = g.take_detection_events().into_iter().filter(|ev| !((unseen() || g.toggles.detection_off) && ev.owner == FormId::PLAYER_REF)).collect();
         // Actors hear events; the player (first) does not take part, nor actors with
         // their AI off (SetActorsAI 0: no detection [documented: GECK wiki SetActorsAI]).
-        let mut hearers: Vec<(usize, usize, f32)> = Vec::new();
+        // Nor does anyone who would not act on the owner's noise: in a battle that is nearly
+        // everybody, and each would get a ray for every shot. The pair's detection inputs are
+        // read for them all the same: a reference first read then rolls what it carries, and
+        // the random numbers after it must not depend on who is left out here.
+        let mut hearers: Vec<(usize, usize, f32, fnv_game::detection::Pair)> = Vec::new();
         for (e, ev) in evs.iter().enumerate() {
             for (i, d) in people.iter().enumerate().skip(1) {
                 let dist = distance(d.feet, ev.at);
-                if !ai_off[i] && FormId(d.id) != ev.owner && dist <= reach {
-                    hearers.push((e, i, dist));
+                if active[i] && FormId(d.id) != ev.owner && dist <= reach {
+                    let pair = g.detection_pair(FormId(d.id), ev.owner);
+                    if g.may_act_on_event(FormId(d.id), ev.owner) {
+                        hearers.push((e, i, dist, pair));
+                    }
                 }
             }
         }
@@ -1446,7 +1618,7 @@ fn measure(
         for (l, &(at, by)) in landings.iter().enumerate().filter(|(_, l)| !(player_unseen && l.1 == FormId::PLAYER_REF.0)) {
             for (i, d) in people.iter().enumerate().skip(1) {
                 let dist = distance(d.feet, at).min(distance(d.chest(), at));
-                if !ai_off[i] && d.id != by && dist <= SHOT_LANDS_BESIDE {
+                if active[i] && d.id != by && dist <= SHOT_LANDS_BESIDE {
                     beside.push((l, i, dist));
                 }
             }
@@ -1454,10 +1626,10 @@ fn measure(
         let asks: Vec<_> = beside.iter().map(|&(l, i, _)| (people[i].eyes, [landings[l].0, landings[l].0])).collect();
         let in_view_of = sights(phys.as_deref_mut(), land, world, exterior, &asks, &mut counts);
         beside = beside.into_iter().zip(in_view_of).filter_map(|(b, clear)| clear.then_some(b)).collect();
-        let asks: Vec<_> = hearers.iter().map(|&(e, i, _)| (people[i].eyes, [evs[e].at, evs[e].at])).collect();
+        let asks: Vec<_> = hearers.iter().map(|&(e, i, ..)| (people[i].eyes, [evs[e].at, evs[e].at])).collect();
         let heard_sight = sights(phys.take(), land, world, exterior, &asks, &mut counts);
         events += evs.len();
-        for (&(e, i, dist), clear) in hearers.iter().zip(heard_sight) {
+        for (&(e, i, dist, pair), clear) in hearers.iter().zip(heard_sight) {
             let (ev, d) = (evs[e], &people[i]);
             {
                 let sit = Situation {
@@ -1473,9 +1645,9 @@ fn measure(
                     detector_asleep: g.asleep(FormId(d.id)),
                     ..Default::default()
                 };
-                let det = g.measure_event(&settings, FormId(d.id), &ev, &sit);
+                let det = g.measure_event_pair(&settings, FormId(d.id), &ev, &sit, &pair);
                 if g.hear_event(FormId(d.id), &ev, &det) {
-                    heard.push((d.label.clone(), ev, det.value, dist));
+                    heard.push((i, e, ev, det.value, dist));
                 }
             }
         }
@@ -1499,7 +1671,7 @@ fn measure(
             }
         }
         // Allies that see one of their own fighting take up the fight (Assistance).
-        g.call_allies();
+        g.call_allies_asking(hostilities);
         g.settle_awareness();
         // Who started fighting alarms its comrades near it (`fnv_game::combat_group`); only those measured here: drawn (the loaded area).
         let near: std::collections::BTreeMap<FormId, [f32; 3]> = people.iter().map(|p| (FormId(p.id), p.feet)).collect();
@@ -1561,7 +1733,8 @@ fn measure(
     st.most_pairs = st.most_pairs.max(pairs);
     for (i, j, dist, before, det, sight) in changes {
         let (d, t) = (&people[i], &people[j]);
-        let line = format!(
+        // Written out only for a line that is logged: those between two actors are most often not.
+        let line = || format!(
             "detection: {} → {}: {} → {} (value {:.1}: sound {:.1}, visual {:.1}, skills {:.1} against {:.1}; {:.0} units, {}, light {:.0}{}{})",
             d.label,
             t.label,
@@ -1587,16 +1760,16 @@ fn measure(
         let k = det.band as usize;
         if j == 0 {
             st.player_changes[k] += 1;
-            info!("{line}");
+            info!("{}", line());
         } else if i == 0 {
             st.own_changes[k] += 1;
             if det.band == Band::Detected {
                 st.player_saw.insert(t.id);
             }
-            debug!("{line}");
+            debug!("{}", line());
         } else {
             st.actor_changes[k] += 1;
-            debug!("{line}");
+            debug!("{}", line());
         }
     }
     log_alerts(st, &people, &alert_changes, &barks, &heard, events, hurt);
@@ -1661,7 +1834,7 @@ fn combat_holders_text(g: &fnv_game::Game) -> String {
 
 /// The log line of a fighter's knowledge of a foe it does not detect (#9215).
 fn hold_line(people: &[Person], h: &HoldChange) -> String {
-    let label = |id: FormId| people.iter().find(|p| p.id == id.0).map_or_else(|| format!("{:08X}", id.0), |p| p.label.clone());
+    let label = |id: FormId| people.iter().find(|p| p.id == id.0).map_or_else(|| format!("{:08X}", id.0), |p| p.label.to_string());
     let (who, foe, after) = (label(h.actor), label(h.target), h.after);
     match h.hold {
         Hold::Keeps => format!("alert: {who} does not detect {foe} now, but knows of it"),
@@ -1672,14 +1845,26 @@ fn hold_line(people: &[Person], h: &HoldChange) -> String {
 
 type Bark = (&'static str, FormId, Option<FormId>);
 
+/// Who heard an event (index into the people), which of the round's events, the event, its
+/// detection value and how far it was.
+type Heard = (usize, usize, DetectionEvent, f64, f32);
+
 /// The `alert:` log lines and their counts.
-fn log_alerts(st: &mut Stats, people: &[Person], changes: &[(Change, Option<String>)], barks: &[Bark], heard: &[(String, DetectionEvent, f64, f32)], events: usize, hurt: usize) {
-    let label = |id: FormId| people.iter().find(|p| p.id == id.0).map_or_else(|| format!("{:08X}", id.0), |p| p.label.clone());
+fn log_alerts(st: &mut Stats, people: &[Person], changes: &[(Change, Option<String>)], barks: &[Bark], heard: &[Heard], events: usize, hurt: usize) {
+    let label = |id: FormId| people.iter().find(|p| p.id == id.0).map_or_else(|| format!("{:08X}", id.0), |p| p.label.to_string());
     st.events += events;
     st.events_heard += heard.len();
     st.hurt_alarms += hurt;
-    for (who, ev, value, dist) in heard {
-        info!("alert: {who} heard a {} event of {} (level {:.0}, value {value:.1}, {dist:.0} units away)", ev.kind.name(), label(ev.owner), ev.level);
+    // One line an event: a shot is heard by a dozen, and a battle has many shots.
+    for all in heard.chunk_by(|a, b| a.1 == b.1) {
+        let &(who, _, ev, value, dist) = &all[0];
+        let who = people[who].label;
+        let mut others = String::new();
+        for &(who, _, _, value, dist) in &all[1..] {
+            let who = people[who].label;
+            let _ = std::fmt::Write::write_fmt(&mut others, format_args!("; so did {who} (value {value:.1}, {dist:.0} units away)"));
+        }
+        info!("alert: {who} heard a {} event of {} (level {:.0}, value {value:.1}, {dist:.0} units away){others}", ev.kind.name(), label(ev.owner), ev.level);
     }
     for (c, why) in changes {
         *st.changes.entry((c.from, c.to)).or_default() += 1;
@@ -1791,6 +1976,86 @@ fn report(mut exit: MessageReader<AppExit>, state: Res<DetectionState>) {
 mod tests {
     use super::*;
     use fnv_game::sight::HALF_FIELD_OF_VIEW;
+
+    #[test]
+    fn the_budget_casts_the_same_prefix_even_with_ties_and_no_room() {
+        use std::cmp::Reverse;
+        let mut all: Vec<_> = (0u32..3072).map(|k| (!k.is_multiple_of(17), Reverse(if k.is_multiple_of(3) { u32::MAX } else { k % 5 }), k)).collect();
+        let mut expected = all.clone();
+        expected.sort_by_key(|&(later, age, _)| (later, age));
+        for limit in [0, 1, 128, 181, 512, 3071] {
+            order_casts(&mut all, limit, |&key| key);
+            assert_eq!(all[..limit], expected[..limit]);
+        }
+    }
+
+    #[test]
+    fn shared_rows_keep_the_pair_order_space_rules_and_distant_player_sights() {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let feet: Vec<_> = (0..132).map(|i| [(i * 10) as f32, 0.0, 0.0]).collect();
+        let spaces: Vec<_> = (0..132).map(|i| match i % 3 {
+            0 => None,
+            n => Some(FormId(n)),
+        }).collect();
+        for phases in [1, 4] {
+            for sub in 0..phases {
+                let active: Vec<_> = (0..132).map(|i| i % phases == sub && i != 5).collect();
+                for hidden in [false, true] {
+                    let pairs = |shared| phase_pairs(&feet, &active, &spaces, 200.0, hidden, |i, j| j > i, shared);
+                    assert_eq!(pairs(true), pairs(false));
+                }
+            }
+        }
+    }
+
+    /// Few lines of sight, or some more that take a quarter of a millisecond at most, are cast on
+    /// this thread; larger groups, and any of 32 or more before a line's cost is known, are not.
+    #[test]
+    fn small_groups_of_sight_lines_stay_on_this_thread() {
+        assert!(cast_here(1, 0.0) && cast_here(31, 90_000.0), "as before");
+        assert!(!cast_here(32, 0.0), "not known yet: as before");
+        assert!(cast_here(32, 2_000.0) && cast_here(125, 2_000.0) && !cast_here(126, 2_000.0));
+        assert!(!cast_here(129, 1.0), "never more than {MAIN_RAYS}");
+    }
+
+    #[test]
+    fn only_costly_local_groups_are_split_in_thirds() {
+        assert_eq!(sight_chunk(64, 1_499.0, true), None);
+        assert_eq!(sight_chunk(63, 2_000.0, true), None);
+        assert_eq!(sight_chunk(64, 1_500.0, false), None);
+        assert_eq!(sight_chunk(128, 2_000.0, true), Some(RAY_CHUNK));
+        assert_eq!(sight_chunk(128, 0.0, true), Some(RAY_CHUNK));
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        for n in [64, 100, 128] {
+            let len = sight_chunk(n, 1_500.0, true).unwrap();
+            let rays: Vec<_> = (0..n).collect();
+            let parts = rays.par_chunk_map(ComputeTaskPool::get(), len, |_, part| part.to_vec());
+            assert_eq!(parts.len(), 3);
+            assert_eq!(parts.concat(), rays);
+        }
+    }
+
+    /// Where a group is cast changes none of its answers.
+    #[test]
+    fn sight_lines_are_the_same_on_this_thread_and_on_the_pool() {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let mut phys = PhysState::default();
+        for i in (0..100).step_by(3) {
+            assert!(phys.world.add_static_box(0x100 + i, [i as f32 * 50.0, 200.0, 0.0], [10.0, 10.0, 60.0]));
+        }
+        let rays: Vec<_> = (0..100).map(|i| ([i as f32 * 50.0, 0.0, 0.0], [i as f32 * 50.0, 400.0, 0.0])).collect();
+        let mut pool = SightCounts::default();
+        let on_pool = clear_sights_with(&mut phys, &rays, &mut pool, true);
+        assert_eq!((pool.pooled, pool.here), (1, [0; 2]));
+        let mut main = SightCounts { line_ns: 1.0, ..Default::default() };
+        let on_main = clear_sights_with(&mut phys, &rays, &mut main, true);
+        assert_eq!((main.pooled, main.here), (0, [0, 1]));
+        assert_eq!(on_main, on_pool);
+        assert_eq!(on_main, (0..100).map(|i| i % 3 != 0).collect::<Vec<_>>());
+        assert_eq!(main.rays, pool.rays);
+        assert!(main.line_ns > 1.0, "learns what a line takes");
+        assert!(clear_sights_with(&mut phys, &[], &mut main, true).is_empty() && main.here == [0, 1], "no group at all");
+    }
 
     #[test]
     fn the_first_fighter_is_one_the_run_placed() {
