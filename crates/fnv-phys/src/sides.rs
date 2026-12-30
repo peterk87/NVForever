@@ -195,11 +195,6 @@ pub(crate) struct Met {
     pub(crate) normal: Vector,
 }
 
-/// Every fixed thing.
-fn any(_: &Collider) -> bool {
-    true
-}
-
 /// Whether `com` lies over the points `on`, seen from above: inside the area they span or
 /// within `slack` of it.
 fn balanced(on: &[[Real; 2]], com: [Real; 2], slack: Real) -> bool {
@@ -243,6 +238,14 @@ impl PhysWorld {
     /// A loose body of a reference that these rules are for: dynamic, not a vehicle's.
     fn is_loose(&self, h: RigidBodyHandle) -> bool {
         self.w.bodies.get(h).is_some_and(|b| b.is_dynamic() && b.is_enabled() && matches!(Owner::decode(b.user_data), Some(Owner::Ref { .. }))) && !self.vehicle_bodies.contains_key(&h)
+    }
+
+    /// Whether the fixed thing `c` stops loose body `h`: all do, but a corpse at rest only what
+    /// its bodies have contacts with, so not the ash pile it left
+    /// ([`PhysWorld::set_ref_passes_ragdoll`]).
+    fn stops(&self, h: RigidBodyHandle, c: &Collider) -> bool {
+        let Some(&part) = c.parent().and_then(|b| self.ragdoll_of.get(&b)) else { return true };
+        self.ragdoll_body_meets(part, self.w.bodies.get(h).and_then(|b| Owner::decode(b.user_data)))
     }
 
     fn is_jointed(&self, h: RigidBodyHandle) -> bool {
@@ -290,6 +293,7 @@ impl PhysWorld {
     fn first_place(&self, h: RigidBodyHandle, at: &Pose) -> First {
         let Some(b) = self.w.bodies.get(h) else { return First::Free };
         let u = self.k;
+        let stops = |c: &Collider| self.stops(h, c);
         let (mut lift, mut over_something) = (0.0, false);
         for p in self.parts(h, at) {
             let c = &self.w.colliders[p.collider];
@@ -302,7 +306,7 @@ impl PhysWorld {
             let over = |z: Real| Vector::new(m.x, m.y, z);
             // Down from its top to its middle: a surface it is sunk into by more than half.
             let mut within = Vec::new();
-            let surface = self.met(c, over(top + 0.02 * u), m, &mut within, &any).map(|s| s.at.z);
+            let surface = self.met(c, over(top + 0.02 * u), m, &mut within, &stops).map(|s| s.at.z);
             // Or it lies in a solid: that one's top.
             let solid = (!within.is_empty()).then(|| {
                 let ray = Ray::new(over(top + MOST_UP * u), -Vector::Z);
@@ -312,7 +316,7 @@ impl PhysWorld {
                 (Some(None), _) => return First::Hold,
                 (Some(Some(z)), s) => Some(s.map_or(z, |s| s.max(z))),
                 (None, Some(z)) => Some(z),
-                (None, None) => self.met(c, over(top + JUST_UNDER * u), over(top), &mut Vec::new(), &any).filter(|_| self.met(c, m, over(bottom - JUST_UNDER * u), &mut Vec::new(), &any).is_none()).map(|s| s.at.z),
+                (None, None) => self.met(c, over(top + JUST_UNDER * u), over(top), &mut Vec::new(), &stops).filter(|_| self.met(c, m, over(bottom - JUST_UNDER * u), &mut Vec::new(), &stops).is_none()).map(|s| s.at.z),
             };
             if let Some(z) = on {
                 let up = z - bottom + CLEAR * u;
@@ -320,13 +324,13 @@ impl PhysWorld {
                     return First::Hold;
                 }
                 // Room for it there?
-                if self.met(c, over(z + 0.5 * CLEAR * u), over(top + up), &mut Vec::new(), &any).is_some() {
+                if self.met(c, over(z + 0.5 * CLEAR * u), over(top + up), &mut Vec::new(), &stops).is_some() {
                     return First::Hold;
                 }
                 lift = lift.max(up);
                 over_something = true;
             }
-            over_something |= !self.has_ground(m) || self.met(c, m, over(m.z - UNDER * u), &mut within, &any).is_some() || !within.is_empty();
+            over_something |= !self.has_ground(m) || self.met(c, m, over(m.z - UNDER * u), &mut within, &stops).is_some() || !within.is_empty();
         }
         if !over_something && !b.colliders().is_empty() {
             First::Hold
@@ -528,6 +532,7 @@ impl PhysWorld {
     fn keep_side(&mut self, h: RigidBodyHandle, before: Option<Pose>, watched: &mut Watched) {
         let u = self.k;
         let now = *self.w.bodies[h].position();
+        let stops = |c: &Collider| self.stops(h, c);
         let mut through = None;
         let anyway = self.steps.is_multiple_of(TESTED_ANYWAY);
         for p in &mut watched.parts {
@@ -536,7 +541,7 @@ impl PhysWorld {
                 continue;
             }
             let Some(c) = self.w.colliders.get(p.collider) else { continue };
-            if let Some(met) = self.met(c, p.last, to, &mut Vec::new(), &any) {
+            if let Some(met) = self.met(c, p.last, to, &mut Vec::new(), &stops) {
                 through = Some((*p, met));
                 break;
             }
@@ -574,7 +579,8 @@ impl PhysWorld {
         if out > 0.0 {
             to.translation += n * out;
             // Not through the next surface: between the two there is no room for it.
-            let blocked = |p: &Part| self.w.colliders.get(p.collider).is_some_and(|c| self.met(c, p.last, to * p.middle, &mut Vec::new(), &any).is_some());
+            let stops = |c: &Collider| self.stops(h, c);
+            let blocked = |p: &Part| self.w.colliders.get(p.collider).is_some_and(|c| self.met(c, p.last, to * p.middle, &mut Vec::new(), &stops).is_some());
             if watched.back >= MOVE_OUT && watched.parts.iter().any(blocked) {
                 self.hold_in_place(h, before.unwrap_or(now));
                 return;
@@ -599,7 +605,8 @@ impl PhysWorld {
         if watched.home.is_none() || self.w.bodies[h].linvel().z > -FALLS * u {
             return false;
         }
-        let nothing_under = |p: &Part| self.has_ground(p.last) && self.w.colliders.get(p.collider).is_none_or(|c| self.met(c, p.last, p.last - Vector::Z * (UNDER * u), &mut Vec::new(), &any).is_none());
+        let stops = |c: &Collider| self.stops(h, c);
+        let nothing_under = |p: &Part| self.has_ground(p.last) && self.w.colliders.get(p.collider).is_none_or(|c| self.met(c, p.last, p.last - Vector::Z * (UNDER * u), &mut Vec::new(), &stops).is_none());
         !watched.parts.is_empty() && watched.parts.iter().all(nothing_under)
     }
 

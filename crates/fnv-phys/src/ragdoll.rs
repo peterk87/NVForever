@@ -1462,6 +1462,12 @@ impl PhysWorld {
         moved
     }
 
+    /// Whether body `part` of a ragdoll (the actor and the body's number) has contacts with a
+    /// collider of the loose thing `other`, by the step's own filter.
+    pub(crate) fn ragdoll_body_meets(&self, part: (u32, u16), other: Option<Owner>) -> bool {
+        RagdollHooks { ragdolls: &self.ragdolls, of_body: &self.ragdoll_of, passes: &self.passes_ragdoll, reuse: false }.meets(part, other)
+    }
+
     /// Step with the ragdolls' contact filter.
     pub(crate) fn step_world(&mut self) {
         if self.ragdolls.is_empty() && self.gore.is_empty() {

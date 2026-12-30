@@ -387,6 +387,49 @@ fn a_pile_set_to_pass_its_corpse_drops_straight_to_the_ground() {
     assert!(end[2] > ground_z + 1.0 || slid > 1.0, "the corpse meets the pile: {start:?} to {end:?}");
 }
 
+/// Over each body of the figure lying at rest, a card that falls: where they lie after 5 s.
+/// `at_rest`: the corpse is held there by fixed bodies.
+fn cards_on_corpse(at_rest: bool, set: impl Fn(&mut PhysWorld, u32)) -> Vec<f32> {
+    let mut w = ground();
+    let (_, _, slept) = drop_figure(&mut w, 0x10, [100.0, 100.0, 6.0], 20.0);
+    assert!(slept && (!at_rest || w.set_ragdoll_at_rest(0x10)));
+    let card = CollisionObject {
+        node: None,
+        node_block: 0,
+        node_transform: Iso::IDENTITY,
+        body_transform: Iso::IDENTITY,
+        motion: Motion::Dynamic,
+        layer: layers::DEBRIS_SMALL,
+        mass: 5.0,
+        friction: 0.5,
+        restitution: 0.1,
+        shape: Shape::Box { half_extents: [3.0, 3.0, 1.0] }.into(),
+        shell: 0.0,
+        material: None,
+        wind: false,
+    };
+    let over: Vec<(u32, [f32; 3])> = (1..).zip(w.ragdoll_body_centers(0x10)).collect();
+    for &(form_id, [x, y, z]) in &over {
+        w.add_ref(&RefPose { form_id, position: [x, y, z + 20.0], rotation: ID, scale: 1.0 }, std::slice::from_ref(&card));
+        set(&mut w, form_id);
+    }
+    (0..300).for_each(|_| w.step());
+    over.iter().map(|&(id, _)| w.ref_bodies(id)[0].translation[2]).collect()
+}
+
+/// What is set to pass a corpse falls through it to the ground when that lies at rest, its
+/// bodies fixed, just as well: these are no surface to be kept on the side of.
+#[test]
+fn what_passes_its_corpse_passes_it_at_rest_too() {
+    for at_rest in [false, true] {
+        let on_it = cards_on_corpse(at_rest, |_, _| ());
+        let passed = cards_on_corpse(at_rest, |w, id| w.set_ref_passes_ragdoll(id, 0x10));
+        let ground = passed.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(passed.iter().all(|z| z - ground < 0.5), "on the ground: {passed:?}, at rest {at_rest}");
+        assert!(on_it.iter().any(|z| z - ground > 2.0), "the others lie on it: {on_it:?}");
+    }
+}
+
 #[test]
 fn removing_a_reference_forgets_its_pass() {
     let mut w = ground();
