@@ -71,7 +71,10 @@ original has no voice chat, and nothing here is read from it.
 - **Off by default.** Voice Chat starts off; with it off the microphone is never opened and nothing
   that arrives is played. [design]
 - **Capture** (`capture.rs`): `cpal`, already built for the sound output. The input devices are listed by
-  name, the default first; the saved name opens that device, else the default. Any sample format
+  name, the default first; the saved name opens that device, else the default. They are listed on a
+  thread of their own (`settings::refresh_devices`): at the start, when voice chat is switched on and
+  every 10 s while it is on, never by a frame, which would stand still for as long as the system
+  takes. Any sample format
   and any rate and channel count become 48 kHz mono 20 ms frames (`talk::Mono48`: averaging down,
   interpolating up). The stream lives on a thread of its own and hands frames over a bounded
   channel (12 frames); a frame the game is too slow to take is dropped. [design]

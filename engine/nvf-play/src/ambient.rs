@@ -18,7 +18,8 @@
 //!   nvforever for creatures' conscious and movement loops): played as a sound marker of
 //!   that sound at that place [design], following it as it moves.
 //! - Loops are decoded as they play (WAV or Ogg Vorbis, [`LayeredMusic`] with one file),
-//!   so a long one costs no more memory than its file. Placed loops are panned
+//!   so a long one costs no more memory than its file; the file is read and its decoder
+//!   opened off the main thread ([`stand`]). Placed loops are panned
 //!   ([`crate::sfx::Panned`], as the sound effects are, their gains eased over
 //!   [`crate::sfx::PAN_EASE`]), the background loop is not.
 //! - The Esc pause menu, a loading screen and the poker table (`nvf_minigames::poker`) hold the
@@ -48,7 +49,7 @@
 //! Switched off with the sound effects (`nvforever --no-sound`). An `ambient summary`
 //! line at the end.
 
-use crate::music::{cell_at, game_hour, AudioPlaces, LayeredMusic, Space};
+use crate::music::{cell_at, game_hour, AudioPlaces, LayeredMusic, Opening, Space, Stem};
 use crate::pause::Paused;
 use crate::player::Player;
 use crate::sfx::{distance_gain, folder_unlisted, heard_distance, heard_gain, heard_pan, one_shot_heard, resolve, static_gain, unpanned, OneShotNow, Out, Pan, Panned, PcmSound, Resolved, SecondListener, Sfx, SfxSettings, SoundSource};
@@ -125,6 +126,8 @@ pub struct Ambient {
     spaces: HashMap<u32, Option<u32>>,
     /// Loop files by archive path; `None`: not there.
     pub files: crate::file_bytes::FileBytes,
+    /// Loops whose decoders are being opened ([`stand`]).
+    coming: HashMap<LoopKey, Coming>,
     bed: Option<Bed>,
     beds_leaving: Vec<Bed>,
     pub loops_started: u32,
@@ -198,14 +201,83 @@ fn marker_grid(markers: &[SoundMarker], max_distance: impl Fn(u32) -> Option<f32
     }))
 }
 
-/// Whether `sound`'s file is still coming off the IO pool (asking starts the read): its
-/// loop starts on a later frame, and a missing file is not taken for one (#1993).
-fn file_pending(amb: &mut Ambient, sfx: &mut Sfx, vfs: &Arc<fnv_vfs::Vfs>, sound: u32) -> bool {
-    if folder_unlisted(sfx, FormId(sound)) {
-        return false;
+/// Which loop: the one at a place (a marker's or a source's key), or a background loop, by
+/// its sound.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum LoopKey {
+    Placed(u64),
+    Bed(u32),
+}
+
+/// A loop about to start.
+struct Coming {
+    sound: u32,
+    path: String,
+    /// Its file, once it is in, and the decoder being opened for it.
+    file: Option<(Arc<[u8]>, Opening)>,
+    /// Asked for this frame; one nothing asks for any more is let go of.
+    asked: bool,
+}
+
+/// What a loop to be started has.
+enum Stand {
+    /// Its file is being read or opened: asked again next frame.
+    Waiting,
+    /// No file, or one that cannot be played.
+    Nothing,
+    Ready(LoopFile),
+}
+
+/// A loop's file, its decoder open.
+struct LoopFile {
+    path: String,
+    bytes: Arc<[u8]>,
+    decoder: Stem,
+}
+
+/// Get what the loop `key` needs to play `sound`: its file is read (#1993) and its decoder
+/// opened ([`Opening`]) on the IO pool, so it starts some frames after it is first asked
+/// for.
+fn stand(amb: &mut Ambient, sfx: &mut Sfx, vfs: &Arc<fnv_vfs::Vfs>, key: LoopKey, sound: u32) -> Stand {
+    if amb.coming.get(&key).is_none_or(|c| c.sound != sound) {
+        // A folder of loops not listed yet (sfx's folder index): tried again next frame.
+        if folder_unlisted(sfx, FormId(sound)) {
+            return Stand::Waiting;
+        }
+        let Some(Resolved { name, path, .. }) = resolve(sfx, vfs, FormId(sound)) else { return Stand::Nothing };
+        // A loop the game's own record names and no archive has (`AMBLimestoneLP`, #2757)
+        // is no fault: said once at debug level, never read.
+        let known = amb.files.peek(&path);
+        if known.is_none() && crate::game_files::games_own(sound) && !vfs.exists(&path) {
+            crate::game_files::say_missing(true, &format!("ambient: {name}: {path}: not in the game's files"));
+            amb.files.mark_broken(path);
+            return Stand::Nothing;
+        }
+        if matches!(known, Some(None)) {
+            return Stand::Nothing;
+        }
+        amb.coming.insert(key, Coming { sound, path, file: None, asked: true });
     }
-    let Some(Resolved { path, .. }) = resolve(sfx, vfs, FormId(sound)) else { return false };
-    matches!(amb.files.fetch(&path, vfs, "ambient"), crate::file_bytes::Got::Pending)
+    let c = amb.coming.get_mut(&key).expect("put there if it was not");
+    c.asked = true;
+    if c.file.is_none() {
+        match amb.files.fetch(&c.path, vfs, "ambient") {
+            crate::file_bytes::Got::Pending => return Stand::Waiting,
+            crate::file_bytes::Got::Ready(None) => {
+                amb.coming.remove(&key);
+                return Stand::Nothing;
+            }
+            crate::file_bytes::Got::Ready(Some(bytes)) => c.file = Some((bytes.clone(), Opening::start(&bytes))),
+        }
+    }
+    let Some(decoder) = c.file.as_mut().and_then(|(_, o)| o.ready()) else { return Stand::Waiting };
+    let Some(Coming { path, file: Some((bytes, _)), .. }) = amb.coming.remove(&key) else { return Stand::Waiting };
+    if let Some(decoder) = decoder {
+        return Stand::Ready(LoopFile { path, bytes, decoder });
+    }
+    warn!("ambient: {}: {path}: not decoded", FormId(sound));
+    amb.files.mark_broken(path);
+    Stand::Nothing
 }
 
 /// Start a SOUN going round, silent; the record's static gain with it. With `pan` it
@@ -216,33 +288,16 @@ fn start_loop(
     amb: &mut Ambient,
     sfx: &mut Sfx,
     settings: &SfxSettings,
-    vfs: &Arc<fnv_vfs::Vfs>,
     assets: &mut Streams,
     sound: u32,
+    LoopFile { path, bytes, decoder }: LoopFile,
     pan: Option<Pan>,
     at: Option<[f32; 3]>,
     pipeline: Option<&mut crate::audio_decide::AudioPipeline>,
 ) -> Option<(Playing, f32)> {
-    // A folder of loops not listed yet (sfx's folder index): tried again next frame.
-    if folder_unlisted(sfx, FormId(sound)) {
-        return None;
-    }
-    let Resolved { s, name, path } = resolve(sfx, vfs, FormId(sound))?;
-    // A loop the game's own record names and no archive has (`AMBLimestoneLP`, #2757) is
-    // no fault: said once at debug level, never read.
-    if crate::game_files::games_own(sound) && amb.files.peek(&path).is_none() && !vfs.exists(&path) {
-        crate::game_files::say_missing(true, &format!("ambient: {name}: {path}: not in the game's files"));
-        amb.files.mark_broken(path);
-        return None;
-    }
-    // Read off the main thread (#1993): `file_pending` holds the start back until it is in.
-    let crate::file_bytes::Got::Ready(bytes) = amb.files.fetch(&path, vfs, "ambient") else { return None };
-    let bytes = bytes?;
-    let Some((music, level)) = LayeredMusic::single(bytes, true) else {
-        warn!("ambient: {name}: {path}: not decoded");
-        amb.files.mark_broken(path);
-        return None;
-    };
+    let s = sfx.forms.sounds.get(&FormId(sound)).cloned()?;
+    let name = s.edid.clone().unwrap_or_else(|| FormId(sound).to_string());
+    let (music, level) = LayeredMusic::opened(bytes, decoder, true);
     // Start at Random Position: somewhere in the file (audio.md §15.2).
     let music = if s.has("Start at Random Position") {
         amb.random_starts += 1;
@@ -379,6 +434,7 @@ fn play(
         }
         amb.busy_until.clear();
         amb.picks.clear();
+        amb.coming.clear();
         amb.space = Some(space);
     }
     let roll = !held && now >= amb.next_roll;
@@ -469,10 +525,8 @@ fn play(
             } else if !held {
                 // A 2D or 2D Radius sound is not panned (audio.md §15.6).
                 let pan = (!unpanned(s)).then(|| Pan::new(heard_pan(eye, player.heading, second.as_deref(), m.at)));
-                if file_pending(amb, sfx, &data.vfs, m.sound) {
-                    continue;
-                }
-                let Some((p, _)) = start_loop(&mut commands, amb, sfx, &settings, &data.vfs, &mut streams, m.sound, pan, Some(m.at), pipeline.as_deref_mut()) else { continue };
+                let Stand::Ready(file) = stand(amb, sfx, &data.vfs, LoopKey::Placed(m.key), m.sound) else { continue };
+                let Some((p, _)) = start_loop(&mut commands, amb, sfx, &settings, &mut streams, m.sound, file, pan, Some(m.at), pipeline.as_deref_mut()) else { continue };
                 if let (Some(pan), Some(o)) = (&p.pan, occlusion.as_deref_mut()) {
                     o.track(p.entity, pan, m.at);
                 }
@@ -542,6 +596,7 @@ fn play(
         places.forms.spaces.get(&space)?.loop_at(hour)
     });
     switch_bed(&mut commands, amb, sfx, &settings, &data.vfs, &mut streams, wanted, held, pipeline.as_deref_mut());
+    amb.coming.retain(|_, c| std::mem::take(&mut c.asked));
     let step = time.delta_secs() / BED_FADE;
     if let Some(b) = amb.bed.as_mut() {
         b.level = (b.level + step).min(1.0);
@@ -571,23 +626,28 @@ fn play(
 }
 
 /// The background loop of the cell becomes `wanted` (`None`: none), the last one fading
-/// out, unless the loops are `held`. A bed naming a folder waits for sfx's folder index,
-/// tried again each frame (it would be remembered as having no file otherwise).
+/// out, unless the loops are `held`. A bed whose folder is not listed yet, or whose file is
+/// still being read or opened, is tried again each frame (it would be remembered as having
+/// no file otherwise).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn switch_bed(commands: &mut Commands, amb: &mut Ambient, sfx: &mut Sfx, settings: &SfxSettings, vfs: &Arc<fnv_vfs::Vfs>, streams: &mut Streams, wanted: Option<u32>, held: bool, pipeline: Option<&mut crate::audio_decide::AudioPipeline>) {
-    // A bed whose file is still being read waits the same way (#1993).
-    let listing = wanted.is_some_and(|s| folder_unlisted(sfx, FormId(s)) || file_pending(amb, sfx, vfs, s));
-    if amb.bed.as_ref().map(|b| b.sound) != wanted && !held && !listing {
-        if let Some(old) = amb.bed.take() {
-            amb.beds_leaving.push(old);
-        }
-        if let Some(sound) = wanted {
-            let started = start_loop(commands, amb, sfx, settings, vfs, streams, sound, None, None, pipeline);
-            amb.beds_started += started.is_some() as u32;
-            // A sound without a file is remembered too, so it is not asked for again.
-            let gain = started.as_ref().map_or(0.0, |s| s.1);
-            amb.bed = Some(Bed { sound, playing: started.map(|s| s.0), level: 0.0, gain });
-        }
+    if amb.bed.as_ref().map(|b| b.sound) == wanted || held {
+        return;
+    }
+    let ready = match wanted.map(|sound| stand(amb, sfx, vfs, LoopKey::Bed(sound), sound)) {
+        Some(Stand::Waiting) => return,
+        Some(Stand::Ready(file)) => Some(file),
+        Some(Stand::Nothing) | None => None,
+    };
+    if let Some(old) = amb.bed.take() {
+        amb.beds_leaving.push(old);
+    }
+    if let Some(sound) = wanted {
+        let started = ready.and_then(|file| start_loop(commands, amb, sfx, settings, streams, sound, file, None, None, pipeline));
+        amb.beds_started += started.is_some() as u32;
+        // A sound without a file is remembered too, so it is not asked for again.
+        let gain = started.as_ref().map_or(0.0, |s| s.1);
+        amb.bed = Some(Bed { sound, playing: started.map(|s| s.0), level: 0.0, gain });
     }
 }
 

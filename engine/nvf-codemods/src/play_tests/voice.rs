@@ -256,7 +256,18 @@ end
         .game
         .speech
         .push(speech);
-    app.update();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        app.update();
+        if app.world().resource::<VoiceState>().started >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for async voice load"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     let snap = app
         .world()
@@ -265,13 +276,23 @@ end
     assert_eq!(snap.len(), 1, "expected one started voice sound");
     let reported_gain = snap[0].distance_gain;
 
-    let panned = app.world().resource::<Assets<Panned<AudioSource>>>();
-    let (_, asset) = panned
+    // The line's samples, unpacked where its file was read, or the file itself.
+    let world = app.world();
+    let samples = world
+        .resource::<Assets<Panned<PcmSound>>>()
         .iter()
         .next()
+        .map(|(_, asset)| &asset.pan);
+    let file = world
+        .resource::<Assets<Panned<AudioSource>>>()
+        .iter()
+        .next()
+        .map(|(_, asset)| &asset.pan);
+    let pan = samples
+        .or(file)
         .expect("expected spawned panned voice asset");
-    let pan_gains = asset.pan.get();
-    let mod_db = asset.pan.gain_db_eased().0;
+    let pan_gains = pan.get();
+    let mod_db = pan.gain_db_eased().0;
 
     let vs = app.world().resource::<VoiceState>();
     (reported_gain, pan_gains, mod_db, vs.started, vs.unheard)

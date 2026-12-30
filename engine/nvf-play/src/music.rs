@@ -79,13 +79,14 @@ use crate::{Location, PlayState, PlayWorld};
 use bevy::audio::{AudioSinkPlayback, ChannelCount, Decodable, Sample, SampleRate, Source};
 use crate::audio_out::{AddAudioSource, SoundCategory};
 use bevy::prelude::*;
+use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
 use fnv_combat::rng::SplitMix;
 use fnv_sim::FormId;
 use fnv_world::audio::{self, AudioForms, AudioMarker, MediaSetKind, SoundMarker};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How music behaves; insert before the play plugins to change the defaults.
@@ -134,7 +135,8 @@ pub fn game_hour(sim: &SimState) -> f32 {
     sim.world.calendar().map_or(12.0, |c| c.hour).rem_euclid(24.0)
 }
 
-type Stem = rodio::Decoder<Cursor<Arc<[u8]>>>;
+pub(crate) type Stem = rodio::Decoder<Cursor<Arc<[u8]>>>;
+type OpenStems = Vec<(usize, Option<Stem>)>;
 
 /// A panic opening a broken file (a WAV of rate 0) is that file's failure, not the game's
 /// (nvf_assets::guard); one of a rate or channels the mixer cannot take is not opened
@@ -146,12 +148,37 @@ fn open(bytes: &Arc<[u8]>) -> Option<Stem> {
         .filter(|d| crate::sfx::format_ok(d.channels().get(), d.sample_rate().get()).is_ok())
 }
 
+/// A file's decoder being opened on the IO pool.
+pub(crate) struct Opening(Task<Option<Stem>>);
+
+impl Opening {
+    pub(crate) fn start(bytes: &Arc<[u8]>) -> Opening {
+        let bytes = bytes.clone();
+        Opening::by(move || open(&bytes))
+    }
+
+    /// One opened by `open` (the radio's: at the point the station has got to).
+    pub(crate) fn by(open: impl FnOnce() -> Option<Stem> + Send + 'static) -> Opening {
+        Opening(IoTaskPool::get_or_init(TaskPool::default).spawn(async move { open() }))
+    }
+
+    /// The decoder once it is open (`Some(None)`: the file is not decoded); it is handed
+    /// over once.
+    pub(crate) fn ready(&mut self) -> Option<Option<Stem>> {
+        check_ready(&mut self.0)
+    }
+}
+
 /// Up to three music files of one format played in step, each at its own level, which
 /// the game changes while they play.
 #[derive(Asset, TypePath, Clone)]
 pub struct LayeredMusic {
     /// The files, each with the index of its level.
     stems: Vec<(usize, Arc<[u8]>)>,
+    /// The decoders opened to check the format. The first player takes
+    /// them at sample zero. Other players, clones and repeats open their
+    /// own streams. The audio callback never takes this lock.
+    first: Arc<Mutex<Option<OpenStems>>>,
     /// Linear gains as `f32` bits.
     levels: Arc<[AtomicU32; 3]>,
     channels: ChannelCount,
@@ -171,8 +198,15 @@ impl LayeredMusic {
     /// (the first of the three); `None` when it is not decoded.
     pub fn single(bytes: Arc<[u8]>, looping: bool) -> Option<(LayeredMusic, Arc<[AtomicU32; 3]>)> {
         let d = open(&bytes)?;
+        Some(LayeredMusic::opened(bytes, d, looping))
+    }
+
+    /// [`LayeredMusic::single`] of a file whose decoder is open already ([`Opening`]).
+    pub(crate) fn opened(bytes: Arc<[u8]>, d: Stem, looping: bool) -> (LayeredMusic, Arc<[AtomicU32; 3]>) {
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
-        Some((LayeredMusic { stems: vec![(0, bytes)], levels: levels.clone(), channels: d.channels(), rate: d.sample_rate(), looping, start: 0.0, shared: None }, levels))
+        let (channels, rate) = (d.channels(), d.sample_rate());
+        let first = Arc::new(Mutex::new(Some(vec![(0, Some(d))])));
+        (LayeredMusic { stems: vec![(0, bytes)], first, levels: levels.clone(), channels, rate, looping, start: 0.0, shared: None }, levels)
     }
 
     /// Start the first playing `part` (0 to 1) of the way into the first file.
@@ -183,13 +217,13 @@ impl LayeredMusic {
 
 pub struct LayeredDecoder {
     music: LayeredMusic,
-    stems: Vec<(usize, Option<Stem>)>,
+    stems: OpenStems,
 }
 
 impl LayeredDecoder {
     /// Open every file; one that no longer opens, or whose format differs from the
     /// first's, stays silent.
-    fn open(music: &LayeredMusic) -> Vec<(usize, Option<Stem>)> {
+    fn open(music: &LayeredMusic) -> OpenStems {
         music.stems.iter().map(|(k, b)| (*k, open(b).filter(|d| d.channels() == music.channels && d.sample_rate() == music.rate))).collect()
     }
 }
@@ -240,7 +274,8 @@ impl Decodable for LayeredMusic {
     type Decoder = LayeredDecoder;
 
     fn decoder(&self) -> LayeredDecoder {
-        let mut stems = LayeredDecoder::open(self);
+        let first = self.first.lock().expect("first play").take();
+        let mut stems = first.unwrap_or_else(|| LayeredDecoder::open(self));
         // A file whose length is not known starts at its start [design].
         let length = stems.first().and_then(|(_, s)| s.as_ref()).and_then(Source::total_duration);
         let shared = match (self.shared, length) {
@@ -455,6 +490,19 @@ pub fn incidental_wait(set: &audio::MediaSet, day: bool, r: f32) -> f32 {
     (lo + (hi - lo) * r) * INCIDENTAL_UNIT
 }
 
+/// How far a file of a track about to start is.
+enum Coming {
+    /// Being read ([`crate::file_bytes::FileBytes::fetch`]).
+    Read,
+    /// Read, its decoder being opened.
+    Open(Arc<[u8]>, Opening),
+    /// In: with its decoder (`None`: not decoded), or not to be read.
+    In(Option<(Arc<[u8]>, Option<Stem>)>),
+}
+
+/// A stem of a track about to start: its layer, its archive path and how far it is.
+type ComingStem = (usize, String, Coming);
+
 /// Music being played.
 struct Track {
     key: Key,
@@ -462,9 +510,9 @@ struct Track {
     /// `None`: no file of it could be played, or its files are still being read
     /// ([`Track::waiting`]).
     entity: Option<Entity>,
-    /// The stems still to come off the IO pool (layer, archive path) and whether it
-    /// loops: the track's sound starts when they are all in (#1993).
-    waiting: Option<(Vec<(usize, String)>, bool)>,
+    /// The stems still to come off the IO pool and whether the track loops: its sound
+    /// starts when they are all in (#1993).
+    waiting: Option<(Vec<ComingStem>, bool)>,
     levels: Arc<[AtomicU32; 3]>,
     /// How far each layer is faded in, 0–1.
     level: [f32; 3],
@@ -834,9 +882,9 @@ impl Music {
 
     /// Start what is wanted, silent, with its layers fading in, as the place's music or
     /// a battle loop (`Slot::Place`; the place's music is what the Pip-Boy radio turns
-    /// down) or as music a script asked for (`Slot::Script`). Its files are read off the
-    /// main thread (`FileBytes::fetch`); the sound starts once they are all in
-    /// ([`Music::finish`]), this frame when they were kept already.
+    /// down) or as music a script asked for (`Slot::Script`). Its files are read and their
+    /// decoders opened off the main thread (`FileBytes::fetch`, [`Opening`]); the sound
+    /// starts once they are all in ([`Music::finish`]).
     fn start(&mut self, commands: &mut Commands, vfs: &Arc<fnv_vfs::Vfs>, assets: &mut Assets<LayeredMusic>, w: &Wanted, now: f32, slot: Slot) -> Track {
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
         let mut paths = Vec::new();
@@ -851,7 +899,7 @@ impl Music {
             let Some(file) = file else { continue };
             let shared_seed = shared.map(|(_, _, seed)| seed ^ (u64::from(form) << 8) ^ k as u64);
             match self.file_path(vfs, file, own, shared_seed) {
-                Some(p) => paths.push((k, p)),
+                Some(p) => paths.push((k, p, Coming::Read)),
                 None => self.failed += 1,
             }
         }
@@ -882,28 +930,40 @@ impl Music {
     /// Start `t`'s sound if its files are all in (logging it started, with `layers`, or
     /// that none of its files can be played); else leave it waiting.
     fn finish(&mut self, commands: &mut Commands, vfs: &Arc<fnv_vfs::Vfs>, assets: &mut Assets<LayeredMusic>, t: &mut Track, layers: &str) {
-        let Some((paths, looping)) = t.waiting.as_ref() else { return };
+        let Some((paths, _)) = t.waiting.as_mut() else { return };
         // Every stem is asked for, so their reads run side by side.
-        let (mut got, mut waiting) = (Vec::new(), false);
-        for (k, p) in paths {
-            match self.files.fetch(p, vfs, "music") {
-                crate::file_bytes::Got::Pending => waiting = true,
-                crate::file_bytes::Got::Ready(b) => got.push((*k, p.clone(), b)),
+        let mut waiting = false;
+        for (_, p, coming) in paths {
+            if let Coming::Read = coming {
+                match self.files.fetch(p, vfs, "music") {
+                    crate::file_bytes::Got::Pending => {}
+                    crate::file_bytes::Got::Ready(None) => *coming = Coming::In(None),
+                    crate::file_bytes::Got::Ready(Some(b)) => {
+                        let opening = Opening::start(&b);
+                        *coming = Coming::Open(b, opening);
+                    }
+                }
             }
+            if let Coming::Open(bytes, opening) = coming {
+                if let Some(decoder) = opening.ready() {
+                    *coming = Coming::In(Some((bytes.clone(), decoder)));
+                }
+            }
+            waiting |= !matches!(coming, Coming::In(_));
         }
         if waiting {
             return;
         }
-        let looping = *looping;
-        t.waiting = None;
+        let Some((paths, looping)) = t.waiting.take() else { return };
         let mut stems: Vec<(usize, Arc<[u8]>)> = Vec::new();
+        let mut first_play = OpenStems::new();
         let mut format: Option<(ChannelCount, SampleRate)> = None;
-        for (k, path, bytes) in got {
-            let Some(bytes) = bytes else {
+        for (k, path, coming) in paths {
+            let Coming::In(Some((bytes, decoder))) = coming else {
                 self.failed += 1;
                 continue;
             };
-            match (open(&bytes).map(|d| (d.channels(), d.sample_rate())), format) {
+            match (decoder.as_ref().map(|d| (d.channels(), d.sample_rate())), format) {
                 (Some(f), None) => format = Some(f),
                 (Some(f), Some(first)) if f == first => {}
                 (f, _) => {
@@ -915,9 +975,11 @@ impl Music {
                 }
             }
             stems.push((k, bytes));
+            first_play.push((k, decoder));
         }
         t.entity = format.map(|(channels, rate)| {
-            let music = assets.add(LayeredMusic { stems, levels: t.levels.clone(), channels, rate, looping, start: 0.0, shared: t.shared_clock });
+            let first = Arc::new(Mutex::new(Some(first_play)));
+            let music = assets.add(LayeredMusic { stems, first, levels: t.levels.clone(), channels, rate, looping, start: 0.0, shared: t.shared_clock });
             commands.spawn((AudioPlayer::<LayeredMusic>(music), PlaybackSettings::DESPAWN, MusicSound, SoundCategory::Music)).id()
         });
         match t.entity {
@@ -2097,11 +2159,63 @@ mod tests {
     }
 
     #[test]
+    fn the_validated_stem_starts_one_player_and_clones_play_independently() {
+        let bytes = wav(&[8192, 16384, -8192, 0, 4096, -4096, 0, 16]);
+        for start in [0.0, 0.5] {
+            let (music, levels) = LayeredMusic::single(bytes.clone(), true).unwrap();
+            let music = music.starting_at(start);
+            let other = music.clone();
+            levels[0].store(1f32.to_bits(), Ordering::Relaxed);
+            assert!(music.first.lock().unwrap().is_some());
+            let mut a = music.decoder();
+            assert!(other.first.lock().unwrap().is_none());
+            let mut samples = vec![a.next().unwrap().to_bits()];
+            let b = other.decoder();
+            samples.extend(a.take(31).map(f32::to_bits));
+            assert_eq!(samples, b.take(32).map(f32::to_bits).collect::<Vec<_>>());
+            assert_eq!(samples, music.decoder().take(32).map(f32::to_bits).collect::<Vec<_>>());
+        }
+        assert!(LayeredMusic::single(Arc::from(&b"broken"[..]), false).is_none());
+    }
+
+    /// A set's stems are read and opened off the main thread; its sound starts when all
+    /// are in, with their decoders, without the one that is not decoded.
+    #[test]
+    fn a_set_starts_once_its_stems_are_open() {
+        use bevy::ecs::world::CommandQueue;
+        let dir = std::env::temp_dir().join(format!("nvf-music-stems-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("music")).unwrap();
+        for (name, bytes) in [("a.wav", &*wav(&[8192; 64])), ("b.wav", b"broken"), ("c.wav", &*wav(&[4096; 64]))] {
+            std::fs::write(dir.join("music").join(name), bytes).unwrap();
+        }
+        let vfs = Arc::new(fnv_vfs::Vfs::open(&dir, &[]).unwrap());
+        let mut w = wanted_type(&MusicType { form_id: 7, edid: None, file: Some("a.wav".into()), db: 1.0 }).unwrap();
+        w.files = ["a.wav", "b.wav", "c.wav"].map(|f| Some(f.to_string()));
+        let (world, mut queue) = (World::new(), CommandQueue::default());
+        let (mut music, mut assets) = (Music::default(), Assets::<LayeredMusic>::default());
+        let mut commands = Commands::new(&mut queue, &world);
+        let mut t = music.start(&mut commands, &vfs, &mut assets, &w, 0.0, Slot::Place);
+        assert!(t.entity.is_none() && t.waiting.is_some());
+        let since = std::time::Instant::now();
+        while t.waiting.is_some() {
+            assert!(since.elapsed().as_secs() < 20, "never in");
+            std::thread::sleep(Duration::from_millis(1));
+            music.finish(&mut commands, &vfs, &mut assets, &mut t, "");
+        }
+        assert!(t.entity.is_some());
+        assert_eq!(music.failed, 1);
+        let (_, sound) = assets.iter().next().unwrap();
+        assert_eq!(sound.stems.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [0, 2]);
+        assert!(sound.first.lock().unwrap().as_ref().unwrap().iter().all(|(_, d)| d.is_some()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn layers_are_mixed_in_step_and_loop() {
         let (a, b) = (wav(&[8192, 16384, -8192, 0]), wav(&[16384, 16384, 16384, 16384]));
         let first = open(&a).expect("the test's WAV decodes");
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(1f32.to_bits()), AtomicU32::new(0), AtomicU32::new(0.5f32.to_bits())]);
-        let music = LayeredMusic { stems: vec![(0, a), (2, b)], levels: levels.clone(), channels: first.channels(), rate: first.sample_rate(), looping: true, start: 0.0, shared: None };
+        let music = LayeredMusic { stems: vec![(0, a), (2, b)], first: Default::default(), levels: levels.clone(), channels: first.channels(), rate: first.sample_rate(), looping: true, start: 0.0, shared: None };
         let mut d = music.decoder();
         let got: Vec<f32> = (0..6).map(|_| d.next().unwrap()).collect();
         // The first file at full level and the third at half; then both from the start.

@@ -255,6 +255,10 @@ struct WaySearch {
     best: std::collections::HashMap<Place, usize>,
     /// The next arrival to go on from.
     next: usize,
+    /// The one target the search is for, when no other shares it: the dead ends beside the
+    /// way to it are passed over ([`DoorGraph::leads_on`]). A shared search looks into them,
+    /// as the next target asked for may be one.
+    only: Option<Place>,
 }
 
 #[derive(Debug)]
@@ -269,7 +273,7 @@ struct Arrival {
 
 impl WaySearch {
     fn new(starts: &[Place]) -> WaySearch {
-        let mut s = WaySearch { arrivals: Vec::new(), best: Default::default(), next: 0 };
+        let mut s = WaySearch { arrivals: Vec::new(), best: Default::default(), next: 0, only: None };
         for &place in starts {
             s.arrive(Arrival { place, doors: 0, locked: 0, from: None });
         }
@@ -301,6 +305,9 @@ impl WaySearch {
             for &(door, next) in graph.edges.get(&place).into_iter().flatten() {
                 let known = self.locked_to(next);
                 if known.is_some_and(|k| k <= locked) {
+                    continue;
+                }
+                if self.only.is_some_and(|only| !graph.leads_on(place, next, only)) {
                     continue;
                 }
                 let Some(lock) = test(door) else { continue };
@@ -382,9 +389,9 @@ impl DoorGraph {
         self.way(&[from], to, &door_test(world, destroyed, ignores_locks))
     }
 
-    /// One [`WaySearch`] from `starts` to `to`.
+    /// One [`WaySearch`] from `starts` to `to`, which passes over dead ends.
     fn way(&self, starts: &[Place], to: Place, test: DoorTest) -> Option<Vec<FormId>> {
-        WaySearch::new(starts).path_to(self, to, test)
+        WaySearch { only: Some(to), ..WaySearch::new(starts) }.path_to(self, to, test)
     }
 
     /// The door outdoors (standing in a worldspace) where the world map marks a target
@@ -415,6 +422,14 @@ impl DoorGraph {
     /// are the same place or no way leads there.
     pub fn first_door(&self, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<FormId> {
         self.path(world, destroyed, from, to, ignores_locks)?.first().copied()
+    }
+
+    /// Whether a way from `place` to `to` may go through `next`, whatever state the doors
+    /// are in: not through a place whose doors all lead back to `place`. Most of a
+    /// worldspace's interiors are such places, and to ask whether a door is there and
+    /// unlocked takes longer.
+    fn leads_on(&self, place: Place, next: Place, to: Place) -> bool {
+        next == to || self.edges.get(&next).is_some_and(|doors| doors.iter().any(|&(_, on)| on != place && on != next))
     }
 }
 
@@ -555,6 +570,44 @@ mod tests {
         assert_eq!(g.search_path(cave, cave, |_| true), Some(vec![]));
         assert_eq!(g.search_path(cave, upstairs, |d| d != FormId(0x111)), None);
         assert_eq!(g.search_path(cave, Place::Interior(FormId(999)), |_| true), None);
+    }
+
+    /// The ways are the ones a search finds that looks into every place, dead ends too, on
+    /// 300 graphs of doors drawn at random.
+    #[test]
+    fn dead_ends_change_no_way() {
+        let mut x = 11u32;
+        let mut below = |n: u32| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 16) % n
+        };
+        let (mut found, mut none) = (0, 0);
+        for graph in 0..300 {
+            let places: Vec<Place> = (0..4 + below(12)).map(|n| if n < 2 { Place::World(FormId(n)) } else { Place::Interior(FormId(n)) }).collect();
+            let mut g = DoorGraph::default();
+            for door in 0..below(3 * places.len() as u32) {
+                // Most lead out into the first and back, some only one way or to where they stand.
+                let inside = places[below(places.len() as u32) as usize];
+                let outside = if below(4) > 0 { places[0] } else { places[below(places.len() as u32) as usize] };
+                g.edges.entry(outside).or_default().push((FormId(0x100 + 2 * door), inside));
+                if below(6) > 0 {
+                    g.edges.entry(inside).or_default().push((FormId(0x101 + 2 * door), outside));
+                }
+            }
+            // Some doors are not there; in most graphs some of the others are locked.
+            let (shut, locked) = (2 + below(5), below(8));
+            let test: DoorTest = &|d| (d.0 % 7 != shut).then_some(d.0 % 5 == locked);
+            // From each place, and from both worldspaces at once.
+            let starts = places.iter().map(std::slice::from_ref).chain([&places[..2]]);
+            for from in starts {
+                for &to in &places {
+                    let whole = WaySearch::new(from).path_to(&g, to, test);
+                    assert_eq!(g.way(from, to, test), whole, "graph {graph}, {from:?} -> {to:?}: {g:?}");
+                    *if whole.is_some() { &mut found } else { &mut none } += 1;
+                }
+            }
+        }
+        assert!(found > 5000 && none > 5000, "{found} ways, {none} without");
     }
 
     /// One shared search gives each target the path a search of its own gives, asked in

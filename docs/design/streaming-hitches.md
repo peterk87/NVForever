@@ -137,6 +137,11 @@ Set `NVF_TRAVEL_AHEAD=0` to disable it.
   Reading it in the frame it started cost one 8.4 ms frame at the Gomorrah floor
   [observed 2026-11-03]. A run ends with `idle clip summary: …` (idles that waited,
   the longest wait, those read late).
+- **The player's weapon clips** (`player_body/weapon_clips_ahead.rs`). The clips of every
+  weapon carried are read ahead, the one in hand first, then the hotkeys', a file at a time.
+  Which files a weapon plays is looked up on a worker thread too: some hundred names, each
+  asked of the archives and the folders on disk. [design]
+  `NVF_CLIP_LOOKUP=0` looks up in the frame.
 
   An actor walking into the loaded cells, or a cell of them loading, then finds its
   parts, skeleton, clips and FaceGen offsets ready: what is left on the frame it is drawn

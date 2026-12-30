@@ -4,6 +4,7 @@
 
 use bevy::prelude::*;
 use fnv_util::words::{tr, trf};
+use std::thread::JoinHandle;
 
 use super::talk::TalkMode;
 use super::{VoiceChat, VoiceStatus};
@@ -79,12 +80,10 @@ pub fn register(app: &mut App) {
             note: "Talk to the other players by microphone, heard from your character and fading with distance. Off until you choose.",
             switches: "",
             get: |w| w.resource::<VoiceChat>().enabled,
+            // The microphones are listed by `refresh_devices`, which sees it switched on.
             set: |w, on| {
                 info!("co-op voice: {}", if on { "on" } else { "off" });
                 w.resource_mut::<VoiceChat>().enabled = on;
-                if on {
-                    w.resource_mut::<VoiceChat>().devices = super::capture::input_devices();
-                }
             },
             slider: None,
         },
@@ -173,10 +172,25 @@ pub fn register(app: &mut App) {
     app.add_systems(Update, refresh_devices);
 }
 
-/// Reads the list of microphones at the start and every [`REFRESH_SECS`].
-fn refresh_devices(time: Res<Time<Real>>, mut chat: ResMut<VoiceChat>, mut next: Local<f32>) {
+/// Reads the list of microphones at the start, when voice chat is switched on and every
+/// [`REFRESH_SECS`], on a thread of its own: the system may take long to list its devices, and
+/// a frame that waited for it stood still [observed 2026-12-24: 1.0 s for the first list, on
+/// the main thread].
+fn refresh_devices(time: Res<Time<Real>>, mut chat: ResMut<VoiceChat>, mut next: Local<f32>, mut reading: Local<Option<JoinHandle<Vec<String>>>>, mut was_on: Local<bool>) {
+    if reading.as_ref().is_some_and(JoinHandle::is_finished) {
+        // One that panicked leaves the list as it was.
+        if let Some(listed) = reading.take().and_then(|r| r.join().ok()) {
+            if chat.devices != listed {
+                chat.devices = listed;
+            }
+        }
+    }
+    // Just switched on (by the player, or by the settings kept from the last game): what is
+    // listed may be old, so it is read now. One being read already is new enough.
+    let switched_on = chat.enabled && !*was_on;
+    *was_on = chat.enabled;
     let now = time.elapsed_secs();
-    if now < *next {
+    if (now < *next && !switched_on) || reading.is_some() {
         return;
     }
     *next = now + REFRESH_SECS;
@@ -185,10 +199,12 @@ fn refresh_devices(time: Res<Time<Real>>, mut chat: ResMut<VoiceChat>, mut next:
     if !chat.enabled && !chat.devices.is_empty() {
         return;
     }
-    let listed = super::capture::input_devices();
-    if chat.devices != listed {
-        chat.devices = listed;
-    }
+    *reading = std::thread::Builder::new()
+        .name("nvf-voice-list".into())
+        .spawn(|| {
+            super::capture::input_devices()
+        })
+        .ok();
 }
 
 #[cfg(test)]
@@ -202,6 +218,53 @@ mod tests {
         assert_eq!(chosen("", &devices), "Default");
         assert_eq!(chosen("Gone", &devices), "Default");
         assert_eq!(chosen("x", &[]), NONE);
+    }
+
+    /// The list is read beside the frames, one reading at a time, and taken when it is there.
+    #[test]
+    fn the_microphones_are_listed_on_a_thread_of_their_own() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().insert_resource(VoiceChat { devices: vec!["left by another run".into()], enabled: true, ..default() });
+        app.add_systems(Update, refresh_devices);
+        app.update();
+        let wanted = super::super::capture::input_devices();
+        for _ in 0..2_000 {
+            app.update();
+            if app.world().resource::<VoiceChat>().devices == wanted {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("not taken: {:?}, wanted {wanted:?}", app.world().resource::<VoiceChat>().devices);
+    }
+
+    /// Switching voice chat on does not wait for the system's list: the switch leaves the
+    /// list as it is, and it is read again at once beside the frames.
+    #[test]
+    fn switching_voice_chat_on_lists_the_microphones_beside_the_frames() {
+        let old = vec!["left by another run".to_string()];
+        let mut app = App::new();
+        // No time passes, so nothing is read because its turn has come.
+        app.init_resource::<Time<Real>>().insert_resource(VoiceChat { devices: old.clone(), ..default() });
+        register(&mut app);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<VoiceChat>().devices, old, "off: not read again");
+        let row = app.world().resource::<nvf_play::settings::Settings>().list().iter().find(|s| s.key == "coop-voice").copied().expect("the switch");
+        (row.set)(app.world_mut(), true);
+        let chat = app.world().resource::<VoiceChat>();
+        assert!(chat.enabled);
+        assert_eq!(chat.devices, old, "the switch itself lists nothing");
+        let wanted = super::super::capture::input_devices();
+        for _ in 0..2_000 {
+            app.update();
+            if app.world().resource::<VoiceChat>().devices == wanted {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("not taken: {:?}, wanted {wanted:?}", app.world().resource::<VoiceChat>().devices);
     }
 
     #[test]

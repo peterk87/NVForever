@@ -13,6 +13,11 @@
 //!   the voice type's folder), one after another, at full volume and not placed, in the
 //!   Voice category. It goes on while the Pip-Boy is put away [owner 2026-10-27] and is
 //!   held by the pause menu. A response without a file is skipped (logged).
+//! - **Off the main thread.** A response's file is read, checked and, up to
+//!   [`UNPACK_SECONDS`], unpacked to samples on `IoTaskPool` ([`sound_of`]): the first one's
+//!   as the note is picked, each later one's while the one before it plays, so it starts on
+//!   time. The clock stands while a response waits for its file. `NVF_HOLOTAPE_AHEAD=0`
+//!   reads each file on the main thread in the frame it starts, as before.
 //! - **A Sound note** plays its sound once at the listener (`crate::sfx::PlaySound`); it
 //!   cannot be stopped [hypothesis: no Sound note of the masters names a sound,
 //!   holotapes.md §2].
@@ -29,13 +34,53 @@
 use fnv_extender::traits::*;
 use crate::audio_out::{stop_sound, Retiring, SoundCategory, StopReason};
 use crate::script::ScriptState;
-use crate::sfx::PlaySound;
+use crate::sfx::{PcmSound, PlaySound};
 use crate::voice::{VoiceSettings, VoiceState};
 use crate::PlaySet;
 use bevy::audio::Volume;
 use bevy::prelude::*;
+use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
 use fnv_game::holotapes::Tape;
 use fnv_sim::FormId;
+use fnv_voice::VoiceBank;
+use std::sync::{Arc, OnceLock};
+
+/// `NVF_HOLOTAPE_AHEAD=0`: a response's file is read and opened on the main thread in the
+/// frame it starts, as before (to time the two).
+fn read_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_HOLOTAPE_AHEAD").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A response up to this long is unpacked whole before it plays, seconds; a longer one plays
+/// from its file's bytes, which the output unpacks as it goes [design: 1.9 MB of samples for
+/// the voice files' format, mono at 24,000 Hz, docs/spec-notes/voice.md §4].
+const UNPACK_SECONDS: f64 = 20.0;
+
+/// A response's sound, read and checked: its samples, or a long one's file.
+enum Sound {
+    Samples(PcmSound),
+    File(AudioSource),
+}
+
+/// Read, check and, when it is not too long, unpack the file at `path`; `None` when it cannot
+/// be played (it is then silent for its length). Runs on `IoTaskPool`.
+fn sound_of(bank: &VoiceBank, path: &str) -> Option<Sound> {
+    let bytes = bank.read(path).and_then(|b| crate::sfx::checked(path, b))?;
+    if bank.seconds(path).is_some_and(|s| s <= UNPACK_SECONDS) {
+        // One that does not unpack whole plays from its bytes, as a long one does.
+        if let Ok(samples) = nvf_assets::guard::guarded(|| PcmSound::from_encoded(bytes.clone())) {
+            return Some(Sound::Samples(samples));
+        }
+    }
+    Some(Sound::File(AudioSource { bytes: bytes.into() }))
+}
+
+/// Have the response at `path` read on `IoTaskPool`.
+fn ask(bank: &Arc<VoiceBank>, path: &str) -> Task<Option<Sound>> {
+    let (bank, path) = (bank.clone(), path.to_string());
+    IoTaskPool::get_or_init(TaskPool::default).spawn(async move { sound_of(&bank, &path) })
+}
 
 /// The holotape that plays, and the picks waiting to be taken.
 #[derive(Resource, Default)]
@@ -49,12 +94,16 @@ pub struct Holotape {
     /// Seconds played of the note, and its whole length.
     elapsed: f64,
     total: f64,
-    /// The responses still to play: path and seconds.
+    /// The responses still to play, the next one last: path and seconds.
     queue: Vec<(String, f64)>,
+    /// The next one's sound, being read; `None` before it was asked for.
+    coming: Option<Task<Option<Sound>>>,
     count: usize,
     entity: Option<Entity>,
     ends_at: f64,
     held: bool,
+    /// The next response is due and its file is still being read: the clock stands.
+    waiting: bool,
     /// Responses started so far.
     pub started: u64,
     /// True while `playing` refers to a Code Mods 0.2 audio note.
@@ -77,7 +126,9 @@ impl Holotape {
         self.playing = None;
         self.codemod_playing = false;
         self.queue.clear();
+        self.coming = None;
         self.held = false;
+        self.waiting = false;
         self.paused = false;
         (self.elapsed, self.total) = (0.0, 0.0);
     }
@@ -121,7 +172,7 @@ fn wav_duration_secs(bytes: &[u8]) -> Option<f64> {
     Some((size / rate).clamp(0.1, 3600.0))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn play(
     mut commands: Commands,
     time: Res<Time<Real>>,
@@ -130,7 +181,7 @@ fn play(
     mut tape_state: ResMut<Holotape>,
     mut script: ResMut<ScriptState>,
     paused: Res<crate::pause::Paused>,
-    mut sounds: Option<ResMut<Assets<AudioSource>>>,
+    (mut sounds, mut unpacked): (Option<ResMut<Assets<AudioSource>>>, Option<ResMut<Assets<PcmSound>>>),
     sinks: Query<&AudioSink, (With<HolotapeSound>, Without<Retiring>)>,
     mut effects: MessageWriter<PlaySound>,
     world_hooks: Option<Res<crate::codemod_hooks::CodemodWorldHooks>>,
@@ -273,7 +324,7 @@ fn play(
     let hold = paused.0 || st.paused;
     if hold {
         st.ends_at += time.delta_secs_f64();
-    } else {
+    } else if !st.waiting {
         st.elapsed = (st.elapsed + time.delta_secs_f64()).min(st.total);
     }
     if hold != st.held {
@@ -290,6 +341,20 @@ fn play(
         return;
     }
     st.entity = None;
+    let bank = voice.bank.as_ref();
+    let mut sound = None;
+    if let (Some((next, _)), Some(bank), true) = (st.queue.last(), bank, settings.play) {
+        if read_ahead() {
+            let Some(read) = check_ready(st.coming.get_or_insert_with(|| ask(bank, next))) else {
+                st.waiting = true;
+                return;
+            };
+            sound = read;
+        } else {
+            sound = bank.read(next).and_then(|b| crate::sfx::checked(next, b)).map(|bytes| Sound::File(AudioSource { bytes: bytes.into() }));
+        }
+    }
+    (st.coming, st.waiting) = (None, false);
     let Some((path, seconds)) = st.queue.pop() else {
         let was_codemod = st.codemod_playing;
         st.stop(&mut commands);
@@ -300,12 +365,15 @@ fn play(
         return;
     };
     let k = st.count - st.queue.len();
-    let bytes = voice.bank.as_ref().and_then(|b| b.read(&path)).and_then(|b| crate::sfx::checked(&path, b));
-    st.entity = match (settings.play, sounds.as_mut(), bytes) {
-        (true, Some(assets), Some(bytes)) => {
-            let source = AudioSource { bytes: bytes.into() };
-            let playback = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(settings.volume.max(0.0)));
-            Some(commands.spawn((AudioPlayer::new(assets.add(source)), playback, HolotapeSound, SoundCategory::Voice)).id())
+    // The one after it is read while this one plays.
+    if let (Some((after, _)), Some(bank), true) = (st.queue.last(), bank, settings.play && read_ahead()) {
+        st.coming = Some(ask(bank, after));
+    }
+    let playback = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(settings.volume.max(0.0)));
+    st.entity = match (sound, sounds.as_mut(), unpacked.as_mut()) {
+        (Some(Sound::File(source)), Some(assets), _) => Some(commands.spawn((AudioPlayer::new(assets.add(source)), playback, HolotapeSound, SoundCategory::Voice)).id()),
+        (Some(Sound::Samples(samples)), _, Some(assets)) => {
+            Some(commands.spawn((AudioPlayer::<PcmSound>(assets.add(samples)), playback, HolotapeSound, SoundCategory::Voice)).id())
         }
         _ => None,
     };
@@ -337,5 +405,161 @@ pub struct HolotapePlugin;
 impl Plugin for HolotapePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Holotape>().add_systems(Update, (play, run_scripts).chain().in_set(PlaySet::Ui));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const NOTE: FormId = FormId(0x0100_0001);
+
+    /// `frames` frames of a wave, mono at 22,050 Hz.
+    fn wav(frames: usize) -> Vec<u8> {
+        let mut w = Vec::with_capacity(44 + 2 * frames);
+        w.extend(b"RIFF");
+        w.extend((36 + 2 * frames as u32).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        w.extend(16u32.to_le_bytes());
+        w.extend([1u16, 1].map(u16::to_le_bytes).concat());
+        w.extend([22_050u32, 44_100].map(u32::to_le_bytes).concat());
+        w.extend([2u16, 16].map(u16::to_le_bytes).concat());
+        w.extend(b"data");
+        w.extend((2 * frames as u32).to_le_bytes());
+        w.extend((0..frames).flat_map(|i| (((i as f32 * 0.07).sin() * 20_000.0) as i16).to_le_bytes()));
+        w
+    }
+
+    /// A bank over the files `a.wav` (1 s), `b.wav` (0.5 s) and `long.wav` (21 s).
+    fn bank(dir: &std::path::Path) -> Arc<VoiceBank> {
+        let voice = dir.join("sound").join("voice");
+        std::fs::create_dir_all(&voice).unwrap();
+        for (name, frames) in [("a.wav", 22_050), ("b.wav", 11_025), ("long.wav", 21 * 22_050)] {
+            std::fs::write(voice.join(name), wav(frames)).unwrap();
+        }
+        Arc::new(VoiceBank::new(fnv_voice::VoiceIndex::default(), Arc::new(fnv_vfs::Vfs::open(dir, &[]).unwrap())))
+    }
+
+    fn at(name: &str) -> String {
+        format!("sound\\voice\\{name}")
+    }
+
+    fn step(app: &mut App, seconds: f64) {
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_secs_f64(seconds));
+        app.update();
+    }
+
+    fn tape(app: &App) -> &Holotape {
+        app.world().resource::<Holotape>()
+    }
+
+    /// The holotape's sounds so far: how many are samples, how many a file's bytes.
+    fn sounds(app: &mut App) -> (usize, usize) {
+        let world = app.world_mut();
+        let samples = world.query_filtered::<(), (With<HolotapeSound>, With<AudioPlayer<PcmSound>>)>().iter(world).count();
+        let files = world.query_filtered::<(), (With<HolotapeSound>, With<AudioPlayer<AudioSource>>)>().iter(world).count();
+        (samples, files)
+    }
+
+    /// Frames in which no time passes, until `done`.
+    fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+        for _ in 0..5_000 {
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            step(app, 0.0);
+        }
+        panic!("never {what}");
+    }
+
+    /// A note's two responses: the first waits for its file with the clock standing, the
+    /// second is read while the first plays and starts in the frame the first is over.
+    #[test]
+    fn a_response_is_read_while_the_one_before_it_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let bank = bank(dir.path());
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<Holotape>()
+            .init_resource::<VoiceSettings>()
+            .init_resource::<VoiceState>()
+            .insert_resource(crate::pause::Paused(false))
+            .insert_resource(ScriptState::over_no_plugins())
+            .insert_resource(Assets::<AudioSource>::default())
+            .insert_resource(Assets::<PcmSound>::default())
+            .add_message::<PlaySound>()
+            .add_systems(Update, play);
+        app.world_mut().resource_mut::<VoiceState>().bank = Some(bank.clone());
+        {
+            let mut tape = app.world_mut().resource_mut::<Holotape>();
+            let response = |name: &str| (at(name), bank.seconds(&at(name)).unwrap());
+            tape.queue = vec![response("b.wav"), response("a.wav")];
+            tape.count = 2;
+            tape.total = 1.5;
+            tape.playing = Some(NOTE);
+        }
+        step(&mut app, 0.0);
+        until(&mut app, "started", |a| tape(a).started == 1);
+        assert_eq!(sounds(&mut app), (1, 0), "a short file is unpacked");
+        assert!(tape(&app).coming.is_some(), "the next is asked for as the first starts");
+        until(&mut app, "read", |a| tape(a).coming.as_ref().is_some_and(Task::is_finished));
+        step(&mut app, 0.75);
+        assert_eq!(tape(&app).started, 1, "not before its turn");
+        step(&mut app, 0.5);
+        assert_eq!((tape(&app).started, tape(&app).waiting), (2, false), "in the frame the first is over");
+        assert_eq!(sounds(&mut app), (2, 0));
+        assert!((tape(&app).elapsed - 1.25).abs() < 1e-6);
+        step(&mut app, 1.0);
+        assert_eq!(tape(&app).playing, None, "the note is over");
+        assert_eq!(tape(&app).scripts, [(NOTE, 1)], "and its end script due");
+    }
+
+    /// While a file is still being read, the note's clock stands.
+    #[test]
+    fn the_clock_stands_while_a_file_is_read() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<Holotape>()
+            .init_resource::<VoiceSettings>()
+            .init_resource::<VoiceState>()
+            .insert_resource(crate::pause::Paused(false))
+            .insert_resource(ScriptState::over_no_plugins())
+            .add_message::<PlaySound>()
+            .add_systems(Update, play);
+        let dir = tempfile::tempdir().unwrap();
+        app.world_mut().resource_mut::<VoiceState>().bank = Some(bank(dir.path()));
+        {
+            let mut tape = app.world_mut().resource_mut::<Holotape>();
+            // A read that never ends.
+            tape.coming = Some(IoTaskPool::get_or_init(TaskPool::default).spawn(std::future::pending()));
+            tape.queue = vec![(at("a.wav"), 1.0)];
+            tape.count = 1;
+            tape.total = 1.0;
+            tape.playing = Some(NOTE);
+        }
+        step(&mut app, 0.0);
+        for _ in 0..4 {
+            step(&mut app, 0.5);
+        }
+        let t = tape(&app);
+        assert_eq!((t.started, t.elapsed, t.waiting), (0, 0.0, true));
+        assert_eq!(t.progress().map(|(note, ..)| note), Some(NOTE), "it still counts as playing");
+    }
+
+    /// A short file is handed over as the samples its decoder gives, a long one as its bytes,
+    /// one that is not there as nothing.
+    #[test]
+    fn a_short_response_is_unpacked_and_a_long_one_is_not() {
+        use bevy::audio::Decodable as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bank = bank(dir.path());
+        let Some(Sound::Samples(samples)) = sound_of(&bank, &at("a.wav")) else { panic!("a short file is unpacked") };
+        let file = AudioSource { bytes: wav(22_050).into() };
+        assert!(samples.decoder().map(f32::to_bits).eq(file.decoder().map(f32::to_bits)));
+        let Some(Sound::File(long)) = sound_of(&bank, &at("long.wav")) else { panic!("a long file keeps its bytes") };
+        assert_eq!(long.bytes[..], wav(21 * 22_050)[..]);
+        assert!(sound_of(&bank, &at("none.wav")).is_none());
     }
 }

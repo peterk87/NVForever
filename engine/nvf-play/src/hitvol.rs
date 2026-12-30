@@ -558,7 +558,7 @@ fn sync_volumes(
         if !dead && id != FormId::PLAYER_REF.0 && !puppet {
             vols.living.push((id, v.feet));
             // How tall its character is made (`PhysState::add_npc`).
-            phys.actor_heights.insert(id, hi[2] - lo[2]);
+            phys.note_height(id, hi[2] - lo[2]);
         }
         let posed = posed.by_ref.get(&id).filter(|p| !p.segments.is_empty());
         // In the player's way where its body is now, unless the character controller

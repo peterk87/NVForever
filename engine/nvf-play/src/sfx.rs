@@ -4556,6 +4556,32 @@ mod tests {
         assert!(app.world().resource::<Sfx>().indexed);
     }
 
+    /// A bed whose file no decoder takes: found out on the IO pool, remembered, and the
+    /// silent bed stands in for it (it is not asked for again).
+    #[test]
+    fn an_ambient_bed_that_does_not_open_stays_silent() {
+        use crate::music::LayeredMusic;
+        let (mut app, files) = sound_app();
+        let beds = files.0.join("sound").join("fx").join("beds");
+        std::fs::create_dir_all(&beds).unwrap();
+        std::fs::write(beds.join("a.ogg"), b"no sound at all").unwrap();
+        let vfs = Arc::new(fnv_vfs::Vfs::open(&files.0, &[]).unwrap());
+        let schema = app.world().resource::<nvf_assets::GameData>().schema.clone();
+        app.insert_resource(nvf_assets::GameData::new(vfs, schema));
+        app.world_mut().resource_mut::<Sfx>().forms.sounds.insert(FOLDER_BED, record("TestBed", Some("fx\\beds\\a.ogg"), &["Loop"]));
+        app.init_resource::<crate::ambient::Ambient>()
+            .init_resource::<Assets<LayeredMusic>>()
+            .init_resource::<Assets<Panned<LayeredMusic>>>()
+            .add_systems(Update, bed_wanted.after(prepare).before(play));
+        let broken = "sound\\fx\\beds\\a.ogg";
+        run_until(&mut app, |w| matches!(w.resource::<crate::ambient::Ambient>().files.peek(broken), Some(None)));
+        for _ in 0..3 {
+            app.update();
+        }
+        let amb = app.world().resource::<crate::ambient::Ambient>();
+        assert_eq!((amb.beds_started, amb.files.fetched), (0, 1));
+    }
+
     #[test]
     fn loop_sound_on_and_off_while_the_file_is_read() {
         let (mut app, _files) = sound_app_with_output();
