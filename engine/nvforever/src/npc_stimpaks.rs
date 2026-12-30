@@ -124,6 +124,16 @@ fn gives_way(source: IdleSource) -> bool {
     matches!(source, IdleSource::Fidget | IdleSource::HolsteredFidget | IdleSource::FurnitureFidget | IdleSource::CombatIdle | IdleSource::CalmIdle | IdleSource::Gesture | IdleSource::Cower | IdleSource::PackageIdles | IdleSource::MarkerIdles)
 }
 
+// Only the table storage survives. Missing actors must still disappear
+// from the health watch on the first frame they are absent.
+fn begin_drawn(drawn: &mut HashSet<u32>, reuse: bool) {
+    if reuse {
+        drawn.clear();
+    } else {
+        *drawn = HashSet::new();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive(
     time: Res<Time>,
@@ -132,6 +142,7 @@ fn drive(
     mut sim: ResMut<SimState>,
     fighters: Res<Fighters>,
     actors: Query<Looked>,
+    mut drawn: Local<HashSet<u32>>,
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     if rt.game.time_held() {
@@ -141,7 +152,8 @@ fn drive(
     let st = &mut *st;
     with_world(rt, &mut sim, |rt| {
         let g = &mut rt.game;
-        let mut drawn: HashSet<u32> = HashSet::new();
+        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        begin_drawn(&mut drawn, *REUSE.get_or_init(|| !std::env::var("NVF_STIMPAK_SCRATCH").is_ok_and(|v| v.trim() == "0")));
         for (rig, vis, idle, flinch, lo) in &actors {
             let me = rig.reference;
             if !vis.get() || !rig.skeleton.to_ascii_lowercase().replace('/', "\\").contains("characters\\_male\\") {
@@ -218,6 +230,15 @@ mod tests {
             slot.advance(1.0 / 60.0);
         }
         panic!("it never ends");
+    }
+
+    #[test]
+    fn the_watch_starts_empty_but_keeps_room_for_the_crowd() {
+        let mut drawn: HashSet<u32> = (0..128).collect();
+        begin_drawn(&mut drawn, true);
+        assert!(drawn.is_empty() && drawn.capacity() >= 128);
+        begin_drawn(&mut drawn, false);
+        assert_eq!(drawn.capacity(), 0);
     }
 
     #[test]

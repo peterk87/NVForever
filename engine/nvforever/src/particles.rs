@@ -91,6 +91,7 @@
 use bevy::asset::AssetEventSystems;
 use bevy::camera::primitives::{Aabb, Frustum, Sphere};
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
@@ -1170,15 +1171,51 @@ type ModelEmitterItem = (
 /// render layer, and optional local space root (e.g. a camera overlay holder).
 type EmitSource = (Entity, Key, f32, Option<u32>, Option<Drive>, Option<HashMap<String, Option<f32>>>, (f32, bool, bool), Option<RenderLayers>, Option<Entity>);
 
+fn reuse_emit_paths() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_REUSE_EMIT_PATHS").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn emit_path(paths: &mut Vec<String>, path: &str) -> String {
+    let Some(mut old) = paths.pop() else { return path.to_owned() };
+    if old != path {
+        old.clear();
+        old.push_str(path);
+    }
+    old
+}
+
+#[cfg(test)]
+#[test]
+fn reclaimed_emitter_paths_take_the_current_name() {
+    let mut paths = vec![String::from("old_model.nif")];
+    let storage = paths[0].as_ptr();
+    let path = emit_path(&mut paths, "new.nif");
+    assert_eq!(path, "new.nif");
+    assert_eq!(path.as_ptr(), storage);
+    assert_eq!(emit_path(&mut paths, "next.nif"), "next.nif");
+}
+
 /// [`emit`]'s per-frame lists, kept across frames so their memory is reused.
 /// Each is cleared before it is filled; none carries anything between frames.
 #[derive(Default)]
 struct EmitScratch {
     sources: Vec<EmitSource>,
+    paths: Vec<String>,
     present: HashSet<Entity>,
     hidden_now: HashSet<Entity>,
     places: Vec<Affine3A>,
     order: Vec<usize>,
+}
+
+fn order_emitters(order: &mut Vec<usize>, places: &[Affine3A], eye: Option<Vec3A>) {
+    order.clear();
+    order.extend(0..places.len());
+    if let Some(eye) = eye {
+        // By distance, those as far away in the order they came.
+        let far: Vec<f32> = places.iter().map(|p| p.translation.distance_squared(eye)).collect();
+        order.sort_unstable_by(|&a, &b| far[a].total_cmp(&far[b]).then(a.cmp(&b)));
+    }
 }
 
 /// Births: each add-on node in the world emits into the systems of its ADDN, each
@@ -1212,8 +1249,20 @@ fn emit(
     for live in p.systems.values_mut().flatten().flatten() {
         live.served = 0;
     }
-    let EmitScratch { sources, present, hidden_now, places, order } = &mut *scratch;
-    sources.clear();
+    let EmitScratch { sources, paths, present, hidden_now, places, order } = &mut *scratch;
+    paths.clear();
+    let reuse = reuse_emit_paths();
+    if reuse {
+        // Reclaim the strings, never the association with an entity. A model
+        // may change path or disappear between two visits to the same slot.
+        paths.extend(sources.drain(..).filter_map(|(_, key, ..)| match key.source {
+            Source::Model(path) => Some(path),
+            Source::Addon(_) => None,
+        }));
+        paths.reverse();
+    } else {
+        sources.clear();
+    }
     // Placed model instances whose emitter still exists (hidden or not), and those of
     // them hidden this frame.
     present.clear();
@@ -1281,7 +1330,7 @@ fn emit(
         // A held model whose clips switch nothing on costs nothing.
         let idle = em.driven.as_ref().is_some_and(HashMap::is_empty);
         if part_seen(part) && !hidden(em.age, v) && !idle && !(em.space_root.is_none() && staged(e)) {
-            sources.push((e, Key::new(Source::Model(em.path.clone()), instance, em.effect), em.age, em.placed, drive, em.driven.clone(), (em.size.max(0.0), em.scale_radius_with_holder, em.once), em.layer.clone(), em.space_root));
+            sources.push((e, Key::new(Source::Model(emit_path(paths, &em.path)), instance, em.effect), em.age, em.placed, drive, em.driven.clone(), (em.size.max(0.0), em.scale_radius_with_holder, em.once), em.layer.clone(), em.space_root));
         }
         em.age += dt;
     }
@@ -1293,11 +1342,7 @@ fn emit(
         let sr = space_root.or_else(|| world_root.map(|(r, _)| r)).expect("source root");
         game_affine(*e, &transforms, &parents, sr)
     }));
-    order.clear();
-    order.extend(0..sources.len());
-    if let Some(eye) = eye {
-        order.sort_by(|&a, &b| places[a].translation.distance_squared(eye).total_cmp(&places[b].translation.distance_squared(eye)));
-    }
+    order_emitters(order, places, eye);
     for &i in order.iter() {
         let (_, key, age, placed, drive, driven, (size, scale_radius_with_holder, once), layer, space_root) = &sources[i];
         let (age, placed) = (*age, *placed);
@@ -1491,13 +1536,52 @@ fn emit(
     p.most_instances = p.most_instances.max(instances);
 }
 
+/// Alive particles from which on [`simulate`] moves the systems on several threads. Fewer
+/// are done before another thread has woken [design].
+const SHARED_FROM: usize = 256;
+
 /// Ageing and movement of every live particle.
+///
+/// A system's particles depend on that system alone, and no random number is drawn here, so
+/// the systems can be moved in any order, on several threads.
 fn simulate(time: Res<Time>, mut p: ResMut<Particles>) {
     let dt = time.delta_secs();
-    let mut alive = 0;
-    for live in p.systems.values_mut().flatten().flatten() {
-        let d = &live.def;
-        for q in &mut live.particles {
+    let mut systems: Vec<&mut Live> = p.systems.values_mut().flatten().flatten().filter(|l| !l.particles.is_empty()).collect();
+    let alive: usize = if systems.iter().map(|l| l.particles.len()).sum::<usize>() < SHARED_FROM {
+        systems.iter_mut().map(|l| l.step(dt)).sum()
+    } else {
+        // The biggest first: nobody waits at the end for one that was begun last.
+        systems.sort_unstable_by_key(|l| std::cmp::Reverse(l.particles.len()));
+        systems.into_par_iter().map(|l| l.step(dt)).sum()
+    };
+    p.most_alive = p.most_alive.max(alive);
+}
+
+// Sequences only time the forces here. With no forces, collisions
+// or trail samples the entire system can use one straight-line loop.
+fn free_flight(d: &ParticleSystemDef) -> bool {
+    d.gravity.is_empty() && d.bombs.is_empty() && d.drag.is_empty() && d.colliders.is_empty() && d.strip.is_none()
+}
+
+fn drift(particles: &mut Vec<Particle>, dt: f32) -> usize {
+    for q in particles.iter_mut() {
+        q.age += dt;
+        q.pos += q.vel * dt;
+        q.angle += q.spin * dt;
+    }
+    particles.retain(|q| q.age < q.life);
+    particles.len()
+}
+
+impl Live {
+    /// [`simulate`] for this system: how many of its particles are alive afterwards.
+    fn step(&mut self, dt: f32) -> usize {
+        let d = &self.def;
+        static SIMPLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SIMPLE.get_or_init(|| !std::env::var("NVF_PARTICLE_DRIFT").is_ok_and(|v| v.trim() == "0")) && free_flight(d) {
+            return drift(&mut self.particles, dt);
+        }
+        for q in &mut self.particles {
             q.age += dt;
             let at = q.born_at + q.age;
             // Born under a drawn model's sequence: that sequence's keys and length.
@@ -1565,10 +1649,9 @@ fn simulate(time: Res<Time>, mut p: ResMut<Particles>) {
                 }
             }
         }
-        live.particles.retain(|q| q.age < q.life);
-        alive += live.particles.len();
+        self.particles.retain(|q| q.age < q.life);
+        self.particles.len()
     }
-    p.most_alive = p.most_alive.max(alive);
 }
 
 /// The world camera the particle draws face: the main view's (`fly::WorldCamera`), never
@@ -1801,9 +1884,16 @@ fn keyed_alpha(d: &ParticleSystemDef, q: &Particle) -> f32 {
 /// placed smoke, nif.md §6 "Vertex colours"]: multiplied in as linear values, the impact
 /// dust's 0.27–0.43 greys drew as 0.57–0.69, a pale cloud on every wall hit (owner,
 /// playtest list 5 item 48; particles.md §2 "Simple colour").
-fn display_colour(c: [f32; 4]) -> [f32; 4] {
-    let l = |v: f32| Color::srgb(v.max(0.0), 0.0, 0.0).to_linear().red;
-    [l(c[0]), l(c[1]), l(c[2]), c[3]]
+pub(crate) fn display_colour(c: [f32; 4]) -> [f32; 4] {
+    let l = |v: f32| match v {
+        // Its own value: a colour the file leaves white asks for no power.
+        1.0 => 1.0,
+        _ => Color::srgb(v.max(0.0), 0.0, 0.0).to_linear().red,
+    };
+    // Most are grey: one power does for all three.
+    let red = l(c[0]);
+    let of = |v: f32| if v == c[0] { red } else { l(v) };
+    [red, of(c[1]), of(c[2]), c[3]]
 }
 
 fn report(mut exit: MessageReader<AppExit>, p: Res<Particles>) {
@@ -1894,6 +1984,18 @@ pub(crate) mod tests {
             alpha_keys: None,
             soft: 0.0,
         }
+    }
+
+    #[test]
+    fn emitter_order_tracks_the_eye_and_uses_source_order_for_ties() {
+        let places = [Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X)];
+        let mut order = Vec::new();
+        for (eye, expected) in [(Some(Vec3A::X), [1, 0]), (Some(Vec3A::X * 0.5), [0, 1]), (None, [0, 1])] {
+            order_emitters(&mut order, &places, eye);
+            assert_eq!(order, expected);
+        }
+        order_emitters(&mut order, &places[..1], None);
+        assert_eq!(order, [0]);
     }
 
     #[test]
@@ -2105,6 +2207,20 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn free_flight_keeps_spin_and_expires_at_the_lifetime() {
+        assert!(free_flight(&test_def(None)));
+        assert!(!free_flight(&test_def(Some(Strip { max_points: 4, step: 0.1 }))));
+        let mut q = test_particle(Vec3::X, Vec::new());
+        q.vel = Vec3::Y;
+        q.spin = -1.0;
+        let mut particles = vec![q];
+        assert_eq!(drift(&mut particles, 0.25), 1);
+        assert_eq!(particles[0].pos, Vec3::new(1.0, 0.25, 0.0));
+        assert_eq!(particles[0].angle.to_bits(), 0);
+        assert_eq!(drift(&mut particles, 0.5), 0);
+    }
+
     /// The pre-buffer-reuse construction path, retained only as a differential oracle.
     fn reference_geometry(d: &ParticleSystemDef, particles: &[Particle], right: Vec3, up: Vec3, back: Vec3) -> ParticleGeometry {
         let n = particles.len();
@@ -2171,6 +2287,11 @@ pub(crate) mod tests {
     fn particle_colours_are_display_values() {
         let c = display_colour([0.5, 1.0, 0.0, 0.3]);
         assert!((c[0] - 0.214).abs() < 1e-3 && (c[1] - 1.0).abs() < 1e-6 && c[2] == 0.0 && c[3] == 0.3, "{c:?}");
+        for v in [-0.5, 0.0, 0.02, 0.3, 0.99, 1.0, 1.7] {
+            let l = Color::srgb(f32::max(v, 0.0), 0.0, 0.0).to_linear().red;
+            assert_eq!(display_colour([v, v, v, 1.0]), [l, l, l, 1.0], "{v}");
+            assert_eq!(display_colour([0.7, v, 1.0, 1.0])[1], l, "{v}");
+        }
     }
 
     #[test]
@@ -2908,6 +3029,55 @@ pub(crate) mod tests {
             assert!(born > 40 && (most as u64) < born, "born {born}, most alive {most}");
             assert!(!seen.live().particles.is_empty());
         }
+    }
+
+    /// Many systems with many particles between them are moved on several threads: every one
+    /// of them ends where it does when it is alone, and the count of the living is theirs all.
+    #[test]
+    fn a_crowd_of_systems_moves_as_each_does_alone() {
+        let strip = || Some(Strip { max_points: 5, step: 0.03 });
+        // System `k`: its own number of particles, its own speeds, some that die on the way.
+        let of = |k: usize| -> Vec<Particle> {
+            (0..20 + k * 7)
+                .map(|i| {
+                    let mut q = test_particle(AHEAD + Vec3::new(i as f32, k as f32, 0.0), Vec::new());
+                    q.vel = Vec3::new(3.0 + k as f32, -2.0, i as f32);
+                    q.spin = 0.7;
+                    q.life = 0.05 + i as f32 * 0.03;
+                    q
+                })
+                .collect()
+        };
+        let live = |k: usize| Live { def: test_def(strip()), particles: of(k), geometry: ParticleGeometry::default(), mesh: default(), entity: Entity::PLACEHOLDER, place: None, served: 0, owed: 0.0, camera_local: false, sort_at: None };
+        let run = |ks: &[usize]| {
+            let mut world = World::new();
+            world.insert_resource(Time::<()>::default());
+            let mut p = Particles::default();
+            for &k in ks {
+                p.systems.insert(Key::new(Source::Model(format!("{k}.nif")), None, 1.0), Some(vec![live(k)]));
+            }
+            world.insert_resource(p);
+            for _ in 0..12 {
+                world.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+                world.run_system_cached(simulate).unwrap();
+            }
+            let p = world.resource::<Particles>();
+            let of = |k: usize| -> Vec<_> {
+                let l = &p.systems[&Key::new(Source::Model(format!("{k}.nif")), None, 1.0)].as_ref().unwrap()[0];
+                l.particles.iter().map(|q| (q.pos.to_array().map(f32::to_bits), q.vel.to_array().map(f32::to_bits), q.age.to_bits(), q.angle.to_bits(), q.trail.iter().map(|t| t.to_array().map(f32::to_bits)).collect::<Vec<_>>())).collect()
+            };
+            (ks.iter().map(|&k| of(k)).collect::<Vec<_>>(), p.most_alive)
+        };
+        let all: Vec<usize> = (0..12).collect();
+        assert!(all.iter().map(|&k| of(k).len()).sum::<usize>() > 2 * SHARED_FROM);
+        assert!(of(11).len() < SHARED_FROM, "alone, a system is moved on this thread");
+        let (together, most) = run(&all);
+        let alone: Vec<_> = all.iter().map(|&k| run(&[k])).collect();
+        for (k, (one, _)) in alone.iter().enumerate() {
+            assert!(!one[0].is_empty() && one[0].len() < of(k).len(), "some die, some live");
+            assert_eq!(together[k], one[0], "system {k}");
+        }
+        assert_eq!(most, alone.iter().map(|(_, most)| most).sum::<usize>());
     }
 
     /// With the profile aid's counts present, the draw counts each live system once a

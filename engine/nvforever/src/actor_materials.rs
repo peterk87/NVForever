@@ -280,14 +280,27 @@ impl Posing<'_, '_> {
     }
 }
 
+// One list per query walk. Its entries borrow shapes from the clips
+// and must not outlive the query or carry into another actor.
+fn clear_actor_values(values: &mut Vec<(&str, MaterialTarget, [f32; 3], f32)>, reuse: bool) {
+    if reuse {
+        values.clear();
+    } else {
+        *values = Vec::new();
+    }
+}
+
 /// Pose the driven materials of every animated actor (after its skeleton is posed).
 pub fn pose(mut actors: Query<(Entity, &BlendPlayer, Option<&mut ActorMaterials>)>, mut posing: Posing) {
     let look_again = posing.tick();
+    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let reuse = *REUSE.get_or_init(|| !std::env::var("NVF_ACTOR_MATERIAL_LIST").is_ok_and(|v| v.trim() == "0"));
+    let mut values = Vec::new();
     for (actor, player, am) in &mut actors {
         if am.is_none() && !nvf_assets::material_anim::drives_materials(player) {
             continue;
         }
-        let mut values = Vec::new();
+        clear_actor_values(&mut values, reuse);
         actor_material_values(player, &mut values);
         match am {
             Some(mut am) => posing.pose(actor, &mut am, &values, look_again),
@@ -389,6 +402,15 @@ mod tests {
     use fnv_nif::anim::{Channel, ValueTrack};
     use nvf_assets::anim_play::{BoundClip, Clip, Layer, MaterialTrack};
     use std::sync::Arc;
+
+    #[test]
+    fn another_actor_keeps_only_the_material_list_storage() {
+        let mut values = vec![("lamp", MaterialTarget::SelfIllum, [1.0; 3], 1.0)];
+        clear_actor_values(&mut values, true);
+        assert!(values.is_empty() && values.capacity() > 0);
+        clear_actor_values(&mut values, false);
+        assert_eq!(values.capacity(), 0);
+    }
 
     #[test]
     fn actor_emissive_clip_binds_glow_only_on_the_driven_shape() {

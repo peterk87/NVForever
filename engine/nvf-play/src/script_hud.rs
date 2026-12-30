@@ -327,6 +327,9 @@ fn view(hud: &ScriptHud, script: &ScriptState, sim: &SimState, player: Option<&c
 /// The adapter reads the drawing's subtitle selection before scripts [design].
 pub(crate) fn hud_subtitles_shown(hud: &ScriptHud, game: &fnv_game::Game<'_>, sim: &SimState, player: Option<&crate::player::Player>) -> bool {
     crate::hud_probe::add(crate::hud_probe::K::SubFromTiles, 1);
+    if quick_subtitles() {
+        return !select_subtitles(hud, game, sim, player, true).on_screen.is_empty();
+    }
     !hud_subtitle_texts(hud, game, sim, player).is_empty()
 }
 
@@ -338,6 +341,25 @@ pub(crate) fn hud_subtitle_texts(hud: &ScriptHud, game: &fnv_game::Game<'_>, sim
 }
 
 fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Option<&crate::player::Player>) -> Subtitles {
+    select_subtitles(hud, g, sim, player, false)
+}
+
+fn quick_subtitles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_QUICK_SUBTITLES").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The text being said and its response's index, by which [`Lines`] knows a line. `lone`: the
+/// line has one response, so the speaker's voice and timing cannot change the answer.
+fn response_text(texts: &[String], lone: bool, index: impl FnOnce() -> usize) -> Option<(usize, &String)> {
+    if lone && texts.len() <= 1 {
+        return texts.first().map(|t| (0, t));
+    }
+    let i = index();
+    texts.get(i).or_else(|| texts.last()).map(|t| (i, t))
+}
+
+fn select_subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Option<&crate::player::Player>, presence_only: bool) -> Subtitles {
     let t0 = crate::hud_probe::start();
     crate::hud_probe::add(crate::hud_probe::K::SubCalls, 1);
     let mut subs = Vec::new();
@@ -348,6 +370,8 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
     let talking = g.dialogue.is_some() || crate::coop_listen::holds_input();
     let mut wheel = None;
     let general = crate::voice::general_subtitles();
+    let quick = quick_subtitles();
+    let mut visible = None;
     for s in &g.speech {
         crate::hud_probe::add(crate::hud_probe::K::SubSpeech, 1);
         // A line the player does not hear has no subtitle (`crate::voice::audible`),
@@ -365,8 +389,21 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
         }
         crate::hud_probe::add(crate::hud_probe::K::SubHeard, 1);
         let Some(texts) = hud.lines.get(&s.info.0) else { continue };
-        let i = crate::voice::speech_response(g, sim, s);
-        let Some(text) = texts.get(i).or_else(|| texts.last()) else { continue };
+        // Tiles only ask whether any ordinary subtitle would be drawn.
+        // Skip the log and wheel, but still expand codes before testing for empty text.
+        if presence_only && (talking || !crate::voice::overheard_drawn(general, forced) || g.wheel_companion() == Some(s.speaker)) {
+            continue;
+        }
+        let lone = quick && g.data.infos.get(&s.info).is_none_or(|d| d.responses.len() <= 1);
+        let Some((i, text)) = response_text(texts, lone, || crate::voice::speech_response(g, sim, s)) else { continue };
+        if presence_only {
+            let text = crate::dialogue::shown_text(&g.expand_codes(text));
+            if !text.is_empty() {
+                visible = Some(text);
+                break;
+            }
+            continue;
+        }
         // A line said as another actor (Say's Actor) has that actor's name [design].
         let named = s.speaks_as.map(|b| std::borrow::Cow::Owned(g.data.name(b)));
         let who = named.or_else(|| sim.ref_name(Some(g), s.speaker.0)).map(std::borrow::Cow::into_owned).unwrap_or_else(|| g.data.name(s.speaker));
@@ -418,6 +455,10 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
             };
             drawn_lines.push(place, (s.info, i), shown);
         }
+    }
+    if presence_only {
+        crate::hud_probe::time(crate::hud_probe::K::SubNs, t0);
+        return Subtitles { on_screen: visible.into_iter().collect(), ..Default::default() };
     }
     subs.extend(log.texts());
     let on_screen = drawn_lines.texts();
@@ -636,6 +677,44 @@ pub fn menu_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_presence_follows_the_current_lines() {
+        use fnv_game::game::{LineLook, Speech};
+        let mut state = ScriptState::over_no_plugins();
+        let g = &mut state.rt.as_mut().unwrap().game;
+        let sim = crate::sim::test_world::sim(vec![], vec![]);
+        let mut hud = ScriptHud::default();
+        for id in [1, 2] {
+            g.speech.push(Speech {
+                speaker: FormId(100 + id), target: None, topic: FormId(200), info: FormId(id),
+                remaining: 1.0, say_to: false, greeting: false, farewell: false, conversation: None,
+                earlier_topics: Vec::new(), hello: false, look: LineLook::Both, response: 0,
+                force_subtitles: true, two_d: true, end_ran: false, remote: false,
+                leads_on: false, through: None, speaks_as: None,
+            });
+        }
+        for (a, b, expected) in [("", "second", true), ("", "", false), ("first", "second", true)] {
+            hud.lines.insert(1, vec![a.into()]);
+            hud.lines.insert(2, vec![b.into()]);
+            let quick = select_subtitles(&hud, g, &sim, None, true);
+            let full = subtitles(&hud, g, &sim, None);
+            assert_eq!(quick.on_screen.first(), full.on_screen.first());
+            assert_eq!(quick.on_screen.len(), usize::from(expected));
+        }
+    }
+
+    #[test]
+    fn single_subtitle_needs_no_voice_timing() {
+        let lines = [String::new(), String::from("next")];
+        assert_eq!(response_text(&[], true, || unreachable!()), None);
+        assert_eq!(response_text(&lines[..1], true, || unreachable!()), response_text(&lines[..1], false, || 0));
+        // A lone text of a line of several responses keeps the index of the one being said.
+        assert_eq!(response_text(&lines[..1], false, || 7), Some((7, &lines[0])));
+        for i in [0, 1, 7] {
+            assert_eq!(response_text(&lines, true, || i), response_text(&lines, false, || i));
+        }
+    }
 
     #[test]
     fn subtitle_log_reports_clearing_once_after_the_line() {

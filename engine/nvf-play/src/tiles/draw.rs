@@ -115,6 +115,7 @@ struct GlobalsWidths {
 }
 
 struct GlobalsWidthMeasurement {
+    cjk: u32,
     string: String,
     wrap: f64,
     font: f64,
@@ -153,16 +154,19 @@ pub struct TileFonts {
     /// The faces' fonts, owned, for the text widths a frame keeps back
     /// ([`fnv_game::ui_hud::defer`]); made again when a face is read.
     measure: Option<fnv_game::ui_hud::Measure>,
+    /// [`FontKit::widths_key`] of the tree and the faces `measure` was last given out for: the
+    /// HUD's text tiles all had the game's own fonts then.
+    measured_for: Option<(u64, u64, u64, usize, u32)>,
     /// What each notice text copy's width was last measured from
     /// ([`super::notices::write_widths`]).
     notice_widths: super::notices::WidthsWritten,
     /// The inputs and engine-owned dimensions from the last HUD text measurement.
     mod_widths: HashMap<TileId, ModTextMeasurement>,
-    /// Cached `(ui_instance_id, ui_shape, ui_value_gen, faces_len)` from the last
+    /// Cached `(ui_instance_id, ui_shape, ui_value_gen, faces_len, cjk_revision)` from the last
     /// `write_widths` pass, plus cached `unmeasured_texts` list keyed by `(ui_instance_id,
     /// ui_shape)` so unchanged frames avoid walking `HUDMainMenu` and save loads never alias
     /// stale `TileId`s [design].
-    widths_last_gen: Option<(u64, u64, u64, usize)>,
+    widths_last_gen: Option<(u64, u64, u64, usize, u32)>,
     unmeasured_cache: Option<UnmeasuredTexts>,
     globals_widths: GlobalsWidths,
 }
@@ -192,6 +196,7 @@ fn in_hud_copy(ui: &Ui, id: TileId) -> bool {
 const COPY_PASSES: usize = 6;
 
 struct ModTextMeasurement {
+    cjk: u32,
     ui_instance: u64,
     string: String,
     font: f64,
@@ -369,6 +374,13 @@ impl FontKit<'_> {
     /// `None` when a text tile's font is not read [design]. The text tiles' fonts are the
     /// same before and after [`fnv_game::ui_hud::write`], which sets no fonts.
     pub(crate) fn widths(&mut self, ui: &Ui) -> Option<fnv_game::ui_hud::Measure> {
+        // Asked in every frame whose writes are kept back (`super::write`): the text tiles and
+        // their fonts are gone through again only when a value or a tile changed.
+        if fnv_game::ui_hud::keeps() && self.fonts.measured_for == Some(self.widths_key(ui)) {
+            if let Some(measure) = &self.fonts.measure {
+                return Some(measure.clone());
+            }
+        }
         if !self.game_fonts(ui, &fnv_game::ui_hud::measured_texts(ui)) {
             return None;
         }
@@ -380,6 +392,8 @@ impl FontKit<'_> {
                 owned.get(&n).map_or(0.0, |f| measure(f, n, text, None).0)
             }));
         }
+        // After the faces were read: the key counts them.
+        self.fonts.measured_for = Some(self.widths_key(ui));
         self.fonts.measure.clone()
     }
 
@@ -420,8 +434,10 @@ impl FontKit<'_> {
         }
     }
 
-    fn widths_key(&self, ui: &Ui) -> (u64, u64, u64, usize) {
-        (ui.instance_id(), ui.shape(), ui.value_gen(), self.fonts.faces.len())
+    fn widths_key(&self, ui: &Ui) -> (u64, u64, u64, usize, u32) {
+        // A language switch or a system font arriving can change advances and
+        // wrapping without changing the text or the number of game fonts.
+        (ui.instance_id(), ui.shape(), ui.value_gen(), self.fonts.faces.len(), crate::cjk_font::revision())
     }
 
     /// Settle scripted traits before checking injected HUD sizing for this draw.
@@ -462,6 +478,7 @@ impl FontKit<'_> {
     /// width − text width) / 2 from its place) ran off the right edge of the view
     /// [observed 2026-11-21 in FadedLight's Nuclear Sunset fork, #4493].
     fn write_mod_widths(&mut self, ui: &mut Ui, late: bool) {
+        let cjk = crate::cjk_font::revision();
         let instance_id = ui.instance_id();
         let texts = self.unmeasured(ui);
         let tiles: Vec<(TileId, bool)> = texts.tiles.iter().map(|t| (*t, texts.copied.contains(t))).collect();
@@ -502,7 +519,7 @@ impl FontKit<'_> {
                 .filter(|serial| ui.trait_write_serial(tile, "width") == Some(*serial));
             let mut height_write = previous.and_then(|m| m.height_write)
                 .filter(|serial| ui.trait_write_serial(tile, "height") == Some(*serial));
-            let inputs_changed = previous.is_none_or(|m| m.string != string || m.font != font || m.wrap != wrap);
+            let inputs_changed = previous.is_none_or(|m| m.cjk != cjk || m.string != string || m.font != font || m.wrap != wrap);
             let write_width = t.get("width").is_none() || (width_write.is_some() && inputs_changed);
             let height_dirty = previous.is_some_and(|m| m.height_dirty) || inputs_changed;
             let write_height = measures_height && (t.get("height").is_none() || (height_write.is_some() && height_dirty));
@@ -539,6 +556,7 @@ impl FontKit<'_> {
                 height_write
             };
             self.fonts.mod_widths.insert(tile, ModTextMeasurement {
+                cjk,
                 ui_instance: instance_id,
                 string,
                 font,
@@ -553,6 +571,7 @@ impl FontKit<'_> {
 
     /// Hidden Globals samples can supply font metrics (`width` and `height`) to any menu's expressions [design, #6703].
     pub(super) fn write_globals_widths(&mut self, ui: &mut Ui) {
+        let cjk = crate::cjk_font::revision();
         let mut widths = std::mem::take(&mut self.fonts.globals_widths);
         widths.refresh(ui, || {
             super::menus::texts(ui, ui.globals()).into_iter()
@@ -585,7 +604,7 @@ impl FontKit<'_> {
             };
             let font = tile.get("font").map_or(0.0, Value::num);
             let wrap = tile.get("wrapwidth").map_or(0.0, Value::num);
-            let inputs_unchanged = previous.is_some_and(|m| m.string == string.as_ref() && m.wrap == wrap && m.font == font);
+            let inputs_unchanged = previous.is_some_and(|m| m.cjk == cjk && m.string == string.as_ref() && m.wrap == wrap && m.font == font);
             if inputs_unchanged && (!can_write_width || has_width) && (!can_write_height || has_height) {
                 continue;
             }
@@ -599,6 +618,7 @@ impl FontKit<'_> {
             }
             ui.set_trait(id, fnv_game::ui_hud::MEASURED_MARK, Value::Num(1.0));
             widths.measured.insert(id, GlobalsWidthMeasurement {
+                cjk,
                 string,
                 wrap,
                 font,
@@ -2128,7 +2148,9 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
         let mut pieces = pieces;
         if vector {
             // The prompt's pieces in the sharp design (`super::menus::sharp_prompt`).
-            drawn.prompt = ui.map_or_else(HashMap::new, |ui| super::menus::sharp_prompt(ui, &mut pieces));
+            // Closed, it has no pieces to look for by their names.
+            let open = !pieces.is_empty() || !passes_over_closed();
+            drawn.prompt = ui.filter(|_| open).map_or_else(HashMap::new, |ui| super::menus::sharp_prompt(ui, &mut pieces));
         }
         paint(&mut commands, drawn, pieces, target, Brightness::File, heading, ui, &mut kit, &mut nodes, &glyphs);
     }
@@ -2143,12 +2165,33 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
         && paused_now
         && view.page.as_deref() == Some(&crate::pause::Page::Main)
         && script.rt.as_ref().is_some_and(|rt| super::mods::pause_overlay_active(&rt.game.ui_tree));
-    let start_z = super::mods::pause_overlay_z(script.rt.as_ref().map(|rt| &rt.game.ui_tree), mods_on);
+    let start_shows = mods_on || pause_overlay_on || others.start.root.is_some();
+    let start_z = start_layer(start_shows || !passes_over_closed(), || super::mods::pause_overlay_z(script.rt.as_ref().map(|rt| &rt.game.ui_tree), mods_on));
     mods_page(&mut commands, &script, mods_on || pause_overlay_on, start_z, &mut kit, &mut others.start, &mut nodes, scale * interface::menu_scale(), heading, &glyphs);
     // The HUD at the UI scale (#1631): its places are written for a view 960 / scale units
     // high (`fnv_game::ui_hud::write`), a unit `scale` times the size it is in the menus.
     let _hud = crate::interface::hud_units();
     hud(&mut commands, &script, &view, &mut kit, &mut drawn, &mut nodes, scale * interface::ui_scale(), heading, &glyphs);
+}
+
+/// Whether what only an open menu needs is left out while it is closed ([`start_layer`], the
+/// prompt's sharp pieces). `NVF_CLOSED_MENUS=0` asks in every frame as before, to time one
+/// build both ways.
+fn passes_over_closed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_CLOSED_MENUS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The start menu's stacking level, asked for (`ask`, `super::mods::pause_overlay_z`) only
+/// while the menu `shows`: its page or its overlay is on, or the node of an earlier one still
+/// stands. With none of them [`paint`] makes nothing that could have a level, and asking reads
+/// up to three paths among the start menu's tiles.
+fn start_layer(shows: bool, ask: impl FnOnce() -> i32) -> i32 {
+    if shows {
+        ask()
+    } else {
+        super::mods::PAUSE_OVERLAY_Z
+    }
 }
 
 /// How bright the Pip-Boy's pages drawn from their files are painted: the hand-built pages'
@@ -3010,6 +3053,14 @@ mod tests {
         assert!(image.same_root(&sharper));
         assert_ne!(image, sharper);
         assert_eq!(sharper.scale, 1.0, "layout is not scaled twice: the camera's target does it");
+    }
+
+    /// [design] The start menu's level is worked out while something of it shows, by the
+    /// answer given then, and not asked for in the frames of play.
+    #[test]
+    fn a_closed_start_menu_is_not_asked_for_its_level() {
+        assert_eq!(start_layer(false, || panic!("asked while closed")), super::super::mods::PAUSE_OVERLAY_Z);
+        assert_eq!(start_layer(true, || super::super::mods::MODS_Z), super::super::mods::MODS_Z);
     }
 
     /// [design] The real drawing system over a runtime with the menu files read, the tutorial

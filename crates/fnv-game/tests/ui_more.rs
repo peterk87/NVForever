@@ -132,6 +132,26 @@ fn xml_strings_expand_live_player_codes_and_preserve_script_writes() {
     assert_eq!(read(&mut g, "Codes/Name/string"), s("&PCName;"));
 }
 
+/// The player's texts are compared with the tree's before they are made: each one that changed
+/// reaches it, and unchanged ones are known to be there.
+#[test]
+fn a_changed_name_or_sex_reaches_the_tree_and_the_same_texts_are_known() {
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with("codes.xml", r#"
+        <menu name="Codes"><text name="Who"><string><copy>&PCName;/&PCSex;/&PCSexPronoun;/&PCSexPossessive;</copy></string></text></menu>
+    "#);
+    g.ui_tree.load_menu(&src, "codes.xml").unwrap();
+    let read = |g: &mut Game| fnv_game::ui_functions::call(g, "GetUIString", &[s("Codes/Who/string")]).unwrap().unwrap();
+    g.player.name = Some("Courier Six".into());
+    assert_eq!(read(&mut g), s("Courier Six/male/he/his"));
+    let race = string(&g, "strings()/&PCRace;");
+    assert!(g.ui_tree.has_player_text(["Courier Six", &race, "male", "he", "his"]));
+    assert!(!g.ui_tree.has_player_text(["Courier Six", &race, "male", "he", "her"]), "the last one is compared too");
+    g.player.female = Some(true);
+    assert_eq!(read(&mut g), s("Courier Six/female/she/her"), "the name the same, the sex changed");
+}
+
 /// The engine's frame as `tiles::update` has it: the gradients stepped, the tree worked
 /// out, the attachments pruned.
 fn frame(g: &mut Game, dt: f64) {

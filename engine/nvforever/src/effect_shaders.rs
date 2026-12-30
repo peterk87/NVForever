@@ -421,6 +421,33 @@ fn overlay_material(s: &EffectShader, color: [u8; 3], texture: Option<Handle<Ima
     m
 }
 
+// Both passes visit the loaded meshes, but usually just a few references
+// have an effect. Reject most misses with one bit before looking up a
+// material or hashing a form. Collisions still go through the exact map.
+struct Targets([u64; 32]);
+
+impl Targets {
+    fn of(ids: impl Iterator<Item = u32>, filter: bool) -> Self {
+        if !filter {
+            return Self([u64::MAX; 32]);
+        }
+        let mut bits = [0; 32];
+        for id in ids {
+            bits[(id as usize >> 6) & 31] |= 1u64 << (id & 63);
+        }
+        Self(bits)
+    }
+
+    fn may_cover(&self, id: u32) -> bool {
+        self.0[(id as usize >> 6) & 31] & (1u64 << (id & 63)) != 0
+    }
+}
+
+fn filter_targets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_SHADER_TARGETS").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// A reference's drawn meshes an effect shader covers: not the overlays themselves, nor
 /// the full-detail ring's draw-only copies (`nvf_play::DrawOnly`, full_detail.rs, #2701):
 /// a scripted effect, its add-on models and its particles go on the loaded reference only.
@@ -601,7 +628,11 @@ fn play(
     // Cover only the references targeted by active shaders; animate the materials.
     type Drawn<'a> = (Entity, &'a Mesh3d, Option<&'a SkinnedMesh>, &'a Handle<NifMaterial>);
     let mut by_ref: HashMap<u32, Vec<Drawn<'_>>> = st.active.values().map(|a| (a.on, Vec::new())).collect();
+    let targets = Targets::of(by_ref.keys().copied(), filter_targets());
     for (e, rv, mesh, skin, mat, blend) in &drawn {
+        if !targets.may_cover(rv.0) {
+            continue;
+        }
         let Some(mat) = nvf_assets::nif_surface_blend::source_material(mat, blend) else { continue };
         if let Some(list) = by_ref.get_mut(&rv.0) {
             list.push((e, mesh, skin, mat));
@@ -838,7 +869,11 @@ pub(crate) fn cover(
     let st = &mut *st;
     type Drawn<'a> = (Entity, &'a Mesh3d, Option<&'a SkinnedMesh>, &'a Handle<NifMaterial>);
     let mut by_ref: HashMap<u32, Vec<Drawn<'_>>> = st.active.values().map(|a| (a.on, Vec::new())).collect();
+    let targets = Targets::of(by_ref.keys().copied(), filter_targets());
     for (e, rv, mesh, skin, mat, blend) in &drawn {
+        if !targets.may_cover(rv.0) {
+            continue;
+        }
         let Some(mat) = nvf_assets::nif_surface_blend::source_material(mat, blend) else { continue };
         if let Some(list) = by_ref.get_mut(&rv.0) {
             list.push((e, mesh, skin, mat));
@@ -1230,6 +1265,18 @@ mod tests {
     use bevy::ecs::message::Messages;
     use bevy::math::Affine2;
     use nvf_assets::nif_material::{Falloff, NO_HOLES};
+
+    #[test]
+    fn target_bits_reject_misses_and_leave_collisions_to_the_exact_lookup() {
+        let ids = [0, 63, 64, 2048, 0xff00_5544, u32::MAX];
+        let targets = Targets::of(ids.into_iter(), true);
+        assert!(ids.into_iter().all(|id| targets.may_cover(id)));
+        assert!(targets.may_cover(4096));
+        assert!(!targets.may_cover(65));
+        let next = Targets::of([65].into_iter(), true);
+        assert!(next.may_cover(65) && !next.may_cover(64));
+        assert!(Targets::of(ids.into_iter(), false).may_cover(65));
+    }
 
     /// #2701: a scripted effect never covers the full-detail ring's draw-only copy of a
     /// reference, only the loaded reference's meshes.

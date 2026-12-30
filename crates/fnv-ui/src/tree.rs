@@ -1133,8 +1133,21 @@ impl Ui {
     }
 
     /// The loaded menu of that name (any case).
+    ///
+    /// Each root is looked up once and its name compared first: two names of different length
+    /// are told apart without their letters, where the kind's word had to be read from every
+    /// root before. Asked many times a frame, most of all for menus that are not open. The
+    /// answer is the same in either order; `NVF_CLOSED_MENUS=0` compares as before, to time
+    /// one build both ways.
     pub fn menu(&self, name: &str) -> Option<TileId> {
-        self.menus().find(|&r| self.tile(r).name.eq_ignore_ascii_case(name))
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("NVF_CLOSED_MENUS").map_or(true, |v| v.trim() != "0")) {
+            return self.menus().find(|&r| self.tile(r).name.eq_ignore_ascii_case(name));
+        }
+        self.roots.iter().copied().find(|&r| {
+            let root = self.tile(r);
+            root.name.eq_ignore_ascii_case(name) && root.kind == "menu"
+        })
     }
 
     fn new_tile(&mut self, kind: &str, name: &str, parent: Option<TileId>, origin: Origin) -> TileId {
@@ -2196,6 +2209,14 @@ impl Ui {
                 self.set_trait_str(strings, name, text);
             }
         }
+    }
+
+    /// Whether the player character strings are `texts` already: [`Ui::set_player_text`] would
+    /// write nothing.
+    pub fn has_player_text(&self, texts: [&str; expr::PLAYER_TEXT_CODES.len()]) -> bool {
+        let Some(strings) = self.strings else { return true };
+        let tile = self.tile(strings);
+        expr::PLAYER_TEXT_CODES.into_iter().zip(texts).all(|(name, text)| matches!(tile.get(name), Some(Value::Str(old)) if old == text))
     }
 
     /// Sets a tile's string trait without allocating a new `String` when the trait

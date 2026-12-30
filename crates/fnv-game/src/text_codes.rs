@@ -12,6 +12,12 @@ impl Game<'_> {
     }
 
     pub(crate) fn refresh_ui_player_text(&mut self) {
+        // Asked in every frame (`crate::ui_loading::sync`), and the tree nearly always has these
+        // texts: compared before any is made.
+        let now = fnv_ui::expr::PLAYER_TEXT_CODES.map(|code| self.player_code_text(&code[1..code.len() - 1]).unwrap_or_default());
+        if crate::ui_hud::keeps() && self.ui_tree.has_player_text(now) {
+            return;
+        }
         let texts = self.ui_player_text();
         self.ui_tree.set_player_text(texts.each_ref().map(String::as_str));
     }
@@ -49,22 +55,37 @@ impl Game<'_> {
     }
 
     fn code_text(&self, name: &str) -> Option<String> {
+        if let Some(text) = self.player_code_text(name) {
+            return Some(text.to_string());
+        }
+        // A game setting's text; a number setting as its number [hypothesis: the page
+        // speaks of strings only].
+        Some(match self.world.setting_value(name)? {
+            fnv_sim::settings::Setting::Str(s) => s.clone(),
+            fnv_sim::settings::Setting::Float(x) => fnv_script::vm::number_text(f64::from(*x)),
+            fnv_sim::settings::Setting::Int(x) => x.to_string(),
+            fnv_sim::settings::Setting::Raw(_) => return None,
+        })
+    }
+
+    /// The text of one of the player character codes ([`fnv_ui::expr::PLAYER_TEXT_CODES`],
+    /// `name` without its `&` and `;`, in any case); `None` for any other.
+    fn player_code_text(&self, name: &str) -> Option<&str> {
         let p = FormId::PLAYER_REF;
-        let female = self.actor_female(p);
-        Some(match name.to_ascii_lowercase().as_str() {
-            "pcname" => self.player.name.clone().or_else(|| self.data.full_names.get(&FormId::PLAYER_BASE).cloned()).unwrap_or_default(),
-            "pcrace" => self.actor_race(p).and_then(|r| self.data.full_names.get(&r).cloned()).unwrap_or_default(),
-            "pcsex" => (if female { "female" } else { "male" }).to_string(),
-            "pcsexpronoun" => (if female { "she" } else { "he" }).to_string(),
-            "pcsexpossessive" => (if female { "her" } else { "his" }).to_string(),
-            // A game setting's text; a number setting as its number [hypothesis: the page
-            // speaks of strings only].
-            _ => match self.world.setting_value(name)? {
-                fnv_sim::settings::Setting::Str(s) => s.clone(),
-                fnv_sim::settings::Setting::Float(x) => fnv_script::vm::number_text(f64::from(*x)),
-                fnv_sim::settings::Setting::Int(x) => x.to_string(),
-                fnv_sim::settings::Setting::Raw(_) => return None,
-            },
+        let is = |code: &str| name.eq_ignore_ascii_case(code);
+        let by_sex = |female: &'static str, male: &'static str| if self.actor_female(p) { female } else { male };
+        Some(if is("pcname") {
+            self.player.name.as_deref().or_else(|| self.data.full_names.get(&FormId::PLAYER_BASE).map(String::as_str)).unwrap_or_default()
+        } else if is("pcrace") {
+            self.actor_race(p).and_then(|r| self.data.full_names.get(&r)).map_or("", String::as_str)
+        } else if is("pcsex") {
+            by_sex("female", "male")
+        } else if is("pcsexpronoun") {
+            by_sex("she", "he")
+        } else if is("pcsexpossessive") {
+            by_sex("her", "his")
+        } else {
+            return None;
         })
     }
 }

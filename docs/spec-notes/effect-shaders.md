@@ -99,6 +99,11 @@ Read here as [hypothesis where marked]:
 
 ## 4. Drawing (nvforever `effect_shaders.rs`) and what is not drawn
 
+- [design] At both playback and coverage, a bit for the low eleven bits of each
+  target ID rules out unrelated meshes before material lookup. A set bit still
+  requires the full ID to match. Rebuild it for each pass so newly drawn meshes
+  and material changes keep their place. `NVF_SHADER_TARGETS=0` admits every mesh
+  to the original lookup.
 - Membrane: every mesh drawn for the reference gets an overlay drawn on the same
   surface (the same mesh and skin), unlit, with the fill texture and colour at the fill
   alpha, plus a second overlay for the edge: the edge colour at the edge alpha, scaled
@@ -308,6 +313,10 @@ Drawn here [hypothesis or design where marked]:
 - Blend: as the membrane's destination blend (One: added) [design, §4]. Not built: the
   particle z test "Always Show" (seen through walls).
 - When the play ends, no more are born; those alive live out their time.
+
+[design] Particle tint uses space for the three record keys and two white ends
+on the stack, retaining the authored order and endpoint alpha. Set
+`NVF_PARTICLE_TINT_STACK=0` to compare the two temporary vectors per particle.
 
 ## 7. Holes
 

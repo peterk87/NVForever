@@ -102,7 +102,13 @@ pub fn normalize_sound_path(raw: &str) -> Option<String> {
 /// Read an NVForever KF `ScriptLine: <command>` key, with a case-insensitive
 /// prefix and a nonempty trimmed command [design, `docs/spec-notes/ext-knvse.md`].
 pub fn parse_script_line(key: &str) -> Option<&str> {
-    let key = key.trim();
+    // Asked of every key of every playing clip in every frame, and hardly one is.
+    const NAME: &[u8] = b"scriptline";
+    let key = key.trim_start();
+    if !key.as_bytes().get(..NAME.len()).is_some_and(|b| b.eq_ignore_ascii_case(NAME)) {
+        return None;
+    }
+    let key = key.trim_end();
     let (head, rest) = key.split_once(':')?;
     if !head.trim().eq_ignore_ascii_case("scriptline") {
         return None;
@@ -151,7 +157,8 @@ pub fn parse(key: &str) -> Option<KeySound<'_>> {
 /// start (keys there included).
 pub fn passed<'a>(keys: &'a [(f32, String)], start: f32, from: Option<f32>, to: f32) -> impl Iterator<Item = &'a str> + 'a {
     let from = from.unwrap_or(start - 1e-4);
-    let back_to = loop_start(keys).filter(|l| to >= l - 1e-4).unwrap_or(start);
+    // Only a clip that went round went back to anywhere.
+    let back_to = if to >= from { start } else { loop_start(keys).filter(|l| to >= l - 1e-4).unwrap_or(start) };
     keys.iter()
         .filter(move |(t, _)| if to >= from { *t > from && *t <= to } else { *t > from || (*t >= back_to - 1e-4 && *t <= to) })
         .map(|(_, k)| k.as_str())
@@ -159,7 +166,11 @@ pub fn passed<'a>(keys: &'a [(f32, String)], start: f32, from: Option<f32>, to: 
 
 /// The time of a clip's `StartLoop` key (any case, spaces ignored), if it has one.
 fn loop_start(keys: &[(f32, String)]) -> Option<f32> {
-    keys.iter().find(|(_, k)| k.lines().any(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>().eq_ignore_ascii_case("startloop"))).map(|(t, _)| *t)
+    let is = |line: &str| {
+        let mut name = "startloop".chars();
+        line.chars().filter(|c| !c.is_whitespace()).all(|c| name.next().is_some_and(|n| n.eq_ignore_ascii_case(&c))) && name.next().is_none()
+    };
+    keys.iter().find(|(_, k)| k.lines().any(is)).map(|(t, _)| *t)
 }
 
 /// The gait of a movement clip: its `Enum: Armor…`/`Foley…` keys say it; else its name
@@ -640,6 +651,10 @@ mod tests {
             Some(r#"FixtureRef.AuxVarSetStr "*_Fixture" "Fixture\Prop.nif""#)
         );
         assert_eq!(parse_script_line("scriptLine: Player.Say Hit"), Some("Player.Say Hit"));
+        assert_eq!(parse_script_line(" \t SCRIPTLINE : a:b "), Some("a:b"));
+        for not in ["", "script", "scriptline", "ScriptLine:", "scriptlines: x", "Sound: scriptline: x", "s\u{e9}riptline: x", "\u{3000}"] {
+            assert_eq!(parse_script_line(not), None, "{not:?}");
+        }
         assert_eq!(parse_script_line("  SCRIPTLINE :  imod MoonshineIS  "), Some("imod MoonshineIS"));
         assert_eq!(parse_script_line("ScriptLine:   "), None);
         assert_eq!(parse_script_line("Sound: NPCHumanEatingFoodChewy"), None);

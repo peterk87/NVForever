@@ -57,10 +57,26 @@ pub fn lean_deg(v: Vec3) -> Option<f32> {
 type Watched = (&'static ActorRig, &'static GlobalTransform, &'static Locomotion, Option<&'static crate::idles::ActorIdle>, Option<&'static Name>);
 type Excluded = (Without<Dying>, Without<Corpse>, Without<KnockedOut>, Without<OnFurniture>);
 
+fn upright_bones(tips: &mut Tips, path: &str, borrow: bool, find: impl FnOnce() -> Option<(usize, usize)>) -> Option<(usize, usize)> {
+    // Many actors wear the same rig. Only a new key needs an owned path.
+    if borrow {
+        if let Some(pair) = tips.bones.get(path) {
+            return *pair;
+        }
+        let pair = find();
+        tips.bones.insert(path.to_owned(), pair);
+        pair
+    } else {
+        *tips.bones.entry(path.to_owned()).or_insert_with(find)
+    }
+}
+
 fn watch(mut tips: ResMut<Tips>, actors: Query<Watched, Excluded>, globals: Query<&GlobalTransform>) {
+    static BORROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let borrow = *BORROW.get_or_init(|| !std::env::var("NVF_UPRIGHT_PATH").is_ok_and(|v| v.trim() == "0"));
     let tips = &mut *tips;
     for (rig, root, lo, idle, name) in &actors {
-        let bones = *tips.bones.entry(rig.skeleton.clone()).or_insert_with(|| {
+        let bones = upright_bones(tips, &rig.skeleton, borrow, || {
             let find = |n: &str| rig.skel.by_name.get(n).copied();
             let (p, h) = (find("Bip01 Pelvis")?, find("Bip01 Head")?);
             // Only a skeleton that stands upright in its bind pose: a four-legged one's
@@ -104,6 +120,16 @@ fn report(mut exit: MessageReader<AppExit>, tips: Res<Tips>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_paths_share_both_hits_and_misses() {
+        let mut tips = Tips::default();
+        for (path, pair) in [("a", Some((1, 2))), ("b", None)] {
+            assert_eq!(upright_bones(&mut tips, path, true, || pair), pair);
+            assert_eq!(upright_bones(&mut tips, path, true, || unreachable!()), pair);
+            assert_eq!(upright_bones(&mut tips, path, false, || unreachable!()), pair);
+        }
+    }
 
     #[test]
     fn the_lean_is_measured_from_up() {

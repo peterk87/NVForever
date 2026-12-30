@@ -138,8 +138,7 @@ fn alpha_mode(dest_blend: u32) -> AlphaMode {
 /// A particle's tint as display values: converted to linear, the alpha kept
 /// (`particles.rs`, `display_colour`).
 fn display_colour(c: [f32; 4]) -> [f32; 4] {
-    let l = Color::srgb(c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)).to_linear();
-    [l.red, l.green, l.blue, c[3]]
+    crate::particles::display_colour(c)
 }
 
 /// The material of a play's particles: unlit from its making to its end, so its shader

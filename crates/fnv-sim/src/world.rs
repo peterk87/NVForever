@@ -593,10 +593,50 @@ fn next_world_serial() -> u64 {
     WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32
 }
 
-/// The time globals [`World::set_global`] has to recognise, as the load order names them.
+/// The time globals as the load order names them: what [`World::set_global`] has to
+/// recognise, and what the clock is read from ([`World::calendar`]).
 struct TimeGlobalIds {
+    year: Option<FormId>,
+    month: Option<FormId>,
+    day: Option<FormId>,
     hour: Option<FormId>,
     days_passed: Option<FormId>,
+    time_scale: Option<FormId>,
+}
+
+impl TimeGlobalIds {
+    /// As the plugins have them, whatever forms are defined in the run just now.
+    fn of(forms: &FormStore) -> TimeGlobalIds {
+        let id = |edid: &str| forms.edids.get(&edid.to_ascii_lowercase()).copied().filter(|id| forms.globals.contains_key(id));
+        TimeGlobalIds {
+            year: id(clock::GAME_YEAR),
+            month: id(clock::GAME_MONTH),
+            day: id(clock::GAME_DAY),
+            hour: id(clock::GAME_HOUR),
+            days_passed: id(clock::GAME_DAYS_PASSED),
+            time_scale: id(clock::TIME_SCALE),
+        }
+    }
+
+    /// The global that a name of `clock` stands for.
+    fn named(&self, edid: &str) -> Option<FormId> {
+        match edid {
+            clock::GAME_YEAR => self.year,
+            clock::GAME_MONTH => self.month,
+            clock::GAME_DAY => self.day,
+            clock::GAME_HOUR => self.hour,
+            clock::GAME_DAYS_PASSED => self.days_passed,
+            clock::TIME_SCALE => self.time_scale,
+            _ => None,
+        }
+    }
+}
+
+/// `NVF_CLOCK_GLOBALS=0`: the clock's globals are looked up by name at every read, as before
+/// [`TimeGlobalIds`] had them all, to compare.
+fn clock_globals_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_CLOCK_GLOBALS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Session-only descriptor for a directly cloned non-actor scene base. It is not
@@ -704,7 +744,7 @@ pub struct World<'a> {
     globals: BTreeMap<FormId, f32>,
     /// The digits of the time globals their f32 cannot hold.
     fine_clock: clock::FineClock,
-    /// Resolved once as `set_global` is on the scripts' hot path; `forms` is not replaced after construction [design: nothing assigns `World::forms`].
+    /// Resolved once as `set_global` is on the scripts' hot path and the clock is read many times a frame; `forms` is not replaced after construction [design: nothing assigns `World::forms`].
     time_global_ids: TimeGlobalIds,
     /// Unloaded cells and the GameDaysPassed at which they were unloaded.
     detached_cells: BTreeMap<FormId, f32>,
@@ -873,7 +913,7 @@ impl<'a> World<'a> {
             temporary_scene_ref_models: BTreeMap::new(),
             globals: BTreeMap::new(),
             fine_clock: clock::FineClock::default(),
-            time_global_ids: TimeGlobalIds { hour: forms.by_edid(clock::GAME_HOUR), days_passed: forms.by_edid(clock::GAME_DAYS_PASSED) },
+            time_global_ids: TimeGlobalIds::of(forms),
             detached_cells: BTreeMap::new(),
             quest_objects: BTreeMap::new(),
             default_open: BTreeMap::new(),
@@ -2752,8 +2792,16 @@ impl<'a> World<'a> {
         Ok(())
     }
 
+    /// A global of the clock (a name of [`clock`]) and its value now. The plugins' tables
+    /// stay as they are once read, so the name is looked up once ([`TimeGlobalIds`]). Only
+    /// a form defined in the run can take a name over: while there is any, the name is
+    /// looked up again each time.
     fn time_global(&self, edid: &str) -> Result<(FormId, f32), SimError> {
-        let (id, _) = self.forms.global_by_edid(edid).ok_or_else(|| SimError::MissingGlobal(edid.to_string()))?;
+        let kept = if clock_globals_kept() && self.forms.as_authored() { self.time_global_ids.named(edid) } else { None };
+        let id = match kept {
+            Some(id) => id,
+            None => self.forms.global_by_edid(edid).ok_or_else(|| SimError::MissingGlobal(edid.to_string()))?.0,
+        };
         Ok((id, self.global(id)?))
     }
 
@@ -3836,3 +3884,7 @@ mod placed_hot_tests;
 #[cfg(test)]
 #[path = "activate_tests.rs"]
 mod activate_tests;
+
+#[cfg(test)]
+#[path = "clock_globals_tests.rs"]
+mod clock_globals_tests;

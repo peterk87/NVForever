@@ -998,6 +998,12 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
   counts as an advance does: 50 is two days on at 2:00, so 10 is eight hours on and the
   date rolls two days (three past midnight when the hour has gone by); a negative hour
   rolls no days back [design].
+- **Reading the clock** [design]: the load order's names of the time globals are looked up
+  once, when the world is made (`TimeGlobalIds`, `crates/fnv-sim/src/world.rs`), and
+  `World::calendar`, `time_scale` and what advances the clock read the globals by their
+  ids: the engine asks for the clock some ten times a frame. While a Code Mod has a form
+  defined or patched, whose Editor ID could be one of those names, they are looked up by
+  name at each read. `NVF_CLOCK_GLOBALS=0` always does that, to time one build both ways.
 
 ## 6. Capturing the oracle (in-game)
 

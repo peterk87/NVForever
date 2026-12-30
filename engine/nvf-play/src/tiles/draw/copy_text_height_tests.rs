@@ -92,6 +92,29 @@ fn nested_texts_are_sized_and_placed_in_the_frame_the_words_change() {
 }
 
 #[test]
+fn enabling_cjk_rewraps_an_unchanged_copy() {
+    let mut ui = hud(r#"<rect name="justify_center_text">
+        <text name="Label"><font>3</font><wrapwidth>40</wrapwidth>
+            <string><copy src="parent()" trait="string"/></string>
+        </text>
+    </rect>"#);
+    with_fonts(|kit| {
+        let text = "甲乙丙丁";
+        for c in text.chars() {
+            kit.fonts.faces.get_mut(&3).unwrap().font.extra.insert(c, fnv_font::Glyph { width: 20.0, ..default() });
+        }
+        say(&mut ui, text);
+        kit.write_widths(&mut ui);
+        assert_eq!(read(&ui, "Label", "height"), Some(30.0));
+        crate::cjk_font::with_enabled_for_test(|| {
+            kit.write_widths(&mut ui);
+            assert_eq!(read(&ui, "Label", "width"), Some(40.0));
+            assert_eq!(read(&ui, "Label", "height"), Some(62.0));
+        });
+    });
+}
+
+#[test]
 fn a_script_that_changes_the_words_is_settled_before_the_draw() {
     let mut ui = hud(NESTED);
     with_fonts(|kit| {
