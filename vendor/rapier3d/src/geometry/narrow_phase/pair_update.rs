@@ -1,3 +1,4 @@
+// Modified by NVForever: a pair without contacts is looked at again before it can meet, contact points are chosen with the skins, a skin may be negative, and a pair with the pair filter alone may be taken over; see README.nvforever.md.
 //! The per-pair contact-update kernel shared by `compute_contacts`' serial and
 //! parallel dispatch paths: contact recycling, pair filtering, manifold
 //! computation, solver-contact generation, and begin/end-touch bookkeeping.
@@ -64,6 +65,56 @@ pub(super) const OUTCOME_FULL_COMPOSITE: u8 = 5;
 // incremental reconcile needs, so the graph must be rebuilt from scratch (rare).
 pub(super) const OUTCOME_CLEARED_IN_GRAPH: u8 = 6;
 
+/// NVForever: `IntegrationParameters::default().normalized_prediction_distance`. fnv-phys raises
+/// it by the terrain's skin outdoors, and the points of a contact need no more than one of the two.
+const OWN_PREDICTION: Real = 0.02;
+
+/// NVForever: how far apart two colliders' skins keep them. A negative skin takes from the
+/// other's, never more than there is.
+fn contact_skins(co1: &crate::geometry::Collider, co2: &crate::geometry::Collider) -> Real {
+    (co1.contact_skin() + co2.contact_skin()).max(0.0)
+}
+
+/// NVForever: whether a pair's one hook is the pair filter and the hooks let such a pair be
+/// taken over from its last full update (`PhysicsHooks::recycles_filtered_pairs`).
+fn filter_alone(active_hooks: ActiveHooks, hooks: &dyn PhysicsHooks) -> bool {
+    active_hooks == ActiveHooks::FILTER_CONTACT_PAIRS && hooks.recycles_filtered_pairs()
+}
+
+/// NVForever: whether the pair filter, asked now, gives a pair the solver flags its manifolds
+/// were made with at its last full update. `false` sends the pair through the full update,
+/// which asks the filter again and drops or rebuilds the contacts as it always did. The flags
+/// are worked out as the full update works them out.
+fn filter_keeps_flags(
+    pair: &ContactPair,
+    co1: &crate::geometry::Collider,
+    co2: &crate::geometry::Collider,
+    bodies: &RigidBodySet,
+    colliders: &ColliderSet,
+    hooks: &dyn PhysicsHooks,
+) -> bool {
+    let context = PairFilterContext {
+        bodies,
+        colliders,
+        rigid_body1: co1.parent.map(|p| p.handle),
+        rigid_body2: co2.parent.map(|p| p.handle),
+        collider1: pair.collider1,
+        collider2: pair.collider2,
+    };
+    let Some(mut solver_flags) = hooks.filter_contact_pair(&context) else {
+        return false;
+    };
+    if !co1.flags.solver_groups.test(co2.flags.solver_groups)
+        || co1.is_deformable_collider()
+        || co2.is_deformable_collider()
+    {
+        solver_flags.remove(SolverFlags::COMPUTE_RIGID_IMPULSES);
+    }
+    pair.solver_manifolds()
+        .iter()
+        .all(|m| m.data.solver_flags == solver_flags)
+}
+
 /// The per-pair contact update shared by `NarrowPhase::compute_contacts`'
 /// single-threaded and parallel dispatch paths; returns an `OUTCOME_*` tag.
 #[allow(clippy::too_many_arguments)]
@@ -120,18 +171,34 @@ pub(super) fn process_pair(
             let recycle_safe = ColliderChanges::IN_MODIFIED_SET
                 | ColliderChanges::POSITION
                 | ColliderChanges::LOCAL_MASS_PROPERTIES;
-            let hooks_involved = !(co1.flags.active_hooks | co2.flags.active_hooks).is_empty();
+            let active_hooks = co1.flags.active_hooks | co2.flags.active_hooks;
+            // NVForever: a pair with the pair filter alone is taken over as well when the
+            // hooks say so. The filter is still asked, every step (below); a pair with a hook
+            // that rewrites the solver contacts keeps the full update.
+            let filtered = filter_alone(active_hooks, hooks);
+            let hooks_involved = !active_hooks.is_empty() && !filtered;
 
             if ((co1.changes | co2.changes) & !recycle_safe).is_empty() && !hooks_involved {
                 let pos12 = co1.pos.inv_mul(&co2.pos);
                 // Conservative bound on how far any contact point moved in
                 // the pair's local space since the last full update (chord
                 // form, no `atan2`; see `relative_pose_drift`).
-                let drift = crate::geometry::contact_pair::relative_pose_drift(
-                    &state.pos12,
-                    &pos12,
-                    state.max_extent,
-                );
+                // NVForever: a negative extent bounds the first collider's shape alone, and the
+                // drift is then that of the first collider as the second sees it
+                // (`ContactRecycleState::max_extent`).
+                let drift = if state.max_extent.is_sign_negative() {
+                    crate::geometry::contact_pair::relative_pose_drift(
+                        &state.pos12.inverse(),
+                        &co2.pos.inv_mul(&co1.pos),
+                        -state.max_extent,
+                    )
+                } else {
+                    crate::geometry::contact_pair::relative_pose_drift(
+                        &state.pos12,
+                        &pos12,
+                        state.max_extent,
+                    )
+                };
                 // The solver arms and normal are frozen in world space while
                 // recycled, so each body's *absolute* rotation since the
                 // freeze must stay small too (bound: cos Δθ > 0.98).
@@ -142,7 +209,36 @@ pub(super) fn process_pair(
                             &co2.pos.rotation,
                         ));
 
-                if drift <= state.max_drift && rot_cos > 0.98 {
+                // NVForever: a pair without contacts is only known to be farther apart than
+                // the prediction distance. Against something fixed, which nothing else would
+                // keep a body from passing, what is left of that distance after the drift
+                // has to hold for the step to come too: a fast body is otherwise through in
+                // that step, with no contact found. So it is for a pair taken over though it
+                // has a pair filter, with contacts or without: against something fixed it
+                // reaches nothing its last full update did not see (see `max_drift` below).
+                let may_meet = (state.apart || filtered) && {
+                    let motion = |co: &crate::geometry::Collider| match co.parent {
+                        Some(p) if !bodies[p.handle].is_fixed() => {
+                            let rb = &bodies[p.handle];
+                            Some(rb.ccd.max_point_velocity(&rb.vels, rb.mprops.max_extent()) * dt)
+                        }
+                        _ => None,
+                    };
+                    match (motion(co1), motion(co2)) {
+                        (Some(m), None) | (None, Some(m)) => drift + m > state.max_drift,
+                        _ => false,
+                    }
+                };
+
+                let same_skins = state.skins == contact_skins(co1, co2);
+                // NVForever: the filter comes last, so it is asked here only of a pair that
+                // would otherwise be taken over.
+                if drift <= state.max_drift
+                    && rot_cos > 0.98
+                    && !may_meet
+                    && same_skins
+                    && (!filtered || filter_keeps_flags(pair, co1, co2, bodies, colliders, hooks))
+                {
                     // Recycling can't change the qualified-manifold count: only recompute
                     // a count-cleared hint (pair slept, or state was deserialized).
                     // SAFETY: each pair is processed at most once per update (disjoint slots).
@@ -323,7 +419,7 @@ pub(super) fn process_pair(
         let soft_margin1 = rb1.map_or(0.0, |rb| co1.soft_motion_margin(rb));
         let soft_margin2 = rb2.map_or(0.0, |rb| co2.soft_motion_margin(rb));
         let soft_body_prediction = soft_margin1 + soft_margin2;
-        let contact_skin_sum = co1.contact_skin() + co2.contact_skin();
+        let contact_skin_sum = contact_skins(co1, co2);
         let soft_ccd_prediction1 = rb1.map(|rb| rb.soft_ccd_prediction()).unwrap_or(0.0);
         let soft_ccd_prediction2 = rb2.map(|rb| rb.soft_ccd_prediction()).unwrap_or(0.0);
         let effective_prediction_distance = if soft_ccd_prediction1 > 0.0
@@ -544,7 +640,9 @@ pub(super) fn process_pair(
                 manifold,
                 &mut selected,
                 &mut num_selected,
-                prediction_distance,
+                // NVForever: the points' distances are the bare shapes', which rest the
+                // skins apart.
+                prediction_distance.max(contact_skin_sum + OWN_PREDICTION),
             );
 
             // Sort points lexicographically on the contact plane (in `local_n1`'s orthonormal-
@@ -579,7 +677,7 @@ pub(super) fn process_pair(
             for contact_id in &selected[..num_selected] {
                 //     // manifold.points.iter().enumerate() {
                 let contact = &manifold.points[*contact_id];
-                let effective_contact_dist = contact.dist - co1.contact_skin() - co2.contact_skin();
+                let effective_contact_dist = contact.dist - contact_skin_sum;
 
                 let keep_solver_contact =
                     effective_contact_dist < prediction_distance + soft_body_prediction || {
@@ -701,14 +799,29 @@ pub(super) fn process_pair(
             }
         }
 
+        // NVForever: a hook that rewrote the solver contacts leaves nothing to take over. The
+        // hook may be taken off its collider afterwards, and what it left (no contact at
+        // all, say) would then go on being solved in place of the pair's own contacts.
+        let rewritten = active_hooks.contains(ActiveHooks::MODIFY_SOLVER_CONTACTS);
+        if rewritten {
+            rigid.recycle_state = None;
+        }
+
         // Remember the relative configuration this full update ran at, so
         // subsequent steps can recycle the pair while it stays close to it.
-        if contact_recycle_distance > 0.0 {
+        if contact_recycle_distance > 0.0 && !rewritten {
             // Computing the local AABBs goes through a dyn Shape call per
             // collider per full update; the extents only change when a
             // shape does, so reuse the previous full update's value.
             let shapes_changed =
                 (co1.changes | co2.changes).contains(crate::geometry::ColliderChanges::SHAPE);
+            // NVForever: a pair with the pair filter alone, taken over because the hooks say
+            // so, is measured round the smaller of its two shapes. Every contact point lies on
+            // both shapes, so the smaller one's bound holds for all of them; the larger one's
+            // turned the least rotation of a limb on a terrain cell into metres of drift, and
+            // such a pair was worked out anew in every step it was not dead still. A negative
+            // extent says the smaller shape is the first collider's (see the drift above).
+            let filtered = filter_alone(active_hooks, hooks);
             let max_extent = match &rigid.recycle_state {
                 Some(state) if !shapes_changed => state.max_extent,
                 _ => {
@@ -716,13 +829,23 @@ pub(super) fn process_pair(
                         let aabb = co.shape.compute_local_aabb();
                         aabb.mins.length().max(aabb.maxs.length())
                     };
-                    origin_radius(co1).max(origin_radius(co2))
+                    let (extent1, extent2) = (origin_radius(co1), origin_radius(co2));
+                    if !filtered {
+                        extent1.max(extent2)
+                    } else if extent2 <= extent1 {
+                        extent2
+                    } else {
+                        -extent1
+                    }
                 }
             };
             // A pair without contacts has an (unknown) separation larger than
             // the prediction distance. Cap its recycle window by the
             // prediction distance so an incoming contact can't be missed.
-            let max_drift = if rigid.has_any_active_contact() {
+            // NVForever: so is the window of a pair measured round its smaller shape, with
+            // contacts or without: it reaches nothing the last full update did not see.
+            let apart = !rigid.has_any_active_contact();
+            let max_drift = if !apart && !filtered {
                 contact_recycle_distance
             } else {
                 contact_recycle_distance.min(prediction_distance)
@@ -733,6 +856,8 @@ pub(super) fn process_pair(
                 rot2: co2.pos.rotation,
                 max_extent,
                 max_drift,
+                apart,
+                skins: contact_skin_sum,
             });
         }
     }

@@ -268,6 +268,36 @@ impl IslandManager {
         self.persistent.body_island(bodies, handle)
     }
 
+    /// NVForever: splits the sleeping island of `handle` into its connected parts now, if it
+    /// lost a body or a joint that may have held it together, and gives each part a sleeping
+    /// chunk of its own. The step splits awake islands only, so that waking a body woke all
+    /// that had hung together with it by a body since removed.
+    pub fn split_sleeping_island_of(&mut self, bodies: &mut RigidBodySet, handle: RigidBodyHandle) {
+        let Some(id) = self.persistent.body_island(bodies, handle) else { return };
+        let Some(island) = self.persistent.islands.get(id as usize) else { return };
+        if !island.sleeping || island.constraint_remove_count == 0 {
+            return;
+        }
+        let members = island.bodies.clone();
+        self.persistent.split_island_now(bodies, id);
+
+        // The bodies of each part, by the chunk they are in.
+        let mut parts: Vec<((u32, u32), Vec<RigidBodyHandle>)> = Vec::new();
+        for h in members {
+            let ids = &bodies[h].ids;
+            let key = (ids.island_id, ids.active_island_id);
+            match parts.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, part)) => part.push(h),
+                None => parts.push((key, vec![h])),
+            }
+        }
+        for ((_, chunk), part) in parts {
+            if self.islands.get(chunk as usize).is_some_and(|c| c.bodies.len() > part.len()) {
+                self.extract_sleeping_sub_island(bodies, chunk as usize, Island { bodies: part });
+            }
+        }
+    }
+
     /// Handles of dynamic and kinematic rigid-bodies that are currently active (i.e. not sleeping).
     #[inline]
     pub fn active_bodies(&self) -> impl Iterator<Item = RigidBodyHandle> + '_ {

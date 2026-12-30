@@ -1,0 +1,12 @@
+[[scenario]]
+name = "strip-securitron-on-the-road"
+source = "player report 2026-12-25: \"some things may be floating from the ground like the securitron on the strip\". An actor that has not walked was drawn at the height the data places it at, and the data places most a little over the ground; docs/spec-notes/floating-actors.md §9"
+note = "Check the wheel of the Securitron 0x0013BB1F at the north gate before it walks."
+areas = ["actors"]
+paths = ["engine/nvforever/src/actor_feet.rs", "engine/nvforever/src/residents.rs", "engine/nvf-play/src/phys.rs"]
+env = { NVF_TEST_ACTOR_FEET = "8:4000", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "8.5:strip_securitron_on_the_road.png" }
+args = ["--play", "--world", "TheStripWorldNew", "--pos=-112,3080,1030", "--heading", "0", "--pitch", "-10", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 10
+expect = [
+  { re = 'actor feet: 0013BB1F VStreetSecuritron at .*, root (?P<n>-?[\d.]+) above the drawn ground', range = [-1.0, 1.0], label = "the Securitron's wheel stands on the road" },
+]

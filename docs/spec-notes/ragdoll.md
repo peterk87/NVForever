@@ -250,6 +250,33 @@ only when no constraint joins them and their shapes are more than 1 unit apart i
 bind pose (an arm lies on the chest, not in it; neighbours that overlap by construction
 do not fight their joints). Explosions push ragdoll bodies like other loose bodies.
 
+**Contacts kept between steps** [design, 2026-12-26]. A pair of a ragdoll collider and
+anything else that has barely moved since its contacts were last worked out keeps those
+contacts for the step, as rapier lets every pair of other loose bodies (contact recycling,
+`vendor/rapier3d/README.nvforever.md`). Before, no such pair ever did: rapier works out a
+pair with a hook anew in every step, and every ragdoll collider has the contact filter
+above. So each limb of each moving corpse was tested against the terrain, the meshes and
+the corpses it lay on 60 times a second, also in the second or two it lies nearly still
+before it is held at rest.
+
+- What stays: the filter is asked for every pair in every step, and a pair it refuses
+  loses its contacts in that step (a reference set to pass through its corpse, a limb let
+  through furniture). A limb beyond a wall or a floor (below) is worked out in full in
+  every step, and so is every pair while the world holds a living actor's rig for a code
+  mod (its contacts are read as they are). A limb in free fall or thrown moves farther in
+  one step than a pair may be kept for, and is worked out as before.
+- What differs: a slow limb's contacts are worked out anew once any point of it has moved
+  3.5 units against the other shape outdoors (1.4 units indoors: the smaller of rapier's
+  0.05 m and the contact prediction distance) or the limb has turned 11.5°, not in every
+  step. In between, the contact points ride with the bodies and the solver corrects their
+  distances from the bodies' poses, as for a crate or a can lying on a mesh. Against the
+  terrain and other fixed things the way the limb may go in the coming step is counted
+  in, so it reaches nothing its last full test did not see. What reads a pair's contact
+  points between two full tests (the ragdoll probe's depths, `free_parted_limbs`) reads
+  them as old as that.
+- `NVF_PHYS_RAGDOLL_PAIR_REUSE=0` is the old way (`fnv_phys::ragdoll::reuses_pairs`;
+  tests `crates/fnv-phys/tests/filtered_pairs.rs`).
+
 **Corpse against corpse** (#910). Two *small* ragdolls of different actors pass
 through each other [design; hypothesis: whether the original lets corpses pass through
 each other is not known]. Small means the bind-pose shapes, actor scale included, fit
@@ -374,6 +401,27 @@ moves (mantis nymphs at the player's feet, frame-rate-audit.md §2), and at the 
 peak 6-7 ragdolls moved at once; the youngest 4 are most likely the ones just killed in
 view [engineering choice].
 
+**Limbs beyond a wall or a floor (2026-12-25).** An actor that dies beside a wall has a hand
+through it, one on a thin floor its feet a little under it, and a limb flung hard is through a
+board before the next look. Rooms and rocks are sheets of triangles without an inside: from the
+moment a limb's middle is beyond the sheet, contacts hold it there, and the corpse comes to rest
+with an arm in the wall. So, while a corpse moves (`crates/fnv-phys/src/ragdoll/sides.rs`)
+[design; what the original does about it is not known]:
+
+- 15 times a second the way from each body's middle over the joint's pivot to the next one's is
+  looked at for a fixed surface that lies between them, from either end. Corpses at rest, and a
+  reference the corpse passes through anyway, do not count.
+- The bodies parted from the heaviest part of the corpse are its **astray** limbs
+  (`PhysWorld::ragdoll_astray`). Until none is left, looked at every step, each is drawn back over
+  the surface at 150 units/s at least (`BACK_SPEED`), and no fixed thing's contact pushes it the
+  other way, nor the solid it is in any way but back: a wall's box pushes a low arm down into
+  the floor. The floor stays solid to an arm in a wall.
+- After 1.5 s in all (`LONGEST`) the corpse is let be: something holds the limb there. One laid at rest
+  so is logged: `ragdoll: actor <id> is held at rest with N bodies beyond <whose surface>`.
+
+It goes by the same switch as the loose items' rules, `NVF_PHYS_SIDES=0` (physics.md §5.6).
+See `hands_in_a_wall_and_feet_in_a_floor_come_back_into_the_room`.
+
 **Limbs held off their joints (#8921).** A person killed against a shelf can have an arm
 or the head on the other side of a thin board from the body it is jointed to: the pose it
 died in is partly in the furniture, or the fall drives it there. The joint draws the two
@@ -390,16 +438,23 @@ a row frees bodies of the fixed references that touch either of its two
 (`PhysWorld::free_parted_limbs`) [design]: the one farther from the trunk, and the one
 touched, pass through that reference from then on. A reference that only holds a body up
 (it pushes within 60 degrees of straight up, `SQUARELY`) stays solid, so a limb does not
-sink into the floor it lies on, unless it pushes the body away from the other one or lies
+sink into the floor it lies on, unless the target pivot lies at least 3 units behind it [design] and it pushes against the pull or lies
 between the joint's two pivots (a shelf's board). The trunk (the ragdoll's first body) never
 passes through anything, so a corpse cannot fall through a floor; terrain and loose objects
 stop a freed limb as before. With it 193 of the 200 were calm, none was freed of the floor,
 and 2 ended under its 2 units thick box, as 2 did with no limb freed (the fall drives them
 through). An arm behind a wall, on the floor like the rest of the body, comes back through
 the wall and stays on the floor
-(`an_arm_behind_a_wall_is_freed_of_the_wall_and_not_the_floor`). The log line is
+(`an_arm_behind_a_wall_comes_back_and_stays_on_the_floor`). Since 2026-12-25 a limb is drawn
+back over the board first (above), and nothing is freed meanwhile. The log line is
 `ragdoll: actor <id>: N bodies held off their joints by fixed references pass through them
 now`; N counts each body once per reference.
+
+[design] The gap was measured wrongly: the pivots, which are in the bodies' frames,
+were taken to be in the bones'. For people the two are the same. Of a creature or a robot whose
+bodies are turned against their bones (Securitrons, turrets, giant ants, many others) every
+joint looked parted, and the corpse was let through whatever it touched
+(`a_creature_whose_bodies_are_turned_against_their_bones_is_freed_of_nothing`).
 
 Not covered: a trunk that itself starts inside a thin board (a living actor's capsule keeps
 it out of furniture), or a corpse that starts half through a floor, which shake to their

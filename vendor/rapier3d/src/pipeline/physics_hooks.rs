@@ -1,3 +1,4 @@
+// Modified by NVForever: the hooks may let a pair with the pair filter alone be taken over from its last full update; see README.nvforever.md.
 #[cfg(feature = "alloc")]
 use crate::dynamics::{RigidBodyHandle, RigidBodySet};
 #[cfg(feature = "alloc")]
@@ -260,6 +261,25 @@ pub trait PhysicsHooks: crate::utils::MaybeSync {
     /// contacts.
     fn filter_contact_pair(&self, _context: &PairFilterContext) -> Option<SolverFlags> {
         Some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+    }
+
+    /// NVForever: whether a contact pair whose only active hook is
+    /// `ActiveHooks::FILTER_CONTACT_PAIRS` may be taken over from its last full update while
+    /// its colliders have barely moved, as a pair without hooks is
+    /// (`IntegrationParameters::contact_recycling`). `false`, the default, is the published
+    /// behaviour: a pair with any hook is worked out anew in every step.
+    ///
+    /// [`Self::filter_contact_pair`] is still asked for such a pair in every step, and the pair
+    /// gets its full update in the step the answer changes: `None` drops its contacts at once,
+    /// other solver flags rebuild them. The filter is asked a second time in that step, so
+    /// its answer must depend on the pair and the world alone, not on how often it is asked.
+    ///
+    /// Such a pair is measured round the smaller of its two shapes, and never taken over
+    /// farther than the prediction distance from where it was last worked out; against a
+    /// fixed collider the way it may go in the coming step counts as well. A pair with
+    /// `ActiveHooks::MODIFY_SOLVER_CONTACTS` is never taken over.
+    fn recycles_filtered_pairs(&self) -> bool {
+        false
     }
 
     /// Applies the intersection pair filter.

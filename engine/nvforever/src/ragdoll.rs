@@ -821,7 +821,7 @@ fn start(
         // A body is drawn its rest gap below its character's feet (`drawn_sink`), in the
         // ground's contact shell: its ragdoll starts at the character's height, clear of
         // that shell, or it never settles.
-        let lift = if stored.is_some() { 0.0 } else { phys.drawn_sink_of(rig.reference) };
+        let lift = if stored.is_some() { 0.0 } else { phys.ragdoll_raise_of(rig.reference) };
         let nodes = nodes.map(|n| n.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect::<Vec<_>>());
         let Some(mut nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
         // The joints dismemberment cut: those this physics world knows of, and for a pose
@@ -1593,6 +1593,13 @@ pub(crate) fn pose(
                     }
                 };
                 probe(&phys, &mut ragdolls, &c, id, how, wake, limit);
+            }
+            // Once, as it comes to rest: this is asked of the resting ones each frame.
+            if !phys.world.is_ragdoll_at_rest(id) {
+                let beyond = phys.world.ragdoll_astray(id);
+                if let Some((_, of)) = beyond.first() {
+                    info!("ragdoll: actor {id:08X} is held at rest with {} bodies beyond {of:?}", beyond.len());
+                }
             }
             phys.world.set_ragdoll_at_rest(id);
             c.settle_contacts = None;

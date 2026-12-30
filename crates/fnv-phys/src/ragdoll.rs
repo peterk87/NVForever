@@ -19,7 +19,8 @@
 //!   with characters (they walk through corpses as they do through hit volumes); between
 //!   two bodies of one ragdoll only when they are not joined and do not touch in the bind
 //!   pose (so an arm rests on the chest instead of inside it, and overlapping neighbours
-//!   do not fight their joints).
+//!   do not fight their joints). A pair that has barely moved keeps the contacts it had
+//!   ([`reuses_pairs`]); the filter above is asked in every step all the same.
 //!
 //! - **Rest** [design]: a ragdoll that has come to rest is held with fixed bodies until a
 //!   hit or a blast ([`PhysWorld::set_ragdoll_at_rest`]). Before that the game settles it
@@ -41,6 +42,7 @@ use std::sync::Arc;
 
 pub mod calm;
 mod motors;
+mod sides;
 pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
 
 /// Largest friction given to a ragdoll collider [design: some stored values (10 on the
@@ -235,6 +237,8 @@ pub(crate) struct RagdollBodies {
     through: Vec<(u16, u32)>,
     /// The joints it last found parted (by stored index).
     parted: Vec<usize>,
+    /// Its limbs beyond a wall or a floor (`sides`).
+    pub(crate) sides: sides::LimbSides,
 }
 
 /// A joint whose two pivots are farther apart than this, game units, is held open by what
@@ -245,6 +249,12 @@ const PARTED: f32 = 4.0;
 /// gap of its parted joint to be what holds that open: the cosine between the push and that
 /// way [design, #8921: within 60 degrees].
 const SQUARELY: f32 = 0.5;
+
+/// How far behind the surface a body lies on the pivot it is drawn to must be for that
+/// surface to be what lies between the two, game units: more than a limb is pressed into
+/// a floor for a moment, less than the way through a board to a limb under it (the
+/// thinnest boards are 2 thick, and a limb's pivot is its radius off them) [design].
+const BEHIND: f32 = 3.0;
 
 /// How many joints each body is from the first, the trunk (`usize::MAX`: not joined to it).
 fn steps_from_trunk(data: &Ragdoll) -> Vec<usize> {
@@ -265,12 +275,28 @@ fn steps_from_trunk(data: &Ragdoll) -> Vec<usize> {
     steps
 }
 
+/// Whether a ragdoll collider's pair that has barely moved keeps the contacts of the step
+/// that last worked them out, as rapier lets every pair without hooks
+/// (`IntegrationParameters::contact_recycling`; rapier's README.nvforever.md). Without it
+/// every limb of every moving corpse was tested against the ground, the meshes and the other
+/// corpses under it in every step, though most of a corpse's moving time it lies nearly
+/// still. `NVF_PHYS_RAGDOLL_PAIR_REUSE=0` is the old way.
+pub fn reuses_pairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PHYS_RAGDOLL_PAIR_REUSE").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Contact filtering for ragdoll colliders (see the module notes).
 pub(crate) struct RagdollHooks<'a> {
     pub ragdolls: &'a BTreeMap<u32, RagdollBodies>,
     pub of_body: &'a HashMap<RigidBodyHandle, (u32, u16)>,
     /// References that pass through one actor's ragdoll ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub passes: &'a HashMap<u32, u32>,
+    /// Whether a pair the filter lets through may keep its contacts while it has barely
+    /// moved ([`reuses_pairs`]). Not while the world holds a living actor's rig for a code
+    /// mod: its bodies' contacts are read as they are in every step
+    /// ([`PhysWorld::ragdoll_touches`]), and a living actor's are left as they were.
+    pub reuse: bool,
 }
 
 impl PhysicsHooks for RagdollHooks<'_> {
@@ -296,6 +322,28 @@ impl PhysicsHooks for RagdollHooks<'_> {
             (Some(a), None) => self.meets(a, owner(c.collider2)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES),
             (None, Some(b)) => self.meets(b, owner(c.collider1)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES),
             (None, None) => Some(SolverFlags::COMPUTE_RIGID_IMPULSES),
+        }
+    }
+
+    /// The filter above reads the world as it is and nothing else, so a pair it lets
+    /// through may keep its contacts while it lies nearly still ([`reuses_pairs`]). It is
+    /// asked in every step all the same: a reference set to pass through the corpse, a limb
+    /// let through furniture or a gore piece's owner changes its answer at once.
+    fn recycles_filtered_pairs(&self) -> bool {
+        self.reuse
+    }
+
+    /// Asked only for a ragdoll with a limb beyond a wall or a floor: nothing fixed pushes
+    /// that limb farther that way (`sides`).
+    fn modify_solver_contacts(&self, c: &mut ContactModificationContext) {
+        let fixed = |b: Option<RigidBodyHandle>| b.and_then(|h| c.bodies.get(h)).is_none_or(|b| b.is_fixed());
+        let wrong_way = |b: Option<RigidBodyHandle>, by: ColliderHandle, push: Vector| b.and_then(|h| self.of_body.get(&h)).is_some_and(|&(f, i)| self.ragdolls.get(&f).is_some_and(|r| r.sides.is_wrong_way(i, by, push)));
+        let Some(normal) = c.rigid().map(|m| *m.normal) else { return };
+        // The normal points from the first to the second.
+        if fixed(c.rigid_body2) && wrong_way(c.rigid_body1, c.collider2, -normal) || fixed(c.rigid_body1) && wrong_way(c.rigid_body2, c.collider1, normal) {
+            if let Some(m) = c.rigid_mut() {
+                m.solver_contacts.clear();
+            }
         }
     }
 }
@@ -637,7 +685,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new() };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new(), sides: Default::default() };
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -1012,15 +1060,20 @@ impl PhysWorld {
     /// parted by more than [`PARTED`] now and at the last call, the body farther from the
     /// trunk (the first body) passes from now on through the fixed references that touch
     /// either of the two. What only holds one of them up stays solid, the floor they lie on,
-    /// unless it pushes the body away from the other or lies between the joint's two pivots.
+    /// unless the other's pivot is on its far side ([`BEHIND`]) and it pushes the body away
+    /// from there or lies between the joint's two pivots.
     /// The trunk itself never passes through anything. Returns how many
     /// bodies were newly freed of a reference. To be called every so often
     /// ([`calm::CALM_WINDOW`]), not every step: a blow parts a joint for a moment too.
     pub fn free_parted_limbs(&mut self, form_id: u32) -> usize {
         let Some(r) = self.ragdolls.get(&form_id).filter(|r| !r.at_rest && !r.object && !r.living) else { return 0 };
+        if r.sides.is_drawn_back() {
+            return 0;
+        }
         let pose = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h)).map(|b| *b.position());
         let far = PARTED * self.k;
-        let at = |i: usize, pivot: [f32; 3]| Some(pose(i)? * r.local.get(i).and_then(|l| loose_pose(l, self.k))?.inverse() * (vec3(pivot) * r.scale * self.k));
+        // The pivots are in the bodies' frames, not their bones'.
+        let at = |i: usize, pivot: [f32; 3]| Some(pose(i)? * (vec3(pivot) * r.scale * self.k));
         // The parted joints, and the line from one pivot to the other.
         let gaps: Vec<(usize, Ray)> = (r.data.joints.iter().enumerate())
             .filter(|(ji, _)| !r.cut.contains(ji))
@@ -1038,7 +1091,7 @@ impl PhysWorld {
                 continue;
             }
             // Each body is drawn along the gap to the other's pivot.
-            for (i, pull) in [(a, gap.dir.normalize_or_zero()), (b, -gap.dir.normalize_or_zero())] {
+            for (i, pull, to) in [(a, gap.dir.normalize_or_zero(), gap.point_at(1.0)), (b, -gap.dir.normalize_or_zero(), gap.origin)] {
                 let Some(body) = r.bodies[i].and_then(|h| self.w.bodies.get(h)) else { continue };
                 for &c in body.colliders() {
                     for pair in self.w.contact_pairs_with(c).filter(|p| p.has_any_active_contact()) {
@@ -1048,11 +1101,20 @@ impl PhysWorld {
                             continue;
                         }
                         let Some(Owner::Ref { form_id: f, .. }) = Owner::decode(other.user_data) else { continue };
-                        // A manifold's normal points from the first collider to the second.
-                        let mut pushes = pair.manifolds().iter().filter(|m| !m.data.solver_contacts.is_empty()).map(|m| if first { -m.data.normal } else { m.data.normal });
-                        let against = pushes.clone().any(|p| p.dot(pull) < -SQUARELY);
-                        let holds_up = pushes.any(|p| p.z > SQUARELY);
-                        if against || !holds_up || other.shape().intersects_ray(other.position(), &gap, 1.0) {
+                        // A manifold's normal points from the first collider to the second; the
+                        // contact point on a fixed body is kept in the world.
+                        let mut pushes = pair.manifolds().iter().filter_map(|m| {
+                            let on = m.data.solver_contacts.first()?;
+                            Some(if first { (-m.data.normal, on.anchor2) } else { (m.data.normal, on.anchor1) })
+                        });
+                        // A floor under both bodies pushes up on one drawn down to the other,
+                        // or lies between the pivots by the little one is pressed into it; but
+                        // the pivot the body is drawn to is not under the floor: that holds
+                        // nothing apart.
+                        let mut behind = pushes.clone().filter(|(p, on)| (to - on).dot(*p) < -BEHIND * self.k);
+                        let holds_up = pushes.any(|(p, _)| p.z > SQUARELY);
+                        let between = || other.shape().intersects_ray(other.position(), &gap, 1.0);
+                        if !holds_up || behind.any(|(p, _)| p.dot(pull) < -SQUARELY || p.z > SQUARELY && between()) {
                             for one in [outer, i].into_iter().filter(|&i| i != 0).map(|i| (i as u16, f)) {
                                 if !r.through.contains(&one) && !freed.contains(&one) {
                                     freed.push(one);
@@ -1357,7 +1419,8 @@ impl PhysWorld {
         if self.ragdolls.is_empty() && self.gore.is_empty() {
             self.w.step();
         } else {
-            let hooks = RagdollHooks { ragdolls: &self.ragdolls, of_body: &self.ragdoll_of, passes: &self.passes_ragdoll };
+            let reuse = reuses_pairs() && !self.ragdolls.values().any(|r| r.living);
+            let hooks = RagdollHooks { ragdolls: &self.ragdolls, of_body: &self.ragdoll_of, passes: &self.passes_ragdoll, reuse };
             self.w.step_with_events(&hooks, &());
         }
     }

@@ -72,7 +72,7 @@ Golf and expects that count to be 0.
   dropped to the ground; Poindexter's reference is 28 units above the landscape. With
   `--play` the physics puts walking residents on the ground; a resident that never walks
   keeps its placed height [observed in code: `residents.rs` gives physics only to
-  walkers]. Not changed.
+  walkers]. Not changed then; since 2026-12-25 it is drawn on the ground (§9).
 
 ## 6. Boots above the ground (owner report 2026-10-16)
 
@@ -147,7 +147,7 @@ a reference tilted more than about 5°. The body can then be drawn above its fee
 negative sink): on the porch 2.8 above. A resident standing without a character is
 drawn the same way when its feet are where a character rests (the contact shell above
 the collision under them, within 0.5: after a walk, MoveTo onto that height); others
-(a placed height, the navmesh's height) stay at their feet
+(a placed height, the navmesh's height) stayed at their feet until §9
 (`PhysState::standing_drawn_feet`). Foot IK (actors.md §13) puts each foot on the same
 drawn ground (`PhysState::drawn_over`), or it lowered the raised body back onto the
 collision.
@@ -194,3 +194,13 @@ accumulated motion of a clip counts from its start]. A clip that drives
 `a_clip_with_a_pelvis_track_keeps_its_root_turn`). After the fix the same TTW run logs
 Simms's head 0° off the player at the end of his first line (−37° before) and the
 conversation frames show him square to the camera, looking at it [observed].
+
+## 9. Actors standing above the ground
+
+[design] An actor without a character, free of furniture and able to walk
+(`Stands::Free`), is drawn on the ground its character would stand on. Check from
+8 units above the feet (`STAND_UNDER_FLOOR`) to 96 below (`NPC_SNAP_DOWN`), allowing
+for road decks (physics.md §6.11.1). Preserve the old placement for rooted actors,
+furniture, deep water and missing footing. Leave the reference where it was.
+A ragdoll starts at the drawn height plus the contact offset (`PhysState::ragdoll_raise_of`).
+See the Strip gate Securitron (0x0013BB1F) in smoke scenario `strip-securitron-on-the-road`.

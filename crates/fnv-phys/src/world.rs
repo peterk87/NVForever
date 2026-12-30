@@ -454,7 +454,7 @@ pub struct PhysWorld {
     pub(crate) w: PhysicsWorld,
     /// Metres per game unit (rapier's internal length unit).
     pub(crate) k: f32,
-    terrain: BTreeMap<(i32, i32), ColliderHandle>,
+    pub(crate) terrain: BTreeMap<(i32, i32), ColliderHandle>,
     terrain_friction: f32,
     pub(crate) refs: BTreeMap<u32, Vec<RigidBodyHandle>>,
     /// The node each body of a reference hangs on, in `refs`' order (`crate::script`).
@@ -510,7 +510,7 @@ pub struct PhysWorld {
     pub(crate) struck: Vec<RigidBodyHandle>,
     /// Dynamic bodies added asleep ([`PreparedRef::asleep`]) whose contacts have not been
     /// found yet (see [`PhysWorld::update_queries`]).
-    pending_sleep: Vec<RigidBodyHandle>,
+    pub(crate) pending_sleep: Vec<RigidBodyHandle>,
     pub(crate) steps: u64,
     /// Game seconds stepped: each step's `dt` summed ([`PhysWorld::stepped_secs`]).
     stepped_secs: f64,
@@ -539,6 +539,8 @@ pub struct PhysWorld {
     /// Bodies and colliders rapier disabled for state that went NaN or infinite
     /// (`crate::quarantine`).
     pub(crate) quarantined: crate::quarantine::Quarantined,
+    /// Loose things kept on their side of what they lie on (`crate::sides`).
+    pub(crate) sides: crate::sides::Sides,
     /// Owner-scoped spring-damped rigid-body grabs solved inside `step()`.
     mod_grabs: BTreeMap<u64, (crate::movement_mod::ModGrabSpec, RigidBodyHandle)>,
     next_mod_grab: u64,
@@ -632,6 +634,7 @@ impl PhysWorld {
             before: Default::default(),
             zones: Default::default(),
             quarantined: Default::default(),
+            sides: crate::sides::Sides::new(),
             mod_grabs: BTreeMap::new(),
             next_mod_grab: 0,
             vehicles: BTreeMap::new(),
@@ -717,7 +720,7 @@ impl PhysWorld {
         {
             return false;
         }
-        self.remove_bodies(form_id);
+        self.remove_bodies(form_id, false);
         let owner = Owner::Ref { form_id, object: 0, layer: crate::layers::STATIC };
         let k = self.k;
         let pose = Pose::from_translation(Vec3::new(center[0] * k, center[1] * k, center[2] * k));
@@ -817,7 +820,7 @@ impl PhysWorld {
         let Ok(shape) = SharedShape::trimesh(pts, indices.to_vec()) else {
             return false;
         };
-        self.remove_bodies(form_id);
+        self.remove_bodies(form_id, false);
         let owner = Owner::Ref { form_id, object: 0, layer: crate::layers::STATIC };
         let body = self.insert_body(RigidBodyBuilder::fixed().user_data(owner.encode()));
         self.refs.entry(form_id).or_default().push(body);
@@ -833,7 +836,7 @@ impl PhysWorld {
     /// pose and objects. Replaces an earlier add of the same reference's bodies; its placed
     /// water is kept (see [`PhysWorld::add_ref`]).
     pub fn insert_ref(&mut self, p: PreparedRef) -> AddReport {
-        self.remove_bodies(p.form_id);
+        self.remove_bodies(p.form_id, false);
         let mut report = AddReport { errors: p.errors, ..Default::default() };
         let mut handles = Vec::new();
         for o in p.objects {
@@ -897,6 +900,10 @@ impl PhysWorld {
             }
             if hold {
                 self.pending_sleep.push(body);
+                if !o.rooted {
+                    let at = *self.w.bodies[body].position();
+                    self.sides.placed(body, at);
+                }
             }
             handles.push(body);
         }
@@ -921,6 +928,11 @@ impl PhysWorld {
             if o.restitution.is_finite() && o.restitution >= 0.0 {
                 c = c.restitution(o.restitution);
             }
+            let shell = if shell.is_finite() && shell > 0.0 { shell } else { 0.0 };
+            // Loose bodies rest on the shells of both (`crate::sides`, `fit_shell`).
+            if self.sides.has_shells() {
+                c = c.contact_skin(shell * self.k);
+            }
             let h = self.w.insert_collider(c, Some(body));
             if !leaf.materials.is_empty() {
                 self.materials.insert(h, leaf.materials);
@@ -928,7 +940,7 @@ impl PhysWorld {
                 // A convex leaf: one material for the whole of it.
                 self.materials.insert(h, Arc::new([code]));
             }
-            if shell.is_finite() && shell > 0.0 {
+            if shell > 0.0 {
                 self.shells.insert(h, shell);
             }
         }
@@ -1003,7 +1015,7 @@ impl PhysWorld {
     /// on it wakes and falls.
     pub fn remove_ref(&mut self, form_id: u32) -> bool {
         let water = self.water.remove_ref(form_id);
-        self.remove_bodies(form_id) || water
+        self.remove_bodies(form_id, false) || water
     }
 
     /// [`Self::remove_ref`] for a reference that was disabled: loose things asleep on it
@@ -1013,7 +1025,8 @@ impl PhysWorld {
         for (support, resting) in self.asleep_on(form_id) {
             self.w.narrow_phase.removal_leaves_asleep(support, resting);
         }
-        self.remove_ref(form_id)
+        let water = self.water.remove_ref(form_id);
+        self.remove_bodies(form_id, true) || water
     }
 
     /// The loose bodies of other references that are asleep and touch reference `form_id`,
@@ -1036,8 +1049,9 @@ impl PhysWorld {
         out
     }
 
-    /// Remove a reference's bodies only.
-    fn remove_bodies(&mut self, form_id: u32) -> bool {
+    /// Remove a reference's bodies only; `leaving_rest`: as
+    /// [`Self::remove_ref_leaving_rest`] does.
+    fn remove_bodies(&mut self, form_id: u32, leaving_rest: bool) -> bool {
         self.break_joints_for_world_ref(form_id);
         self.passes_ragdoll.remove(&form_id);
         let Some(bodies) = self.refs.remove(&form_id) else { return false };
@@ -1047,9 +1061,13 @@ impl PhysWorld {
         }
         self.keyframed.remove(&form_id);
         self.wind.remove(&form_id);
+        // What lay on them or in them (`crate::sides`).
+        let near = self.lies_on(&bodies, leaving_rest);
+        self.loosen_near(&bodies, leaving_rest);
         for b in bodies {
             self.remove_body(b);
         }
+        self.settle_neighbours(near, leaving_rest);
         self.mark_dirty(DirtyBy::Bodies);
         true
     }
@@ -1083,6 +1101,7 @@ impl PhysWorld {
         }
         self.w.remove_body(b);
         self.before.forget(b);
+        self.sides_forget(b);
         self.mark_dirty(DirtyBy::Bodies);
     }
 
@@ -1283,6 +1302,22 @@ impl PhysWorld {
             }
         }
         woken
+    }
+
+    /// Put reference `form_id`'s dynamic bodies to sleep where they are, the opposite of
+    /// [`PhysWorld::wake_ref`]: for a body with nothing loaded under it yet. Returns how many
+    /// bodies there were.
+    pub fn rest_ref(&mut self, form_id: u32) -> usize {
+        let mut rested = 0;
+        for &b in self.refs.get(&form_id).into_iter().flatten() {
+            if let Some(body) = self.w.bodies.get_mut(b).filter(|x| x.is_dynamic()) {
+                body.set_linvel(Vector::ZERO, false);
+                body.set_angvel(Vector::ZERO, false);
+                body.sleep();
+                rested += 1;
+            }
+        }
+        rested
     }
 
     /// Strike a reference's dynamic body at `at` with `impulse` (mass × game units per
@@ -1520,6 +1555,7 @@ impl PhysWorld {
             max_accel: crate::movement_mod::DEFAULT_GRAB_MAX_ACCEL,
         };
         spec.validate()?;
+        self.let_loose(form_id);
         let body = self
             .refs
             .get(&form_id)
@@ -1719,6 +1755,9 @@ impl PhysWorld {
             }
         }
         self.before.forget(b);
+        self.sides.forget(b);
+        self.whole_shell(b);
+        self.sides.placed(b, p);
         self.mark_dirty(DirtyBy::Transform);
         true
     }
@@ -1790,6 +1829,27 @@ impl PhysWorld {
         out
     }
 
+    /// How far down the first body of reference `form_id` could go, up to `reach` game units,
+    /// before it touched something, and what that is; 0 for one that touches something now.
+    /// For the gap the level data left under an item, and for a loose body over ground that is
+    /// not loaded.
+    pub fn ref_gap_below(&self, form_id: u32, reach: f32) -> Option<(f32, Option<Owner>)> {
+        let b = *self.refs.get(&form_id)?.first()?;
+        let options = rapier3d::parry::query::ShapeCastOptions { max_time_of_impact: reach * self.k, compute_impact_geometry_on_penetration: false, ..Default::default() };
+        let filter = QueryFilter::new().exclude_sensors().exclude_rigid_body(b);
+        let first = |c: &ColliderHandle| {
+            let c = self.w.colliders.get(*c)?;
+            self.w.query_pipeline_with_filter(filter).cast_shape(c.position(), -Vector::Z, c.shape(), options)
+        };
+        let (on, hit) = self.w.bodies.get(b)?.colliders().iter().filter_map(first).min_by(|a, b| a.1.time_of_impact.total_cmp(&b.1.time_of_impact))?;
+        Some((hit.time_of_impact / self.k, self.w.colliders.get(on).and_then(|o| Owner::decode(o.user_data))))
+    }
+
+    /// The bodies mods hold ([`PhysWorld::grab_ref`]).
+    pub(crate) fn mod_grab_bodies(&self) -> impl Iterator<Item = RigidBodyHandle> + '_ {
+        self.mod_grabs.values().map(|g| g.1)
+    }
+
     pub(crate) fn insert_body(&mut self, b: impl Into<RigidBody>) -> RigidBodyHandle {
         let h = self.w.insert_body(b);
         self.new_bodies.push(h);
@@ -1803,6 +1863,7 @@ impl PhysWorld {
         self.struck.push(h);
         // Drawn where it was put, not on the way there (`crate::drawn`).
         self.before.forget(h);
+        self.sides.forget(h);
         self.mark_dirty(DirtyBy::Transform);
     }
 
@@ -1811,6 +1872,7 @@ impl PhysWorld {
         // Standalone hit volumes written since the last refresh, placed as rapier's step
         // would place attached ones (`crate::actors`).
         self.flush_hit_volumes();
+        self.fix_held();
         if !self.pending_sleep.is_empty() {
             // Find the contacts of bodies added asleep first (`update_queries`).
             self.mark_dirty(DirtyBy::Other);
@@ -1825,6 +1887,7 @@ impl PhysWorld {
             self.drive_vehicle_joints();
             self.buoy();
         }
+        self.draw_limbs_back();
         // The poses the coming step starts from, for drawing between steps (`crate::drawn`):
         // read only by the drawing.
         self.keep_poses_before();
@@ -1847,13 +1910,16 @@ impl PhysWorld {
         self.dirty_by = 0;
         self.dirty = false;
         self.hitvol_colliders_changed = false;
+        self.fit_new_shells();
         self.new_bodies.clear();
+        self.sides.left.clear();
         self.struck.clear();
         // The positive step consumed the old changes. Keep any marks/new bodies
         // produced by quarantine remedies for the next query registration.
         if !self.w.quarantine().is_empty() {
             self.handle_quarantine();
         }
+        self.keep_sides();
         self.steps += 1;
         self.stepped_secs += f64::from(self.params.dt);
     }
@@ -2009,9 +2075,11 @@ impl PhysWorld {
     fn register_query_changes(&mut self) {
         for _ in 0..2 {
             self.detect();
+            self.fit_new_shells();
             // Only these changes were consumed by this pass. A remedy below may
             // add bodies/marks; do not clear those before their own registration.
             self.new_bodies.clear();
+            self.sides.left.clear();
             self.dirty = false;
             self.dirty_by = 0;
             self.hitvol_colliders_changed = false;
@@ -2228,6 +2296,7 @@ impl PhysWorld {
             before: self.before.clone(),
             zones: self.zones.clone(),
             quarantined: self.quarantined.clone(),
+            sides: self.sides.clone(),
             mod_grabs: self.mod_grabs.clone(),
             next_mod_grab: self.next_mod_grab,
             vehicles: self.vehicles.clone(),

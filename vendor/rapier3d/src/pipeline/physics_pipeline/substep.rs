@@ -1,4 +1,4 @@
-// Modified by NVForever: no-time collision refresh lifecycle correction; see README.nvforever.md.
+// Modified by NVForever: no-time collision refresh lifecycle correction, and a contact skin may be negative; see README.nvforever.md.
 //! The pipeline's inner step loop: CCD substepping and motion clamping, plus
 //! end-of-step advancement of bodies, colliders and broad-phase AABBs.
 
@@ -115,7 +115,7 @@ impl PhysicsPipeline {
                 let next_aabb = co
                     .shape
                     .compute_aabb(&next_pose)
-                    .loosened(co.contact_skin() + prediction / 2.0);
+                    .loosened((co.contact_skin() + prediction / 2.0).max(0.0));
                 aabb.merge(&next_aabb);
             }
             aabb

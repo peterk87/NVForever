@@ -58,6 +58,11 @@ impl Before {
     pub(crate) fn forget(&mut self, h: RigidBodyHandle) {
         self.poses.remove(&h);
     }
+
+    /// The pose kept for `h`: before the step going on or the last one.
+    pub(crate) fn pose(&self, h: RigidBodyHandle) -> Option<Pose> {
+        self.poses.get(&h).copied()
+    }
 }
 
 impl PhysWorld {

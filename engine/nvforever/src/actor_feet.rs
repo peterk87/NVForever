@@ -3,7 +3,8 @@
 //! its root stands, where its lowest foot bone is, the drawn landscape height under it
 //! and, with `--play`, the collision under it and the drawn ground (the top of a model's
 //! drawn floors over that collision, `PhysState::ground_drawn`), so a floating or sunken
-//! actor shows in the log (docs/spec-notes/floating-actors.md).
+//! actor shows in the log (docs/spec-notes/floating-actors.md). Creatures too; the count of
+//! lifted foot bones at its end is of people.
 //!
 //! `NVF_TEST_ACTOR_POSE=<seconds>[+<seconds>…][:<range>]` logs at each of those times, for
 //! the same actors, how their body is held (#8299, heads sunk into chests): the height of
@@ -125,7 +126,8 @@ pub fn probe(
     let Some(cam) = cams.iter().next().map(|c| bevy_to_game(c.translation())) else { return };
     let (mut n, mut lifted) = (0, 0);
     for (name, gt, vis, rig) in &roots {
-        if !name.as_str().starts_with("Actor ") || !vis.get() {
+        let person = name.as_str().starts_with("Actor ");
+        if !person && !name.as_str().starts_with("Creature ") || !vis.get() {
             continue;
         }
         let root = bevy_to_game(gt.translation());
@@ -142,7 +144,7 @@ pub fn probe(
         let fmt1 = |v: Option<f32>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
         info!(
             "actor feet: {} at ({:.0}, {:.0}, {:.1}): lowest foot bone z {}, drawn landscape z {}, root {} above it{}",
-            name.as_str().trim_start_matches("Actor "),
+            name.as_str().trim_start_matches("Actor ").trim_start_matches("Creature "),
             root.x,
             root.y,
             root.z,
@@ -152,7 +154,7 @@ pub fn probe(
             ground_text(phys.as_deref_mut(), root),
         );
         n += 1;
-        lifted += usize::from(foot.is_some_and(|f| f - root.z > LIFTED));
+        lifted += usize::from(person && foot.is_some_and(|f| f - root.z > LIFTED));
     }
     // The player's own body (third-person rig), where it is drawn over the landscape.
     for (name, gt) in &bodies {

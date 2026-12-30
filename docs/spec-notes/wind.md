@@ -104,6 +104,9 @@ TimeScale 30), with `ForceWeather HVDustStorm 1` (DATA wind speed 127) before
   so a pinned tumbleweed stops being pushed in place; once a gust is over, awake wind-blown
   bodies' angular velocity below 30 units/s horizontal speed slows by 4 rad/s² (`tumble::SPIN_SETTLE`,
   `PhysWorld::slow_spin`) alongside linear settling [design].
+- A tumbleweed loads with the square its data place it in, also after it has rolled into
+  another. While that one is not loaded there is no ground under it: it sleeps where it is
+  until the square comes in, then goes on (`phys/adrift.rs`) [design].
 
 ## 4. Open
 

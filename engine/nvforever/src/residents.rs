@@ -70,7 +70,7 @@ use fnv_game::GameData;
 use fnv_nav::follow::{arc_step, heading_delta, heading_of, turn_towards, Advice, Unstuck};
 use fnv_nav::{NavGraph, Space, Steer, WalkEvent, Walker};
 use nvf_play::blocking::ActorBlocks;
-use nvf_play::phys::{NpcSpotRefused, PhysState};
+use nvf_play::phys::{NpcSpotRefused, PhysState, Stands};
 use nvf_play::seamless::{StagedArrivals, StagedRender};
 use fnv_sim::{clock, FormId, FormStore, RefTable, SimConfig, World};
 use nvf_assets::actor::ActorParts;
@@ -2987,6 +2987,16 @@ fn set_rooted(r: &mut Resident, game: &Game) {
     r.rooted = Some(rooted);
     r.perched = rooted && game.flies(r.actor);
     r.immobile = immobile;
+}
+
+/// How a resident that no furniture has stands without a character: one that cannot walk,
+/// and one not known to walk yet, keeps the height it was placed at.
+fn stands(r: &Resident) -> Stands {
+    if r.rooted == Some(false) {
+        Stands::Free
+    } else {
+        Stands::Rooted
+    }
 }
 
 /// Hand the AI a resident that cannot move: rooted, and its heading fixed when it never
@@ -6056,10 +6066,10 @@ pub fn drive(
         // (no movement this frame, so the idle clip), which made walks stop and start.
         // Without a character, standing: on the drawn ground when its feet rest on the
         // collision as a character's would; where its character left it, as it was
-        // drawn; on the bare landscape, with the smoothed surface (#2149), unless the
-        // furniture has it (walking up to it, on it or getting off: `on`). One waiting for
-        // a seat or refused one stands free and follows the landscape.
-        let on_landscape = !on;
+        // drawn; else on the ground under it (`Stands::Free`), unless the furniture has it
+        // (walking up to it, on it or getting off: `on`) or it cannot walk. One waiting for
+        // a seat or refused one stands free.
+        let stands = if on { Stands::Seated } else { stands(r) };
         // A co-op guest's actor the host draws: where the host draws it, a short jump
         // caught up at a run's pace ([`catch_up`]), a long one (a script's move) at once.
         let host_pose = remote.and_then(|m| m.get(&r.actor.0));
@@ -6077,7 +6087,7 @@ pub fn drive(
         } else {
             phys.as_deref_mut().map_or(w.feet, |p| {
                 p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| {
-                    let mut f = p.standing_drawn_feet(r.actor.0, w.feet, on_landscape);
+                    let mut f = p.standing_drawn_feet(r.actor.0, w.feet, stands);
                     f[2] += lifts.get(&r.actor.0).copied().unwrap_or(0.0);
                     if matches!(drawn_at, Some(Root::Current)) {
                         p.mark_standing_drawn(r.actor.0);
@@ -6234,7 +6244,7 @@ pub fn drive(
             // Its drawn feet as the first frame of play will have them (no character yet).
             let feet = phys.as_deref_mut().map_or(b.feet, |p| {
                 p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| {
-                    let f = p.standing_drawn_feet(r.actor.0, b.feet, true);
+                    let f = p.standing_drawn_feet(r.actor.0, b.feet, stands(r));
                     p.mark_standing_drawn(r.actor.0);
                     f
                 })

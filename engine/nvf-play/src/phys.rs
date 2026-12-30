@@ -36,6 +36,7 @@
 //! parts of a jointed object) keeps them keyframed (docs/spec-notes/physics.md §4.3.1;
 //! `NVF_PLAY_TEST_PHYS_TRACE`, `phys/trace.rs`, logs what moves after a cell loads).
 
+mod adrift;
 pub mod cells;
 pub mod deck;
 pub mod deferred;
@@ -145,6 +146,11 @@ pub struct PhysState {
     ref_cell_or_created_rev: u64,
     /// Placed references with one dynamic collision object, in the world now.
     pub placed_dynamic: BTreeMap<u32, PlacedDynamic>,
+    /// Loose bodies asleep over a square that is not loaded ([`adrift`]).
+    adrift: BTreeSet<u32>,
+    /// Placed references put back from under the ground, with the pose the simulation is owed
+    /// ([`PhysState::bring_back`]).
+    brought_back: Vec<(u32, [f32; 3], [f32; 3])>,
     /// Placed references whose pose [`PhysState::settle_placed`] wrote to the simulation
     /// this frame (for `crate::moved`).
     pub moved_now: Vec<u32>,
@@ -204,10 +210,9 @@ pub struct PhysState {
     /// Scaled creature BBX radii for actor blocking only (`hitvol::sync_volumes`)
     /// [hypothesis: fits capture run15b_b2 spacing; original shape unseen, #2535].
     pub actor_block_radii: HashMap<u32, f32>,
-    /// Actors drawn standing without a character: their feet, whether they may follow the
-    /// landscape, and how far below them the body is drawn
-    /// ([`PhysState::standing_drawn_feet`]).
-    standing: HashMap<u32, ([f32; 3], bool, f32)>,
+    /// Actors drawn standing without a character: their feet, how they stand, and where the
+    /// body is drawn ([`PhysState::standing_drawn_feet`]).
+    standing: HashMap<u32, ([f32; 3], Stands, Sink)>,
     /// Actors drawn standing in the current place this frame ([`PhysState::standing_drawn`]).
     standing_shown: HashSet<u32>,
     /// Named NVForever option `sneak-bounding-box` (off by default; #3845): shrink crouch
@@ -325,6 +330,8 @@ impl PhysState {
             pile_grounds: Vec::new(),
             ref_cell_or_created_rev: 0,
             placed_dynamic: BTreeMap::new(),
+            adrift: BTreeSet::new(),
+            brought_back: Vec::new(),
             moved_now: Vec::new(),
             follow_only: BTreeSet::new(),
             followed: 0,
@@ -393,6 +400,42 @@ pub fn drawn_sink(c: &Character, drawn: Option<f32>) -> f32 {
 /// where a character would rest, game units [design: the observed rest heights spread
 /// 0.35 either side of the shell, physics.md §6.2].
 pub const REST_TOLERANCE: f32 = 0.5;
+
+/// How an actor drawn without a character stands ([`PhysState::standing_drawn_feet`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stands {
+    /// The furniture has it (walking up to it, on it or getting off): where its feet are.
+    Seated,
+    /// It cannot walk (a turret on its block, a perched bird): at the height it was placed
+    /// at, with the landscape.
+    Rooted,
+    /// On the ground, where the character it gets when it walks is put.
+    Free,
+}
+
+/// How far below its feet an actor without a character is drawn, and how far above its
+/// drawn body a ragdoll of it starts ([`PhysState::ragdoll_raise_of`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sink {
+    down: f32,
+    raise: f32,
+}
+
+impl Sink {
+    /// Drawn `down` below the feet, a ragdoll from the feet's height.
+    fn by(down: f32) -> Sink {
+        Sink { down, raise: down }
+    }
+
+    /// Drawn on `ground`, a ragdoll from where a character's feet rest over it.
+    fn onto(ground: &GroundUnder, feet: [f32; 3]) -> Sink {
+        Sink { down: feet[2] - ground.drawn, raise: ground.bare + ground.shell - ground.drawn }
+    }
+}
+
+/// A floor at most this far over the feet of an actor without a character is the one it
+/// stands on, game units [design].
+pub const STAND_UNDER_FLOOR: f32 = 8.0;
 
 /// Feet without a character this close to the stored LAND triangles under them, with
 /// nothing but the landscape below, stand on the landscape: drawn as far above or below
@@ -890,8 +933,8 @@ pub const REPOSE_SETTLE: f64 = 0.25;
 /// [engineering choice].
 pub const MOVED_ROTATION: f32 = 0.02;
 
-/// A dynamic created reference that falls this far below where its collision was added
-/// has fallen through the world [engineering choice]: its collision is removed and it is
+/// A dynamic reference, created or placed, that falls this far below where its collision was
+/// added has fallen through the world [engineering choice]: its collision is removed and it is
 /// put back where it started (logged as a warning).
 pub const CREATED_FELL_THROUGH: f32 = 10_000.0;
 
@@ -1176,7 +1219,7 @@ impl PhysState {
     pub fn standing_drawn(&self) -> impl Iterator<Item = (u32, [f32; 3])> + '_ {
         self.standing_shown.iter().filter_map(|&id| {
             let &(feet, _, sink) = self.standing.get(&id)?;
-            Some((id, [feet[0], feet[1], feet[2] - sink]))
+            Some((id, [feet[0], feet[1], feet[2] - sink.down]))
         })
     }
 
@@ -1187,7 +1230,18 @@ impl PhysState {
         if id == fnv_sim::FormId::PLAYER_REF.0 {
             if self.player.is_some() { self.player_sink } else { 0.0 }
         } else {
-            self.npcs.get(&id).map(|b| b.sink).or_else(|| self.standing.get(&id).map(|l| l.2)).unwrap_or(0.0)
+            self.npcs.get(&id).map(|b| b.sink).or_else(|| self.standing.get(&id).map(|l| l.2.down)).unwrap_or(0.0)
+        }
+    }
+
+    /// How far above its drawn body a ragdoll of actor `id` starts, out of the contact shell
+    /// of the ground the body is drawn on (floating-actors.md §6): the drawn sink of an
+    /// actor with a character. One drawn standing on the ground under its placed height
+    /// ([`Stands::Free`]) starts there too, not back up at that height.
+    pub fn ragdoll_raise_of(&self, id: u32) -> f32 {
+        match self.standing.get(&id) {
+            Some((_, _, sink)) if !self.npcs.contains_key(&id) => sink.raise,
+            _ => self.drawn_sink_of(id),
         }
     }
 
@@ -1932,7 +1986,10 @@ impl PhysState {
             ids.push(r);
         }
         let n = ids.len();
+        let moved: Vec<u32> = ids.iter().copied().filter(|&r| self.placed_dynamic.contains_key(&r) && ctx.sim.moved_pose(r).is_some()).collect();
         self.cells.insert(cell, LoadedCell { refs: ids, surface });
+        self.bring_back(ctx, &moved);
+        self.release_adrift(cell);
         let insert_ms = ms_since(t0);
         self.stats.times.add(&times);
         self.stats.times.insert += insert_ms;
@@ -2093,6 +2150,7 @@ impl PhysState {
                 self.bump_ref_cell_or_created();
             }
             self.placed_dynamic.remove(&r);
+            self.adrift.remove(&r);
             self.doors.remove(&r);
             self.animated.remove(&r);
             self.drawn.remove(&r);
@@ -2353,6 +2411,7 @@ impl PhysState {
                 continue;
             }
             self.placed_dynamic.remove(&r);
+            self.adrift.remove(&r);
             self.doors.remove(&r);
             self.animated.remove(&r);
             self.drawn.remove(&r);
@@ -2682,6 +2741,7 @@ impl PhysState {
         // (`sinking`, #2753).
         let mut awake = Vec::new();
         let mut woke = Vec::new();
+        let mut adrift = Vec::new();
         let now = self.world.stepped_secs();
         // Game seconds stepped since: under a slowed clock the steps are shorter, so the steps
         // times the step now would count the ones before at the wrong length.
@@ -2709,6 +2769,9 @@ impl PhysState {
             if pos[2] < cb.start[2] - CREATED_FELL_THROUGH {
                 lost.push(id);
                 continue;
+            }
+            if !b.sleeping && !adrift::over_loaded(self.space, &self.cells, b.translation) {
+                adrift.push(id);
             }
             // Compared through `peek` first, and taken for writing only when the pose
             // differs: `World::get` counts as a change of a created item
@@ -2755,6 +2818,7 @@ impl PhysState {
             }
         }
         self.note_created_sinking(woke, awake);
+        self.hold_adrift(adrift);
         for id in lost {
             let start = self.created.remove(&id).map(|c| c.start);
             if start.is_some() {
@@ -2784,6 +2848,14 @@ impl PhysState {
     /// references whose pose changed.
     pub fn settle_placed(&mut self, sim: &mut World) -> Vec<u32> {
         let mut changed = Vec::new();
+        let mut lost = Vec::new();
+        let mut adrift = Vec::new();
+        for (id, pos, rot) in std::mem::take(&mut self.brought_back) {
+            if let Ok(s) = sim.get(FormId(id)) {
+                (s.pos, s.rot) = (pos, rot);
+                changed.push(id);
+            }
+        }
         for (&id, p) in self.placed_dynamic.iter_mut() {
             if self.follow_only.contains(&id) {
                 continue;
@@ -2793,6 +2865,13 @@ impl PhysState {
                 continue;
             }
             let (pos, rot) = dropped::ref_pose_from_body(&b, &p.local, p.scale);
+            if pos[2] < p.added.0[2] - CREATED_FELL_THROUGH {
+                lost.push(id);
+                continue;
+            }
+            if !b.sleeping && !adrift::over_loaded(self.space, &self.cells, b.translation) {
+                adrift.push(id);
+            }
             if !p.moved {
                 let dist = (0..3).map(|i| (pos[i] - p.added.0[i]).powi(2)).sum::<f32>().sqrt();
                 if dist < MOVED_DISTANCE && max_diff(&rot, &p.added.1) < MOVED_ROTATION {
@@ -2815,6 +2894,19 @@ impl PhysState {
                 s.rot = ref_angles(&rot);
                 changed.push(id);
             }
+        }
+        self.hold_adrift(adrift);
+        // As a dropped item (`settle_created`): what fell out of the world fell for ever, and
+        // kept each step looking for what it might meet on its way.
+        for id in lost {
+            let Some(p) = self.placed_dynamic.remove(&id) else { continue };
+            self.world.remove_ref(id);
+            if let Ok(s) = sim.get(FormId(id)) {
+                s.pos = p.added.0;
+                s.rot = ref_angles(&p.added.1);
+                changed.push(id);
+            }
+            warn!("placed {id:08X} fell through the world: collision removed, put back where its cell loaded it");
         }
         changed
     }
@@ -3050,19 +3142,24 @@ impl PhysState {
     /// the ground left them) are drawn as a character's would be, on the drawn ground
     /// ([`PhysState::ground_drawn`]). Feet where its character was taken away from it
     /// ([`PhysState::remove_npc`]) are drawn as the character was. Others (a placed
-    /// height, the navmesh's height) are drawn at `feet`, except that with `on_landscape`
-    /// (not for an actor under the furniture's control) feet standing on nothing under a
-    /// fixed surface just over them are drawn on that surface ([`PhysState::deck_over_feet`],
-    /// a road deck the navmesh runs under, #6651), and feet standing on the bare
-    /// landscape follow the smoothed surface: drawn as far above it as they were above the
-    /// stored triangles, and on it when they were below them ([`PhysState::landscape_lift`],
-    /// #2149, #8354). Looked up again when the
-    /// feet or `on_landscape` change and when collision comes or goes next to them.
-    pub fn standing_drawn_feet(&mut self, id: u32, feet: [f32; 3], on_landscape: bool) -> [f32; 3] {
+    /// height, the navmesh's height) go by how the actor stands (`stands`):
+    ///
+    /// - [`Stands::Seated`]: drawn at `feet`.
+    /// - [`Stands::Free`]: on the ground they stand on, as a character put there would
+    ///   ([`PhysState::stood_on`], floating-actors.md §9).
+    /// - [`Stands::Rooted`], and where no ground is found: at `feet`, except that feet
+    ///   standing on nothing under a fixed surface just over them are drawn on that surface
+    ///   ([`PhysState::deck_over_feet`], a road deck the navmesh runs under, #6651), and
+    ///   feet standing on the bare landscape follow the smoothed surface: drawn as far
+    ///   above it as they were above the stored triangles, and on it when they were below
+    ///   them ([`PhysState::landscape_lift`], #2149, #8354).
+    ///
+    /// Looked up again when the feet or `stands` change and when collision comes or goes
+    /// next to them.
+    pub fn standing_drawn_feet(&mut self, id: u32, feet: [f32; 3], stands: Stands) -> [f32; 3] {
         let sink = match self.standing.get(&id) {
-            Some((at, on, sink)) if *at == feet && *on == on_landscape => *sink,
+            Some((at, how, sink)) if *at == feet && *how == stands => *sink,
             _ => {
-                let down = 1.0 + fnv_phys::TERRAIN_SHELL + REST_TOLERANCE;
                 let physics = match self.left.get(&id) {
                     Some((at, sink)) if *at == feet => Some(*sink),
                     Some(_) => {
@@ -3072,9 +3169,9 @@ impl PhysState {
                     None => None,
                 };
                 let sink = match physics {
-                    Some(sink) => sink,
+                    Some(sink) => Sink::by(sink),
                     None => {
-                        let (sink, under) = self.authored_sink(feet, down, on_landscape);
+                        let (sink, under) = self.authored_sink(feet, stands);
                         // Logged only when the lift put them back on it.
                         if let Some(under) = under.filter(|&u| u > 1.0) {
                             if self.under_landscape.insert(id) {
@@ -3084,11 +3181,11 @@ impl PhysState {
                         sink
                     }
                 };
-                self.standing.insert(id, (feet, on_landscape, sink));
+                self.standing.insert(id, (feet, stands, sink));
                 sink
             }
         };
-        [feet[0], feet[1], feet[2] - sink]
+        [feet[0], feet[1], feet[2] - sink.down]
     }
 
     /// Start a new frame's set of actors drawn standing ([`PhysState::standing_drawn`]).
@@ -3104,24 +3201,54 @@ impl PhysState {
     }
 
     /// [`PhysState::standing_drawn_feet`]'s sink for feet that did not come from a
-    /// character: on the drawn ground when they rest on the collision; else, when
-    /// `on_landscape` (not at furniture), on a fixed surface just over feet that stand on
-    /// nothing ([`PhysState::deck_over_feet`]: a road deck the navmesh runs under, #6651),
-    /// or lifted with the landscape when they stand on it; else none. With the sink, how
-    /// far under the stored landscape the feet were when the lift put them back on it
-    /// ([`PhysState::landscape_lift`]), for the log.
-    fn authored_sink(&mut self, feet: [f32; 3], down: f32, on_landscape: bool) -> (f32, Option<f32>) {
-        match self.ground_under([feet[0], feet[1], feet[2] + 1.0], down, None, false) {
-            Some(g) if (feet[2] - g.bare - g.shell).abs() <= REST_TOLERANCE => (feet[2] - g.drawn, None),
-            _ if on_landscape => match self.deck_over_feet(feet) {
-                Some(deck) => (feet[2] - deck.drawn, None),
-                None => match self.landscape_lift(feet) {
-                    Some(lift) => (-lift, self.under_landscape_by(feet)),
-                    None => (0.0, None),
-                },
-            },
-            _ => (0.0, None),
+    /// character: on the drawn ground when they rest on the collision, with no floor just
+    /// over them that an actor on its feet stands on; else by how the actor stands. With the sink, how far under the stored landscape the feet were when
+    /// the lift put them back on it ([`PhysState::landscape_lift`]), for the log.
+    fn authored_sink(&mut self, feet: [f32; 3], stands: Stands) -> (Sink, Option<f32>) {
+        let free = stands == Stands::Free;
+        let near = if free { self.stood_on(feet, deck::DECK_FOOT_GAP) } else { None };
+        // A floor just over the feet comes before one they rest on [design].
+        let floor_over = near.as_ref().is_some_and(|g| g.bare > feet[2] + REST_TOLERANCE);
+        let down = 1.0 + fnv_phys::TERRAIN_SHELL + REST_TOLERANCE;
+        if let Some(g) = self.ground_under([feet[0], feet[1], feet[2] + 1.0], down, None, false).filter(|_| !floor_over) {
+            if (feet[2] - g.bare - g.shell).abs() <= REST_TOLERANCE {
+                return (Sink::onto(&g, feet), None);
+            }
         }
+        if stands == Stands::Seated {
+            return (Sink::default(), None);
+        }
+        if let Some(g) = near {
+            return (Sink::onto(&g, feet), None);
+        }
+        if let Some(deck) = self.deck_over_feet(feet) {
+            return (Sink::by(feet[2] - deck.drawn), None);
+        }
+        let under = self.under_landscape_by(feet);
+        if free && under.is_none() {
+            if let Some(g) = self.stood_on(feet, NPC_SNAP_DOWN) {
+                return (Sink::onto(&g, feet), None);
+            }
+        }
+        match self.landscape_lift(feet) {
+            Some(lift) => (Sink::by(-lift), under),
+            None => (Sink::default(), None),
+        }
+    }
+
+    /// The fixed ground an actor without a character stands on with its feet at `feet`: the
+    /// first surface from [`STAND_UNDER_FLOOR`] over them to `down` below. `None` when there
+    /// is none, inside a solid, and where water would carry a character there
+    /// ([`fnv_phys::CharacterParams::swim_depth`]): what was placed in a lake swims.
+    fn stood_on(&mut self, feet: [f32; 3], down: f32) -> Option<GroundUnder> {
+        let mut filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), no_dynamic: true, ..Default::default() };
+        filter.exclude.extend(self.npcs.values().map(|b| b.ch.key()));
+        let hit = self.ray([feet[0], feet[1], feet[2] + STAND_UNDER_FLOOR], [0.0, 0.0, -1.0], STAND_UNDER_FLOOR + down, filter)?;
+        let deep = |s: f32| s - hit.point[2] >= fnv_phys::CharacterParams::default().swim_depth;
+        if hit.distance < 0.01 || self.world.water_surface_for(hit.point).is_some_and(deep) {
+            return None;
+        }
+        Some(GroundUnder { bare: hit.point[2], drawn: self.drawn_over(&hit), shell: hit.shell })
     }
 
     /// How far `feet` lie under the stored LAND triangles under them, outdoors: the part

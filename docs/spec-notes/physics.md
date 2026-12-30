@@ -575,8 +575,7 @@ heading (§7) rested 4.2 units lower than the game's stimpak and stood the tin c
 8696.21), angles (86.4, −21.9, 0) against the game's (−73109.3, 1334.4, 8696.82), (86.7,
 −17.2, 0.5), and the can lies on its side at 8697.47 against 8696.99 (it rolls 17 units
 less) [observed; that the excess is the shell the player rests on (§6.2) is the same
-hypothesis]. Statics keep no skin for dynamic bodies (no capture of clutter resting on a
-static yet). Parity-lab L4 results are identical with the skin (the player's controller
+hypothesis]. [design] Loose items use the shells of both references (§5.6). Parity-lab L4 results are identical with the skin (the player's controller
 does not use contact skins).
 
 The skin needs a wider contact prediction distance (since 2026-10-11; `PhysWorld::new`
@@ -618,6 +617,12 @@ for a drop, what it touches. In logs from before #9270 a ragdoll `fell through` 
 the terrain under the first one), not a body under the ground; it now measures each bone at
 its own x, y (ragdoll.md §4, Guard). Smoke probes `sinking-drop-*-spot` and `sinking-corpse-*-spot` run at the reported
 spots.
+
+**Loose bodies without ground (`phys/adrift.rs`) [design].** A placed or dropped body that is
+awake over a square that is not loaded, with nothing solid under it, is put to sleep where it
+is, and woken when the square comes in. A placed one that a save has far under the ground is put back where the data place
+it when its cell loads (`placed … lay … units under its place in the data`): 1,000 units or
+more under the land and under its place, or 10,000 under its place where no land says so. This lets clutter roll down a slope above the land.
 
 What the probes found [observed: smoke runs of 241f1581d, 2026-11-18, logs in the session's
 notes]:
@@ -725,7 +730,8 @@ display case, and a resting dropped item not woken by `SetPos` (§4.3, `pc_drop_
   added asleep before the next step and puts them back to sleep (`update_queries`). They
   wake when a body moves against them (the player, an actor, another item falling), when
   they are struck (shots, explosions: `push_ref`, `push_dynamic`) or when a body they
-  touch is removed (an item picked up from under them; not one that is disabled, next)
+  touch is removed that held them up (an item picked up from under them, §5.6; not one that is
+  disabled, next)
   [observed: fnv-phys tests `clutter_added_asleep_*`]. Dropped items (§4.3) are added
   awake, as before.
 - **A support that is disabled leaves what rests on it in the air** (#9337). In the
@@ -1481,6 +1487,76 @@ sleeping"). Two causes, both in how rapier picks a contact's points.
   With both, what is still awake at the end is rolling (Doc Mitchell's two globes) or
   thrown far by the kick. A small item fell through a floor after the kick in 5 of the
   24 kicked runs (3 before, 2 with both), not this change's doing.
+
+### 5.6 Loose items keep their side of a surface, and their height over it (2026-12-25)
+
+Taking an item made others near it fall, some of them through the desk, the shelf or the
+floor they lay on, and dropped cards and knives went through floors now and then (the
+owner's reports). A collision mesh is a sheet without thickness and without an inside: a
+contact pushes a body to the side of it the body's middle is on. With the middle a hair
+under the sheet the contact pushes down. Five causes [observed: hand-built worlds,
+`crates/fnv-phys/tests/keep_sides.rs`]:
+
+1. **rapier wakes the whole neighbourhood of a removed body**: every body it had a contact
+   pair with, touching or not, and with each the whole island [documented: rapier3d 0.36.1
+   `narrow_phase/pair_management.rs`, `island_manager/sleep.rs`]. Placed clutter sleeps
+   exactly where the level data has it (§4.3.1), often sunk into its shelf, hanging a unit
+   over it or inside something; woken, it starts to fall.
+2. **Items placed into a mesh by more than half their height** are pushed out of it
+   downwards when they wake.
+3. **Items over nothing**: in a display case that is only drawn, beyond a room's walls, or
+   beside a shelf where the room's mesh has a gap. Woken, or pushed there, they fall for ever
+   (from 10,000 units down they are put back, §4.3).
+4. **A thin body crosses the sheet between two looks**: rapier keeps the answer "no contact"
+   for a pair until the bodies are nearer by the whole prediction distance (1.4 units), so a
+   falling card could pass a floor unseen (vendor/rapier3d/README.nvforever.md, "A pair
+   without contacts"), and a tilted card's corner can be on one side with its middle on the
+   other.
+5. **Items placed above their support** can drop when woken if the contact misses the shells of the two shapes [hypothesis].
+
+What NVForever does about them (`crates/fnv-phys/src/sides.rs`) [design]. The original's
+rules for this are not known; what is seen of it is that items at rest stay at rest
+[hypothesis].
+
+- **Taking an item wakes only what it held up** (`lies_on`): a sleeping loose neighbour is
+  woken when it lay on the item, or stood on something and leaned on the item, and its
+  centre of mass is not over what else carries it (contact points whose push points up by
+  0.35 or more, 0.5 units of slack). Anything else stays asleep, and so does one that is
+  sunk into something fixed by more than 2 units or pressed down by it: it lies there
+  because it was put there. rapier is asked to leave those asleep
+  (`NarrowPhase::removal_leaves_asleep`, as for a disabled support, §4.3.1), and the
+  island they shared with the item is split before what falls is woken
+  (`IslandManager::split_sleeping_island_of`): rapier wakes an island whole. A reference
+  that is only **disabled** wakes nothing (§4.3.1), except what something taken in the
+  same moment held up together with it.
+- **The first time a placed item wakes** (`first_move`) it is lifted onto the surface its
+  upper half is sunk in, or that it lies under by no more than 2 units with nothing as near
+  below it, if that takes 6 units or less and there is room. One in a solid with no such way
+  up (the compartment of a desk whose collision is one block, a sink solid to its rim) or
+  over nothing (20,000 units down; outdoors once that square's ground is loaded) is **held**: a fixed body, until the player or
+  a mod takes hold of it, or a fixed thing it touches is removed (`ref_held_in_place`);
+  when that is only disabled, it sleeps on in the air (§4.3.1).
+- **After every step** (`keep_sides`) the way of the middle of each convex part of every
+  awake loose body is tested against the fixed surfaces it collides with. One that went
+  through is put back where it was before the step, over the surface, without the speed into
+  it and without its spin; from the third time within 30 steps it is moved out whole, and held
+  after the 24th or where there is no room. Ways under 0.1 units add up, and are tested every
+  16 steps. A placed item that falls faster than 300 units/s with nothing under
+  it is put back where the level data has it, and held.
+
+- **References have their contact shells** (`CollisionObject::shell` times the scale) as rapier
+  contact skins, statics and loose bodies alike, so a loose body rests on its own and the other's
+  as the game's do. A placed item that lies closer keeps the room it was placed with (`fit_shell`:
+  a thinner shell of its own, a negative one where it has less room than the other's), found when it
+  or what is round it is added; once it has been clear of everything it has a whole one.
+  So nothing is pushed apart that the level data has touching. Ragdolls' and gore's own shapes have no
+  shell; they rest on the statics'. The character controller goes by the same shells as before (§6.2).
+  **`NVF_PHYS_SHELLS=0`** (read once) takes them away again.
+
+It is for references' loose bodies. Corpses' limbs have a rule of their own under the same switch
+(ragdoll.md §4, "Limbs beyond a wall or a floor"). Ragdolls and gore have continuous collision against
+everything, vehicles and jointed clutter their own holds (§4.3.1), and what is carried goes where it
+is carried. **`NVF_PHYS_SIDES=0`** (read once) turns all of it off, the shells too.
 
 ## 6. Character controller and capture questions
 
@@ -4002,7 +4078,7 @@ deck.rs`]:
   the collision and stand on nothing under a deck is drawn on the deck's drawn surface (a
   negative drawn sink); its feet, and with them the reference's position and every query, are
   not changed. Feet resting on the collision, feet under a deck more than 40 units over them
-  (a bridge) and feet with footing keep the rules before.
+  (a bridge) and feet with footing are drawn on the ground under them (floating-actors.md §9).
 - **A ragdoll about to start** whose pose is not under the terrain (that lift comes first) and
   whose lowest body has a deck over it, seen from over the pose's highest body (a pose wholly
   under a table top sees none), and stands on nothing, is lifted whole until each body with a

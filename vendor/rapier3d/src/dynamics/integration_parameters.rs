@@ -1,3 +1,4 @@
+// Modified by NVForever: what is said of contact recycling and hooks; see README.nvforever.md.
 #[cfg(all(doc, feature = "alloc"))]
 use super::RigidBodyActivation;
 use crate::math::Real;
@@ -308,7 +309,8 @@ pub struct IntegrationParameters {
     /// (default: `true`) — a large speed-up for quasi-static scenes. Trade-offs:
     /// contact features and user-facing contact data (`dist`, is-new bits) may be stale by up to that
     /// distance, and per-step joint-based contact filtering is skipped until the pair moves.
-    /// [`crate::pipeline::ActiveHooks`] pairs are never recycled.
+    /// [`crate::pipeline::ActiveHooks`] pairs are never recycled, but for those with the pair
+    /// filter alone when the hooks allow it (`PhysicsHooks::recycles_filtered_pairs`).
     pub contact_recycling: bool,
     /// Maximum relative-pose drift (translation plus rotation-arc) below which a contact pair may
     /// be recycled instead of fully updated (default: `0.05`, i.e. ten times the linear slop,
