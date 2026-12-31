@@ -2237,6 +2237,33 @@ mod tests {
         assert!(world.get_entity(holder).is_err() && world.resource::<Gore>().parts.is_empty() && !world.resource::<PhysState>().world.gore_pieces().any(|p| p == id));
     }
 
+    /// A destroyed object's debris lies where it fell, though no body carries the object's
+    /// reference, as a blown-up turret's does. It goes with its cells.
+    #[test]
+    fn debris_of_a_destroyed_object_lies_on() {
+        for turret in [false, true] {
+            let (mut app, _files) = crate::outfits::tests::asset_fixture();
+            let (reference, debris) = (FormId(0x3000), FormId(0x950));
+            let mut combat = Combat::for_test_sighted_gun(FormId(0x99), 0.0);
+            combat.forms.debris.insert(debris, vec![fnv_combat::data::DebrisModel { percent: 100, model: "pack.nif".into(), collision: true }]);
+            combat.debris.push(nvf_play::combat::ObjectDebris { reference, at: [0.0, 0.0, 100.0], debris, count: 3, outlives: turret });
+            app.insert_resource(combat).insert_resource(on_loaded_ground(true)).init_resource::<Gore>().add_systems(Update, (throw_object_debris, move_pieces).chain());
+            app.world_mut().spawn(WorldRoot);
+            let after_a_few_frames = |app: &mut App| {
+                for _ in 0..5 {
+                    app.update();
+                }
+                let world = app.world_mut();
+                let owners: Vec<u32> = world.query::<&GorePiece>().iter(world).map(|p| p.actor).collect();
+                assert_eq!(world.resource::<Gore>().pieces.len(), owners.len());
+                owners
+            };
+            assert_eq!(after_a_few_frames(&mut app), [0; 3], "turret {turret}");
+            app.world_mut().resource_mut::<PhysState>().cells.clear();
+            assert!(after_a_few_frames(&mut app).is_empty(), "turret {turret}");
+        }
+    }
+
     /// What was left out is drawn again: with a new ragdoll to fall away with, and when the
     /// actor's parts are back. Each shape has the mesh (an NPC's own face) and the bones it had.
     #[test]
