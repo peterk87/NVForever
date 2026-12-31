@@ -682,7 +682,10 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
   that falls within 30 frames of a blow gets 60 units/s along it and 30 up; any other, as one cut
   while its place loads, starts still. It does not bend. A part within another (a forearm of an arm)
   falls by itself if it went before or with that, else with it. It is searched and goes with its
-  actor like the rest, and is the last to go past the 64.
+  actor like the rest, and is the last to go past the 64. It lies on, or waits on, while its corpse
+  is only drawn anew, and is left out on the new body too. If that one's ragdoll starts, the part
+  is drawn on it and falls away with it, as in §5; if it is given up as well, the part stays where
+  it lies, and one that still waited falls from the new body.
 - Exploding the **torso** draws none of the body. The invisible ragdoll stays, so the corpse is
   still searched where it lies. The head and limbs are gone with it (§4.2 step 6, #7231),
   and only the torso's gore is thrown.

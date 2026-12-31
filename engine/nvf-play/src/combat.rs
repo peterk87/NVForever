@@ -575,16 +575,16 @@ pub fn shot_level(weapon: Option<&WeaponStats>, mods: u8) -> Option<SoundLevel> 
 }
 
 /// Debris a destroyed object throws (a destruction stage's DEBR and count) from `at`
-/// (docs/spec-notes/destruction-stages.md §4).
+/// (docs/spec-notes/destruction-stages.md §4). The pieces go with their cell or the debris
+/// limit, not with `reference`: an object has no body to go with, a turret's is removed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObjectDebris {
     pub reference: FormId,
     pub at: V3,
     pub debris: FormId,
     pub count: i32,
-    /// The pieces stay when `reference` is gone (a blown-up turret, `turret_death`): they
-    /// go with their cell or the debris limit, not with its body [design].
-    pub outlives: bool,
+    /// `reference` is a turret that blew up (`turret_death`), as the log says.
+    pub turret: bool,
 }
 
 /// Who set an explosion off: the actor whose shot (or thrown or placed explosive) it came
@@ -8385,7 +8385,7 @@ fn queue_destruction(c: &mut Combat, sim: &SimState, r: FormId, ch: &Destruction
     if let Some(at) = at {
         c.boom.extend(ch.explosions.iter().map(|&id| QueuedBlast { id, at, cause, normal: None, source: None, emitter: Some(r), placed: None, turn: None }));
         // Its stages' debris, thrown by the engine (nvforever `dismember.rs`).
-        c.debris.extend(ch.debris.iter().map(|&(d, n)| ObjectDebris { reference: r, at, debris: d, count: n, outlives: false }));
+        c.debris.extend(ch.debris.iter().map(|&(d, n)| ObjectDebris { reference: r, at, debris: d, count: n, turret: false }));
     }
 }
 

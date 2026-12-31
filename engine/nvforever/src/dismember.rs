@@ -37,6 +37,7 @@
 //!   fall by themselves ([`afar`]).
 
 use bevy::camera::visibility::DynamicSkinnedMeshBounds;
+use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
@@ -131,8 +132,8 @@ struct GorePiece {
     /// Where it started (game units), to tell its own flight from the corpse's travel.
     start: Vec3,
     /// It goes when its actor's body is no longer drawn, nor about to be drawn again
-    /// ([`move_pieces`]); false for debris that outlives its reference (a blown-up turret's,
-    /// `nvf_play::combat::ObjectDebris::outlives`).
+    /// ([`move_pieces`]); false for a destroyed object's or a blown-up turret's debris, which has
+    /// none ([`throw_object_debris`]).
     bound: bool,
     /// Laid by an OnLoad block ([`Dismembered::dressing`]), not thrown, or a severed part:
     /// `PhysWorld::steps`
@@ -235,6 +236,11 @@ impl Gore {
                 self.take_away(id, e, commands, phys);
             }
         }
+    }
+
+    /// Whether a severed part of `actor` lies as a body of its own, or waits to fall as one.
+    fn apart(&self, actor: u32) -> bool {
+        self.parts.keys().any(|k| k.0 == actor) || self.falling.iter().any(|f| f.reference == actor)
     }
 
     fn take_away(&mut self, id: u32, e: Entity, commands: &mut Commands, phys: &mut PhysState) {
@@ -634,7 +640,7 @@ fn apply_skins(
     mut commands: Commands,
     script: Option<Res<ScriptState>>,
     combat: Res<Combat>,
-    rigs: Query<(Ref<ActorRig>, Option<&LimbRig>, Option<&Corpse>, Has<Dying>, Has<Locomotion>, Option<&InheritedVisibility>)>,
+    rigs: Query<(Ref<ActorRig>, Option<&LimbRig>, Option<&Corpse>, Has<Dying>, Has<Locomotion>, Option<&InheritedVisibility>, Entity)>,
     added: Query<&RefVisual, Added<LimbShape>>,
     mut shapes: Query<(Entity, &RefVisual, &LimbShape, &mut Mesh3d, Option<&CutMesh>, Option<&mut SkinnedMesh>)>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -663,14 +669,17 @@ fn apply_skins(
         }
     }
     let mut todo = Vec::new();
-    for (rig, limb, corpse, dying, animated, vis) in &rigs {
+    for (rig, limb, corpse, dying, animated, vis, holder) in &rigs {
         let actor = FormId(rig.reference);
         let gone = game.limbs_gone(actor);
         // One with neither clips nor a ragdoll has no death to show (`deaths.rs`): known a few
         // frames after the cut, when a ragdoll would be there.
         let cut_now = |l: i32| gore.cuts.get(&(rig.reference, l as u16)).is_some_and(|c| c.1 > CUT_FRAMES - 3);
         let shown = dying || !animated && (gore.applied.get(&rig.reference).is_some_and(|a| a.1) || !gone.iter().any(|g| cut_now(g.0)));
-        let unseen = gone.iter().any(|g| !g.1) && !gone.contains(&(0, true)) && stays_put(corpse, shown, game.is_dead(actor));
+        // Drawn again while its parts lie apart from it, or wait to fall: they stay apart until
+        // its new ragdoll starts, and takes them along, or is given up as well.
+        let still_apart = || game.is_dead(actor) && corpse.is_none_or(|c| !c.live) && gore.apart(rig.reference);
+        let unseen = gone.iter().any(|g| !g.1) && !gone.contains(&(0, true)) && (stays_put(corpse, shown, game.is_dead(actor)) || still_apart());
         if rig.is_added() && !gone.is_empty() {
             // (A cut of an earlier frame was the rig's before this one.)
             let old: Vec<(u32, u16)> = gone.iter().map(|g| (rig.reference, g.0 as u16)).filter(|k| gore.cuts.get(k).is_none_or(|c| c.1 < CUT_FRAMES)).collect();
@@ -679,10 +688,11 @@ fn apply_skins(
         }
         let changed = gore.applied.get(&rig.reference).map_or(!gone.is_empty(), |a| a.0 != gone || a.1 != unseen);
         if changed || (respawned.contains(&rig.reference) && !gone.is_empty()) {
-            todo.push((rig, limb, corpse, gone, unseen, vis.is_none_or(|v| v.get())));
+            todo.push((rig, limb, corpse, gone, unseen, vis.is_none_or(|v| v.get()), holder));
         }
     }
-    for (rig, limb, corpse, gone, unseen, there) in todo {
+    for (rig, limb, corpse, gone, unseen, there, holder) in todo {
+        let just_drawn = rig.is_added();
         let rig = rig.into_inner();
         let Some(data) = body_parts(&combat, rig, limb) else { continue };
         let exploded: BTreeSet<u16> = gone.iter().filter(|g| g.1).map(|g| g.0 as u16).collect();
@@ -721,7 +731,7 @@ fn apply_skins(
         // given up since they were. None of an actor a script disabled, nor one within a part that
         // fell before: it went with that (the innermost: a foot with its calf, not the thigh the
         // calf came off). One that still waits is made anew when a part within it goes too, or is
-        // back.
+        // back, and from its actor's new body when that was drawn again.
         let was = gore.applied.get(&rig.reference);
         let waits = |l: u16| gore.falling.iter().any(|f| f.reference == rig.reference && f.location == l);
         let went = |l: u16| {
@@ -734,7 +744,8 @@ fn apply_skins(
             waits(l) && was.is_some_and(|(was, _)| gone.iter().filter(|g| !was.contains(g)).chain(was.iter().filter(|g| !now(g))).any(|g| lies_within(rig, data, g.0 as u16, l)))
         };
         let first = |l: u16| !gore.old.contains(&(rig.reference, l)) && was.is_none_or(|(gone, unseen)| !unseen || !gone.contains(&(i32::from(l), false)));
-        let falls = |l: u16| unseen && there && (anew(l) || !went(l) && first(l));
+        let new_body = |l: u16| gore.falling.iter().any(|f| f.reference == rig.reference && f.location == l && f.holder != holder);
+        let falls = |l: u16| unseen && (new_body(l) || there && (anew(l) || !went(l) && first(l)));
         let falls: Vec<bool> = std::iter::once(false).chain(severed.iter().map(|&l| falls(l))).collect();
         let mut loose: Vec<Vec<Loose>> = falls.iter().map(|_| Vec::new()).collect();
         // One that lies there from before goes: the part is back, falls away with a ragdoll
@@ -880,7 +891,7 @@ fn apply_skins(
             let nodes: Vec<usize> = part_nodes(rig, data, i32::from(location)).into_iter().filter(|n| !apart.contains(n)).collect();
             let mass = corpse.map_or(0.0, |c| c.body_bones().iter().zip(&c.data.bodies).filter(|(b, _)| nodes.contains(b) && !lighter.contains(b)).map(|(_, b)| b.object.mass).sum::<f32>());
             let mass = if mass > 0.0 && mass.is_finite() { mass } else { PART_MASS };
-            gore.falling.push(Falling { reference: rig.reference, location, nodes, skel: rig.skel.clone(), mass, loose });
+            gore.falling.push(Falling { reference: rig.reference, holder, just_drawn, location, nodes, skel: rig.skel.clone(), mass, loose });
         }
         gore.shapes_redrawn += redrawn;
         debug!("dismember: {:08X} drawn without {:?}, with stumps for {:?}: {redrawn} shapes", rig.reference, exploded, severed);
@@ -915,6 +926,10 @@ struct Loose {
 /// its shapes.
 struct Falling {
     reference: u32,
+    /// The body it was cut from, and whether that was drawn in the same frame: its bones stand
+    /// nowhere until the next.
+    holder: Entity,
+    just_drawn: bool,
     location: u16,
     /// Of the skeleton it had at the cut.
     nodes: Vec<usize>,
@@ -926,11 +941,13 @@ struct Falling {
 /// Take away the severed parts that are back, and let those just severed (or left by their
 /// ragdoll) fall: apart from [`apply_skins`], so that it needs no physics. One over ground
 /// that is not loaded yet waits for it; so does one in a place only drawn ahead or just left
-/// (a seamless door's), whose ground physics does not have.
+/// (a seamless door's), whose ground physics does not have, and one whose actor is only drawn
+/// again ([`DrawnAgain`]).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drop_parts(
     mut commands: Commands,
-    rigs: Query<(&ActorRig, Option<&InheritedVisibility>)>,
+    rigs: Query<(Entity, &ActorRig, Option<&Corpse>, Option<&InheritedVisibility>)>,
+    again: DrawnAgain,
     parents: Query<&ChildOf>,
     roots: Query<(Entity, Has<WorldRoot>), Or<(With<WorldRoot>, With<crate::world::StagedRoot>)>>,
     globals: Query<&GlobalTransform>,
@@ -942,10 +959,27 @@ fn drop_parts(
     for (id, e) in std::mem::take(&mut gore.leaving) {
         gore.take_away(id, e, &mut commands, &mut phys);
     }
-    for part in std::mem::take(&mut gore.falling) {
-        // Gone with its actor, or with one a script disabled since, as a part that lies there;
-        // and with its bones, when the actor was given another skeleton.
-        let Some((rig, _)) = rigs.iter().find(|(r, vis)| r.reference == part.reference && Arc::ptr_eq(&r.skel, &part.skel) && vis.is_none_or(|v| v.get())) else { continue };
+    for mut part in std::mem::take(&mut gore.falling) {
+        // Gone with its actor, or with one a script disabled since, as a part that lies there.
+        let body = rigs.iter().find(|r| r.1.reference == part.reference);
+        if !body.is_some_and(|(.., vis)| vis.is_none_or(|v| v.get())) && !again.waits(part.reference) {
+            continue;
+        }
+        // Its actor is drawn again: it waits for the new body, to be cut from that one
+        // ([`apply_skins`]), for the new body's bones to stand where they lie, and for its
+        // ragdoll, which takes the part along if it starts.
+        let Some((_, rig, corpse, _)) = body.filter(|b| b.0 == part.holder) else {
+            gore.falling.push(part);
+            continue;
+        };
+        if std::mem::take(&mut part.just_drawn) || corpse.is_some_and(|c| !c.live && !c.given_up()) {
+            gore.falling.push(part);
+            continue;
+        }
+        // Gone with its bones, when the actor was given another skeleton.
+        if !Arc::ptr_eq(&rig.skel, &part.skel) {
+            continue;
+        }
         let at = top_of(rig, &part.nodes).and_then(|n| globals.get(rig.nodes[n]).ok()).map(|g| game_pose(g).0.to_array());
         let ready = at.is_none_or(|at| phys.ready_at(at));
         // The root of the place the actor is in now.
@@ -1405,13 +1439,14 @@ fn throw_object_debris(
             continue;
         }
         let at = Vec3::from(d.at);
-        // Debris that outlives its reference (a blown-up turret's, which is removed) belongs
-        // to nobody: the crosshair names no piece of it and it opens no inventory [design].
-        let owner = if d.outlives { 0 } else { d.reference.0 };
-        let (thrown, farthest, _) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, owner, at, Mat3::IDENTITY, 1.0, &wanted, &loaded, Some(Vec3::ZERO), !d.outlives, None);
+        // It belongs to nobody: the crosshair names no piece of it and it opens no inventory
+        // [design]. Nor does it go with a body ([`GorePiece::bound`]): an object never has one,
+        // a turret that blew up has none left.
+        let owner = 0;
+        let (thrown, farthest, _) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, owner, at, Mat3::IDENTITY, 1.0, &wanted, &loaded, Some(Vec3::ZERO), false, None);
         gore.thrown += thrown;
         gore.make_room(&mut commands, &mut phys);
-        let who = if d.outlives { "turret death" } else { "destroyed" };
+        let who = if d.turret { "turret death" } else { "destroyed" };
         info!("{who}: {} throws {thrown} debris pieces of {} (within {farthest:.0} units of ({:.0}, {:.0}, {:.0}))", d.reference, d.debris, at.x, at.y, at.z);
     }
 }
@@ -1493,9 +1528,28 @@ fn piece_box(meshes: &Assets<Mesh>, pm: &PreparedModel, shapes: &[(Affine3A, usi
     (((hi - lo) * 0.5).max(Vec3::splat(0.5)).to_array(), ((hi + lo) * 0.5).to_array())
 }
 
+/// Asks about an actor with no body to see whether it is only being drawn again: a travel takes
+/// every body away, also of those lying near its arrival (`Residents::to_be_drawn`).
+#[derive(SystemParam)]
+struct DrawnAgain<'w> {
+    residents: Option<Res<'w, crate::residents::Residents>>,
+    script: Option<Res<'w, ScriptState>>,
+    streamer: Option<Res<'w, crate::world::Streamer>>,
+    world: Option<Res<'w, crate::world::WorldData>>,
+}
+
+impl DrawnAgain<'_> {
+    /// Whether what came off `actor` waits for it: it is drawn again, still without its gone
+    /// parts, not one that is whole again (raised, its cell reset).
+    fn waits(&self, actor: u32) -> bool {
+        let (Some(residents), Some(world), Some(streamer)) = (self.residents.as_deref(), self.world.as_deref(), self.streamer.as_deref()) else { return false };
+        let torn = self.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.limbs_gone(FormId(actor)).is_empty());
+        torn && residents.to_be_drawn(actor, world, streamer)
+    }
+}
+
 /// Pieces follow their bodies; a piece whose actor is no longer loaded goes. One whose actor
-/// has no body only until it is drawn again waits for it: a travel takes every body away, also
-/// of those lying near its arrival (`Residents::to_be_drawn`).
+/// has no body only until it is drawn again waits for it ([`DrawnAgain`]).
 /// When all of an actor's pieces have come to rest, one log line tells how far from its
 /// corpse (the mass centre of its ragdoll's trunk) they lie.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1508,7 +1562,7 @@ fn move_pieces(
     mut despawned: RemovedComponents<GorePiece>,
     roots: Query<(), With<WorldRoot>>,
     (time, streamer, world): (Option<Res<Time>>, Option<Res<crate::world::Streamer>>, Option<Res<crate::world::WorldData>>),
-    (residents, script): (Option<Res<crate::residents::Residents>>, Option<Res<ScriptState>>),
+    again: DrawnAgain,
     heights: Local<fnv_world::land::HeightCache>,
 ) {
     // Gone with the root of its place: its body too.
@@ -1524,18 +1578,12 @@ fn move_pieces(
     let loaded: HashMap<u32, bool> = rigs.iter().map(|(r, vis)| (r.reference, vis.is_none_or(|v| v.get()))).collect();
     let land = |x: f32, y: f32| world.as_deref().and_then(|w| crate::actor_feet::land_height_in(&heights, w, w.world, x, y));
     let drawn = |at: Vec3| streamer.as_deref().is_some_and(|s| s.draws(fnv_world::cell_of(at.x, at.y)));
-    // An actor without a body is drawn again, still without its gone parts: not one that is
-    // whole again (raised, its cell reset).
-    let waits = |actor: u32| {
-        let (Some(residents), Some(world), Some(streamer)) = (residents.as_deref(), world.as_deref(), streamer.as_deref()) else { return false };
-        let torn = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.limbs_gone(FormId(actor)).is_empty());
-        torn && residents.to_be_drawn(actor, world, streamer)
-    };
     let mut gone = Vec::new();
     // Pieces given a body, and pieces whose body went.
     let (mut given, mut let_go) = (0, 0);
     for (e, mut p, mut t, parent) in &mut pieces {
-        if p.bound && !loaded.get(&p.actor).map_or_else(|| waits(p.actor), |seen| *seen || p.part.is_none()) {
+        // (A body drawn again is not to be seen yet in its first frame.)
+        if p.bound && !loaded.get(&p.actor).is_some_and(|seen| *seen || p.part.is_none()) && !again.waits(p.actor) {
             gone.push((p.id, e));
             continue;
         }
@@ -2427,7 +2475,6 @@ mod tests {
     /// its square is back: the gore waits for it. It goes with a corpse that is not drawn again.
     #[test]
     fn gore_waits_for_a_corpse_that_is_drawn_again() {
-        use crate::outfits::tests::{empty_world_data, game, placed_ref};
         use crate::world::Streamer;
         // What becomes of the corpse without a body: the square a travel arrives in, whether it is
         // in the world and enabled, whether its torso is still gone; and whether its gore waits.
@@ -2440,30 +2487,16 @@ mod tests {
         ] {
             let what = format!("arrival {arrival:?}, present {present}, torn {torn}");
             let start = Vec3::new(10.0, 10.0, 100.0);
-            let mut table = fnv_sim::RefTable::default();
-            let mut placed = placed_ref(CHET, *b"ACHR");
-            placed.cell = Some(FormId(0x720));
-            table.refs.insert(FormId(CHET), placed);
-            let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(table));
-            let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
-            let mut script = nvf_play::script::fixtures::over_plugins(&[]);
-            let played = &mut script.rt.as_mut().unwrap().game;
-            *played = game(fnv_sim::World::new(forms, refs, default()));
-            let data = empty_world_data();
-            let residents = crate::residents::tests::undrawn_outdoors(&data, played, FormId(CHET), start.to_array(), present);
-            let extra = played.extra.entry(FormId(CHET)).or_default();
+            let mut world = World::new();
+            world.insert_resource(nvf_play::script::fixtures::over_plugins(&[]));
+            a_resident(&mut world, start, present);
+            let mut script = world.resource_mut::<ScriptState>();
+            let extra = script.rt.as_mut().unwrap().game.extra.entry(FormId(CHET)).or_default();
             extra.dead = true;
             extra.limbs_gone = torn.then_some((0, true)).into_iter().collect();
-            let mut world = World::new();
-            world.insert_resource(script);
-            world.insert_resource(residents);
-            world.insert_resource(data);
             world.insert_resource(PhysState::default());
             world.init_resource::<Gore>();
             world.init_resource::<Time>();
-            let mut streamer = crate::sky::cartographer_live_tests::test_streamer(None);
-            streamer.loaded.insert((0, 0), Entity::PLACEHOLDER);
-            world.insert_resource(streamer);
             let root = world.spawn(WorldRoot).id();
             let rig = || ActorRig { reference: CHET, base: 1, body: 1, skeleton: "skeleton.nif".into(), skel: Arc::default(), nodes: vec![], base_scale: 1.0 };
             let actor = world.spawn(rig()).id();
@@ -2501,6 +2534,139 @@ mod tests {
         }
     }
 
+    /// In a new game the actor is a resident whose `feet` are in the square (0, 0), the one drawn;
+    /// `present`: in the world and enabled.
+    fn a_resident(world: &mut World, feet: Vec3, present: bool) {
+        use crate::outfits::tests::{empty_world_data, game, placed_ref};
+        let mut table = fnv_sim::RefTable::default();
+        let mut placed = placed_ref(CHET, *b"ACHR");
+        placed.cell = Some(FormId(0x720));
+        table.refs.insert(FormId(CHET), placed);
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(table));
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+        let data = empty_world_data();
+        let mut script = world.resource_mut::<ScriptState>();
+        let played = &mut script.rt.as_mut().unwrap().game;
+        *played = game(fnv_sim::World::new(forms, refs, default()));
+        let residents = crate::residents::tests::undrawn_outdoors(&data, played, FormId(CHET), feet.to_array(), present);
+        world.insert_resource(residents);
+        world.insert_resource(data);
+        let mut streamer = crate::sky::cartographer_live_tests::test_streamer(None);
+        streamer.loaded.insert((0, 0), Entity::PLACEHOLDER);
+        world.insert_resource(streamer);
+    }
+
+    /// [`beheadable`]'s corpse, its ragdoll given up, as [`a_resident`]; pieces go as in the game.
+    fn beheaded_resident(ground: bool, present: bool) -> (App, Entity, [Entity; 6]) {
+        let (mut app, actor, shapes) = beheadable();
+        a_resident(app.world_mut(), Vec3::new(10.0, 10.0, 0.0), present);
+        sever(&mut app, true);
+        app.insert_resource(on_loaded_ground(ground)).add_systems(Update, move_pieces.after(take_astray));
+        app.world_mut().get_mut::<Corpse>(actor).unwrap().give_up();
+        assert_eq!(drawn(&mut app, shapes), LEFT_OUT);
+        (app, actor, shapes)
+    }
+
+    /// The corpse's body goes, as its cell does on a travel, and three frames later another is
+    /// drawn: whole, on a skeleton read again, its ragdoll to start yet, its bones nowhere and
+    /// nothing of it in view before the frame ends ([`in_view`]).
+    fn drawn_again(app: &mut App, actor: Entity, shapes: [Entity; 6]) -> (Entity, [Entity; 6]) {
+        let world = app.world_mut();
+        let mut rig = world.entity_mut(actor).take::<ActorRig>().unwrap();
+        let limb = world.entity_mut(actor).take::<LimbRig>().unwrap();
+        let root = world.query_filtered::<Entity, With<WorldRoot>>().single(world).unwrap();
+        let looks = shapes.map(|e| {
+            let whole = world.get::<CutMesh>(e).map_or_else(|| world.get::<Mesh3d>(e).unwrap().0.clone(), |c| c.whole.clone());
+            (world.get::<LimbShape>(e).unwrap().clone(), whole)
+        });
+        for e in shapes.into_iter().chain(rig.nodes.drain(..)).chain([actor]) {
+            world.despawn(e);
+        }
+        for _ in 0..3 {
+            app.update();
+        }
+        let world = app.world_mut();
+        rig.nodes = (0..3).map(|_| world.spawn((GlobalTransform::IDENTITY, ChildOf(root))).id()).collect();
+        rig.skel = Arc::new(PreparedSkeleton::clone(&rig.skel));
+        let shapes = looks.map(|(shape, whole)| {
+            let skin = SkinnedMesh { inverse_bindposes: shape.binds.clone().unwrap(), joints: shape.bones.iter().map(|b| rig.nodes[rig.skel.by_name[b]]).collect() };
+            world.spawn((RefVisual(CHET), shape, Mesh3d(whole), MeshMaterial3d(Handle::<NifMaterial>::default()), skin)).id()
+        });
+        (world.spawn((rig, limb, Corpse::with_bones(0), Dying { clip: None, t: 0.0 }, InheritedVisibility::HIDDEN)).id(), shapes)
+    }
+
+    /// The end of the frame a body was drawn in: its bones stand where [`beheadable`]'s do.
+    fn in_view(app: &mut App, actor: Entity) {
+        let world = app.world_mut();
+        let nodes = world.get::<ActorRig>(actor).unwrap().nodes.clone();
+        for (k, n) in nodes.into_iter().enumerate() {
+            world.entity_mut(n).insert(GlobalTransform::from(crate::world::game_to_bevy()) * Transform::from_xyz(0.0, 0.0, 50.0 * k as f32));
+        }
+        world.entity_mut(actor).insert(InheritedVisibility::VISIBLE);
+    }
+
+    /// A travel draws a corpse again whose head lies on the ground: the head lies on, and none is
+    /// drawn on the neck, until the new body's ragdoll starts, and takes it, or is given up too.
+    #[test]
+    fn a_part_lies_on_while_its_corpse_is_drawn_again() {
+        for starts in [false, true] {
+            let (mut app, actor, shapes) = beheaded_resident(true, true);
+            let head = app.world().resource::<Gore>().parts[&(CHET, 1)];
+            let lies = |app: &App| app.world().get_entity(head.1).is_ok() && app.world().resource::<Gore>().parts.get(&(CHET, 1)) == Some(&head);
+            let (actor, shapes) = drawn_again(&mut app, actor, shapes);
+            assert!(lies(&app), "without a body");
+            assert_eq!(drawn(&mut app, shapes), LEFT_OUT);
+            assert!(lies(&app), "drawn, not in view yet");
+            in_view(&mut app, actor);
+            assert_eq!(drawn(&mut app, shapes), LEFT_OUT);
+            assert!(lies(&app), "its ragdoll may start yet");
+            let mut corpse = app.world_mut().get_mut::<Corpse>(actor).unwrap();
+            if starts {
+                corpse.live = true;
+            } else {
+                corpse.give_up();
+            }
+            assert_eq!(drawn(&mut app, shapes), if starts { FALLS_AWAY } else { LEFT_OUT });
+            assert_eq!(lies(&app), !starts);
+            assert_eq!(lying(&mut app).len(), usize::from(!starts), "one head");
+        }
+    }
+
+    /// A part that waits for its ground waits for its corpse too while that is only drawn again,
+    /// and falls from the new body, where that has it. Not when the new ragdoll takes it, nor when
+    /// the corpse was not to be drawn again.
+    #[test]
+    fn a_waiting_part_falls_from_the_corpse_that_is_drawn_again() {
+        for (present, starts) in [(true, false), (true, true), (false, false)] {
+            let what = format!("present {present}, its ragdoll starts {starts}");
+            let (mut app, actor, shapes) = beheaded_resident(false, present);
+            assert_eq!(app.world().resource::<Gore>().falling.len(), 1, "{what}");
+            let (actor, _) = drawn_again(&mut app, actor, shapes);
+            assert_eq!(app.world().resource::<Gore>().falling.len(), usize::from(present), "{what}");
+            app.insert_resource(on_loaded_ground(true));
+            app.update();
+            assert!(lying(&mut app).is_empty(), "{what}: its bones are nowhere yet");
+            in_view(&mut app, actor);
+            app.update();
+            assert!(lying(&mut app).is_empty(), "{what}: its ragdoll may start yet");
+            let mut corpse = app.world_mut().get_mut::<Corpse>(actor).unwrap();
+            if starts {
+                corpse.live = true;
+            } else {
+                corpse.give_up();
+            }
+            app.update();
+            let falls = present && !starts;
+            assert_eq!(lying(&mut app), if falls { vec![(HEAD, FACE, FACE)] } else { vec![] }, "{what}");
+            assert!(app.world().resource::<Gore>().falling.is_empty(), "{what}");
+            if falls {
+                let id = app.world().resource::<Gore>().parts[&(CHET, 1)].0;
+                let at = app.world().resource::<PhysState>().world.gore_state(id).unwrap().translation;
+                assert!((Vec3::from(at) - Vec3::new(0.0, 0.0, 100.0)).length() < 0.1, "from the new head bone's place: {at:?}");
+            }
+        }
+    }
+
     /// Those lying about far off do not take the room of the pieces near by.
     #[test]
     fn pieces_without_physics_have_a_number_of_their_own() {
@@ -2521,6 +2687,33 @@ mod tests {
         let left: Vec<u32> = gore.pieces.iter().map(|p| p.0).collect();
         assert_eq!(left, (0..near).chain(near + 3..near + far).collect::<Vec<_>>());
         assert!(gore.afar.len() == MAX_AFAR && gore.astray.is_empty());
+    }
+
+    /// A destroyed object's debris lies where it fell, though no body carries the object's
+    /// reference, as a blown-up turret's does. It goes with its cells.
+    #[test]
+    fn debris_of_a_destroyed_object_lies_on() {
+        for turret in [false, true] {
+            let (mut app, _files) = crate::outfits::tests::asset_fixture();
+            let (reference, debris) = (FormId(0x3000), FormId(0x950));
+            let mut combat = Combat::for_test_sighted_gun(FormId(0x99), 0.0);
+            combat.forms.debris.insert(debris, vec![fnv_combat::data::DebrisModel { percent: 100, model: "pack.nif".into(), collision: true }]);
+            combat.debris.push(nvf_play::combat::ObjectDebris { reference, at: [0.0, 0.0, 100.0], debris, count: 3, turret });
+            app.insert_resource(combat).insert_resource(on_loaded_ground(true)).init_resource::<Gore>().add_systems(Update, (throw_object_debris, move_pieces).chain());
+            app.world_mut().spawn(WorldRoot);
+            let after_a_few_frames = |app: &mut App| {
+                for _ in 0..5 {
+                    app.update();
+                }
+                let world = app.world_mut();
+                let owners: Vec<u32> = world.query::<&GorePiece>().iter(world).map(|p| p.actor).collect();
+                assert_eq!(world.resource::<Gore>().pieces.len(), owners.len());
+                owners
+            };
+            assert_eq!(after_a_few_frames(&mut app), [0; 3], "turret {turret}");
+            app.world_mut().resource_mut::<PhysState>().cells.clear();
+            assert!(after_a_few_frames(&mut app).is_empty(), "turret {turret}");
+        }
     }
 
     /// What was left out is drawn again: with a new ragdoll to fall away with, and when the
